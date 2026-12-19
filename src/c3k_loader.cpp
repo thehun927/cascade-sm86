@@ -8,6 +8,7 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
+#include <algorithm>
 #include <cmath>
 #include <cstring>
 #include <stdexcept>
@@ -193,7 +194,19 @@ void ModelWeights::load_c3k(const std::string& c3k_path, const LoadOptions& opts
 
     // Upload global BF16/FP32 core tensors (identical to Phase 2 safetensors loader)
     if (opts.load_embeddings) {
-        d_embeddings = upload_bf16("backbone.embeddings.weight", {cfg_.vocab_size, cfg_.hidden_size});
+        if (opts.pin_embeddings_host) {
+            const TensorSlice& sl = get_slice("backbone.embeddings.weight", /*check_sha=*/true);
+            check_dtype_c3k("backbone.embeddings.weight", sl, "BF16");
+            check_shape_c3k("backbone.embeddings.weight", sl, {cfg_.vocab_size, cfg_.hidden_size});
+            void* h_ptr = nullptr;
+            CUDA_CHECK(cudaMallocHost(&h_ptr, sl.nbytes));
+            std::memcpy(h_ptr, sl.host_ptr, sl.nbytes);
+            pinned_host_allocs_.push_back(h_ptr);
+            pinned_host_bytes_ += sl.nbytes;
+            h_embeddings_pinned = static_cast<const uint16_t*>(h_ptr);
+        } else {
+            d_embeddings = upload_bf16("backbone.embeddings.weight", {cfg_.vocab_size, cfg_.hidden_size});
+        }
     }
     if (opts.load_lm_head) {
         d_norm_f = upload_as_f32("backbone.norm_f.weight", {cfg_.hidden_size}, "BF16");
@@ -207,8 +220,33 @@ void ModelWeights::load_c3k(const std::string& c3k_path, const LoadOptions& opts
         for (int l : opts.only_layers) wanted.insert(l);
     }
 
+    // Optional: load the entire 15.389 GiB routed-experts slab into CUDA pinned host RAM sequentially via pread()
+    // so zero unpinned mmap staging copies or page faults occur on the decode hot path!
+    uint8_t* pinned_experts_base = nullptr;
+    if (opts.pin_experts_host && opts.load_all_layers) {
+        const size_t exp_bytes = static_cast<size_t>(hdr.experts_data_bytes);
+        void* h_exp = nullptr;
+        CUDA_CHECK(cudaMallocHost(&h_exp, exp_bytes));
+        pinned_host_allocs_.push_back(h_exp);
+        pinned_host_bytes_ += exp_bytes;
+        pinned_experts_base = static_cast<uint8_t*>(h_exp);
+
+        size_t done = 0;
+        while (done < exp_bytes) {
+            const size_t chunk = std::min<size_t>(exp_bytes - done, 256ULL * 1024ULL * 1024ULL);
+            const ssize_t r = ::pread(fd, pinned_experts_base + done, chunk,
+                                      static_cast<off_t>(hdr.experts_data_offset + done));
+            if (r <= 0) {
+                throw std::runtime_error("pread() failed reading routed experts into pinned RAM from " + c3k_path);
+            }
+            done += static_cast<size_t>(r);
+        }
+        experts_are_pinned_ = true;
+    }
+
     // Upload per-layer core weights + bind routing-order contiguous IQ4_NL_SOA32 expert pointers
     layers.resize(cfg_.num_hidden_layers);
+    all_h_expert_iq4.assign(static_cast<size_t>(cfg_.num_moe_layers) * cfg_.n_routed_experts, nullptr);
     for (int i = 0; i < cfg_.num_hidden_layers; ++i) {
         auto& lw = layers[i];
         lw.type = cfg_.layer_types[i];
@@ -225,6 +263,7 @@ void ModelWeights::load_c3k(const std::string& c3k_path, const LoadOptions& opts
             lw.d_v_proj = upload_bf16(pfx + "mixer.v_proj.weight", {kv_dim, cfg_.hidden_size});
             lw.d_o_proj = upload_bf16(pfx + "mixer.o_proj.weight", {cfg_.hidden_size, q_dim});
         } else if (lw.type == LayerType::MoE) {
+            const int mslot = cfg_.layer_type_slot[i];
             lw.d_gate_weight = upload_as_f32(pfx + "mixer.gate.weight", {cfg_.n_routed_experts, cfg_.hidden_size}, "BF16");
             lw.d_e_score_correction_bias = upload_as_f32(pfx + "mixer.gate.e_score_correction_bias", {cfg_.n_routed_experts}, "F32");
             lw.d_shared_up = upload_bf16(pfx + "mixer.shared_experts.up_proj.weight", {cfg_.moe_shared_expert_intermediate_size, cfg_.hidden_size});
@@ -245,7 +284,13 @@ void ModelWeights::load_c3k(const std::string& c3k_path, const LoadOptions& opts
                     s_dn.nbytes != (expert_stride_bytes_ - expert_up_bytes_)) {
                     throw std::runtime_error("Non-contiguous expert slab in .c3k at " + ep);
                 }
-                lw.h_expert_iq4[e] = p_up;
+                const uint8_t* ptr = p_up;
+                if (pinned_experts_base != nullptr) {
+                    const size_t rel_off = static_cast<size_t>(p_up - (base + hdr.experts_data_offset));
+                    ptr = pinned_experts_base + rel_off;
+                }
+                lw.h_expert_iq4[e] = ptr;
+                all_h_expert_iq4[static_cast<size_t>(mslot) * cfg_.n_routed_experts + e] = ptr;
             }
         } else if (lw.type == LayerType::Mamba2) {
             lw.d_ssm_in = upload_bf16(pfx + "mixer.in_proj.weight", {cfg_.mamba_in_proj_dim, cfg_.hidden_size});
@@ -260,6 +305,21 @@ void ModelWeights::load_c3k(const std::string& c3k_path, const LoadOptions& opts
     }
 
     experts_are_iq4_ = true;
+
+    // Release file mmap once all core tensors are in VRAM and routed experts are in pinned host RAM
+    // so process RSS does not double-count file-backed pages alongside pinned host RAM.
+    if (pinned_experts_base != nullptr) {
+        for (auto& sh : shards_) {
+            if (sh.addr != nullptr && sh.addr != MAP_FAILED) {
+                ::munmap(sh.addr, sh.file_size);
+            }
+            if (sh.fd >= 0) {
+                ::close(sh.fd);
+            }
+        }
+        shards_.clear();
+        index_.clear();
+    }
 }
 
 } // namespace cascade

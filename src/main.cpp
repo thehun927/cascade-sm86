@@ -814,9 +814,10 @@ int run_eval_golden(const std::string& model_dir, const std::string& tasks_json_
     return 0;
 }
 
-// Teacher-forced evaluation + optional prompt NLL/PPL (used in Phase 2 diagnostics and Phase 3 Step 2 vs bf16_baseline).
+// Teacher-forced evaluation + optional prompt NLL/PPL (used in Phase 2 diagnostics and Phase 3 Step 2/3/4 vs bf16_baseline).
 // Feeds input_ids on s=0 and feed_ids[s-1] on s>=1, scoring argmax against target_ids[s] (defaults to feed_ids[s]).
-int run_eval_teacher_forced(const std::string& model_dir, const std::string& tasks_json_path, const std::string& out_dir) {
+int run_eval_teacher_forced(const std::string& model_dir, const std::string& tasks_json_path, const std::string& out_dir,
+                            const cascade::EngineOptions& eopts = {}, bool pin_experts = false, bool pin_emb = false) {
     const auto tasks_doc = cascade::parse_json_file(tasks_json_path);
     const int max_seq_len = static_cast<int>(tasks_doc.at("max_seq_len").int_val);
     const int max_chunk = static_cast<int>(tasks_doc.at("max_chunk_tokens").int_val);
@@ -826,20 +827,26 @@ int run_eval_teacher_forced(const std::string& model_dir, const std::string& tas
     opts.load_embeddings = true;
     opts.load_lm_head = true;
     opts.load_all_layers = true;
+    opts.pin_experts_host = pin_experts;
+    opts.pin_embeddings_host = pin_emb;
 
     cascade::ModelWeights weights;
     const auto cfg = load_model_auto(model_dir, weights, opts);
     cascade::CascadeEngine engine;
-    engine.init(weights, max_seq_len, max_chunk);
+    engine.init(weights, max_seq_len, max_chunk, eopts);
     const double load_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_load0).count();
 
     size_t free_b = 0, total_b = 0;
     CUDA_CHECK(cudaMemGetInfo(&free_b, &total_b));
-    std::printf("[tf] Model ready in %.2fs (iq4=%d) | core=%.1f MiB state=%.1f MiB ws=%.1f MiB | VRAM free=%.1f / %.1f MiB\n",
-                load_s, weights.experts_are_iq4() ? 1 : 0,
+    std::printf("[tf] Model ready in %.2fs (iq4=%d pin_exp=%d pin_emb=%d cache_slots=%d cpu_share=%.2f graphs=%d) | "
+                "core=%.1f MiB state=%.1f MiB ws=%.1f MiB cache=%.1f MiB | VRAM free=%.1f / %.1f MiB\n",
+                load_s, weights.experts_are_iq4() ? 1 : 0, weights.experts_are_pinned() ? 1 : 0,
+                weights.embeddings_on_host() ? 1 : 0, engine.expert_cache().num_slots(),
+                eopts.cpu_miss_share, eopts.use_cuda_graphs ? 1 : 0,
                 static_cast<double>(weights.vram_bytes()) / (1024.0 * 1024.0),
                 static_cast<double>(engine.state().vram_bytes()) / (1024.0 * 1024.0),
                 static_cast<double>(engine.workspace_vram_bytes()) / (1024.0 * 1024.0),
+                static_cast<double>(engine.cache_vram_bytes()) / (1024.0 * 1024.0),
                 static_cast<double>(free_b) / (1024.0 * 1024.0),
                 static_cast<double>(total_b) / (1024.0 * 1024.0));
     std::fflush(stdout);
@@ -1356,6 +1363,308 @@ int run_test_iq4_gemv(const std::string& c3k_path) {
     return all_pass ? 0 : 1;
 }
 
+// Phase 3 Step 3 Unit Test: verifies persistent 8-core AVX-512 CpuIq4WorkerPool matches GPU gemv_iq4_nl_bf16
+// end-to-end (up_proj + BF16 relu2 + down_proj -> BF16) on real packed .c3k experts, plus measures CPU latency & DDR5 BW.
+int run_test_cpu_iq4(const std::string& c3k_path, int cpu_threads) {
+    cascade::LoadOptions opts;
+    opts.load_embeddings = false;
+    opts.load_lm_head = false;
+    opts.load_all_layers = false;
+    opts.only_layers = {1, 20, 51};
+
+    cascade::ModelWeights weights;
+    const auto cfg = load_model_auto(c3k_path, weights, opts, /*verify_c3k_core=*/true);
+    const int H = cfg.hidden_size;
+    const int I_exp = cfg.moe_intermediate_size;
+
+    cascade::CpuIq4WorkerPool pool;
+    pool.init(cpu_threads, H, I_exp,
+              weights.expert_up_qs_bytes(), weights.expert_up_bytes(), weights.expert_dn_qs_bytes());
+
+    uint8_t* d_slab = nullptr;
+    cascade::bf16_t *d_x = nullptr, *d_mid = nullptr, *d_out = nullptr;
+    CUDA_CHECK(cudaMalloc(&d_slab, weights.expert_stride_bytes()));
+    CUDA_CHECK(cudaMalloc(&d_x, static_cast<size_t>(H) * sizeof(cascade::bf16_t)));
+    CUDA_CHECK(cudaMalloc(&d_mid, static_cast<size_t>(I_exp) * sizeof(cascade::bf16_t)));
+    CUDA_CHECK(cudaMalloc(&d_out, static_cast<size_t>(H) * sizeof(cascade::bf16_t)));
+
+    std::vector<uint16_t> h_x_bf16(H);
+    std::vector<float> h_x_f32(H);
+    uint32_t s = 123456789u;
+    for (int i = 0; i < H; ++i) {
+        s = s * 1664525u + 1013904223u;
+        const float u = (static_cast<float>(s >> 8) / static_cast<float>(1 << 24)) * 2.0f - 1.0f;
+        uint32_t b = 0;
+        std::memcpy(&b, &u, 4);
+        b = (b + 0x7FFFu + ((b >> 16) & 1u)) & 0xFFFF0000u;
+        h_x_bf16[i] = static_cast<uint16_t>(b >> 16);
+        std::memcpy(&h_x_f32[i], &b, 4);
+    }
+    upload_f32_as_bf16(h_x_f32, d_x);
+
+    bool all_pass = true;
+    int checks = 0;
+    std::vector<uint16_t> h_cpu_out(static_cast<size_t>(3) * H);
+
+    for (int lidx : {1, 20, 51}) {
+        const int exps[3] = {0, 42, 127};
+        cascade::CpuExpertTask tasks[3];
+        for (int k = 0; k < 3; ++k) {
+            tasks[k] = cascade::CpuExpertTask{
+                weights.layers[lidx].h_expert_iq4[exps[k]],
+                h_cpu_out.data() + static_cast<size_t>(k) * H
+            };
+        }
+        pool.run_sync(h_x_bf16.data(), tasks, 3);
+
+        for (int k = 0; k < 3; ++k) {
+            const uint8_t* h_slab = weights.layers[lidx].h_expert_iq4[exps[k]];
+            CUDA_CHECK(cudaMemcpy(d_slab, h_slab, weights.expert_stride_bytes(), cudaMemcpyHostToDevice));
+            const uint8_t* d_up_qs = d_slab;
+            const uint16_t* d_up_sc = reinterpret_cast<const uint16_t*>(d_slab + weights.expert_up_qs_bytes());
+            const uint8_t* d_dn_qs = d_slab + weights.expert_up_bytes();
+            const uint16_t* d_dn_sc = reinterpret_cast<const uint16_t*>(d_dn_qs + weights.expert_dn_qs_bytes());
+            cascade::kernels::gemv_iq4_nl_bf16(d_x, d_up_qs, d_up_sc, d_mid, 1, I_exp, H, /*fuse_relu2=*/true);
+            cascade::kernels::gemv_iq4_nl_bf16(d_mid, d_dn_qs, d_dn_sc, d_out, 1, H, I_exp, /*fuse_relu2=*/false);
+            CUDA_CHECK(cudaDeviceSynchronize());
+            const auto y_gpu = download_bf16_as_f32(d_out, H);
+
+            int exact = 0, non_fin = 0;
+            double max_abs = 0.0, num = 0.0, den_a = 0.0, den_b = 0.0, dot = 0.0;
+            for (int i = 0; i < H; ++i) {
+                const float c = cascade::bf16_to_f32_host(h_cpu_out[static_cast<size_t>(k) * H + i]);
+                const float g = y_gpu[i];
+                if (!std::isfinite(c) || !std::isfinite(g)) ++non_fin;
+                if (c == g) ++exact;
+                const double d = std::fabs(static_cast<double>(c) - static_cast<double>(g));
+                if (d > max_abs) max_abs = d;
+                num += d * d;
+                den_a += static_cast<double>(c) * c;
+                den_b += static_cast<double>(g) * g;
+                dot += static_cast<double>(c) * g;
+            }
+            const double rel_l2 = den_b > 0.0 ? std::sqrt(num / den_b) : 0.0;
+            const double cos = (den_a > 0.0 && den_b > 0.0) ? (dot / std::sqrt(den_a * den_b)) : 1.0;
+            const bool ok = (non_fin == 0 && cos >= 0.9999999 && rel_l2 < 1e-3);
+            if (!ok) all_pass = false;
+            ++checks;
+            std::printf("  [cpu-iq4 L%02d E%03d] vs GPU gemv: cos=%.8f rel_l2=%.2e exact=%d/%d | %s\n",
+                        lidx, exps[k], cos, rel_l2, exact, H, ok ? "PASS" : "FAIL");
+        }
+    }
+
+    // Benchmark 3-expert batch across 60 iterations (reading 3 * 5.61 MB = 16.84 MB per call from RAM/L3;
+    // cycle across 30 distinct experts = 168 MB > 96 MiB L3 to measure TRUE DDR5 bandwidth!)
+    std::vector<const uint8_t*> slabs30;
+    for (int e = 0; e < 30; ++e) slabs30.push_back(weights.layers[20].h_expert_iq4[e]);
+    for (int n_batch : {1, 2, 3, 4}) {
+        // Warmup
+        for (int it = 0; it < 5; ++it) {
+            cascade::CpuExpertTask ts[4];
+            for (int b = 0; b < n_batch; ++b) {
+                ts[b] = cascade::CpuExpertTask{slabs30[(it * n_batch + b) % 30], h_cpu_out.data() + static_cast<size_t>(b % 3) * H};
+            }
+            pool.run_sync(h_x_bf16.data(), ts, n_batch);
+        }
+        constexpr int kIters = 40;
+        const auto t0 = std::chrono::steady_clock::now();
+        for (int it = 0; it < kIters; ++it) {
+            cascade::CpuExpertTask ts[4];
+            for (int b = 0; b < n_batch; ++b) {
+                ts[b] = cascade::CpuExpertTask{slabs30[(it * n_batch + b) % 30], h_cpu_out.data() + static_cast<size_t>(b % 3) * H};
+            }
+            pool.run_sync(h_x_bf16.data(), ts, n_batch);
+        }
+        const double us_total = std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count() / kIters;
+        const double us_per_exp = us_total / n_batch;
+        const double gb_s = (static_cast<double>(weights.expert_stride_bytes()) * n_batch / (us_total * 1e-6)) / 1e9;
+        std::printf("[cpu-bench t=%d] batch=%d experts: %.1f us/call (%.1f us/expert, %.1f GB/s effective RAM)\n",
+                    cpu_threads, n_batch, us_total, us_per_exp, gb_s);
+    }
+
+    CUDA_CHECK(cudaFree(d_slab));
+    CUDA_CHECK(cudaFree(d_x));
+    CUDA_CHECK(cudaFree(d_mid));
+    CUDA_CHECK(cudaFree(d_out));
+    std::printf("[cpu-iq4] Summary: %d/%d checks %s\n", checks, checks, all_pass ? "PASS" : "FAIL");
+    return all_pass ? 0 : 1;
+}
+
+// Phase 3 Step 3-4 Benchmark CLI: matches Phase 1 measurement shape (prefill prompt_ids + N greedy decode steps
+// ignoring EOS), with full built-in counters (hit rate, PCIe MB/tok, optional per-layer-family ms breakdown).
+int run_bench(int argc, char** argv) {
+    if (argc < 4) {
+        throw std::runtime_error("Usage: --bench <model.c3k> <prompt_ids.bin> [--ctx N] [--gen N] [--moe-cache-mib M] [--cpu-share F] [--cpu-threads T] [--no-graphs] [--no-pin-emb] [--seed-cache] [--profile] [--out path.json]");
+    }
+    const std::string model_path = argv[2];
+    const std::string prompt_bin = argv[3];
+    int max_seq_len = 4096;
+    int gen_tokens = 256;
+    int max_chunk = 512;
+    bool pin_emb = true;
+    bool seed_cache = false;
+    std::string out_json_path;
+    cascade::EngineOptions eopts;
+
+    for (int i = 4; i < argc; ++i) {
+        if (std::strcmp(argv[i], "--ctx") == 0 && i + 1 < argc) max_seq_len = std::atoi(argv[++i]);
+        else if (std::strcmp(argv[i], "--gen") == 0 && i + 1 < argc) gen_tokens = std::atoi(argv[++i]);
+        else if (std::strcmp(argv[i], "--chunk") == 0 && i + 1 < argc) max_chunk = std::atoi(argv[++i]);
+        else if (std::strcmp(argv[i], "--moe-cache-mib") == 0 && i + 1 < argc) eopts.moe_cache_mib = std::atoi(argv[++i]);
+        else if (std::strcmp(argv[i], "--cpu-share") == 0 && i + 1 < argc) eopts.cpu_miss_share = std::strtof(argv[++i], nullptr);
+        else if (std::strcmp(argv[i], "--cpu-threads") == 0 && i + 1 < argc) eopts.cpu_threads = std::atoi(argv[++i]);
+        else if (std::strcmp(argv[i], "--no-graphs") == 0) eopts.use_cuda_graphs = false;
+        else if (std::strcmp(argv[i], "--no-pin-emb") == 0) pin_emb = false;
+        else if (std::strcmp(argv[i], "--seed-cache") == 0) { seed_cache = true; eopts.track_prefill_counts = true; }
+        else if (std::strcmp(argv[i], "--profile") == 0) eopts.enable_profile_timing = true;
+        else if (std::strcmp(argv[i], "--out") == 0 && i + 1 < argc) out_json_path = argv[++i];
+    }
+
+    const auto prompt_ids = cascade::read_raw_file<int32_t>(prompt_bin);
+    if (static_cast<int>(prompt_ids.size()) + gen_tokens > max_seq_len) {
+        throw std::runtime_error("prompt_ids + gen_tokens exceeds --ctx max_seq_len");
+    }
+
+    const auto t_load0 = std::chrono::steady_clock::now();
+    cascade::LoadOptions lopts;
+    lopts.load_embeddings = true;
+    lopts.load_lm_head = true;
+    lopts.load_all_layers = true;
+    lopts.pin_experts_host = true;
+    lopts.pin_embeddings_host = pin_emb;
+
+    cascade::ModelWeights weights;
+    const auto cfg = load_model_auto(model_path, weights, lopts, /*verify_c3k_core=*/false);
+    cascade::CascadeEngine engine;
+    engine.init(weights, max_seq_len, max_chunk, eopts);
+    const double load_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_load0).count();
+
+    size_t free_b = 0, total_b = 0;
+    CUDA_CHECK(cudaMemGetInfo(&free_b, &total_b));
+    const double core_mib = static_cast<double>(weights.vram_bytes()) / (1024.0 * 1024.0);
+    const double state_mib = static_cast<double>(engine.state().vram_bytes()) / (1024.0 * 1024.0);
+    const double ws_mib = static_cast<double>(engine.workspace_vram_bytes()) / (1024.0 * 1024.0);
+    const double cache_mib = static_cast<double>(engine.cache_vram_bytes()) / (1024.0 * 1024.0);
+    const double free_mib = static_cast<double>(free_b) / (1024.0 * 1024.0);
+    const double total_mib = static_cast<double>(total_b) / (1024.0 * 1024.0);
+    const double pinned_gib = static_cast<double>(weights.pinned_host_bytes()) / (1024.0 * 1024.0 * 1024.0);
+
+    std::printf("[bench] Loaded in %.2fs | ctx=%d prompt=%zu gen=%d | cache=%d slots (%.1f MiB) cpu_share=%.2f(t=%d) graphs=%d pin_emb=%d seed=%d\n",
+                load_s, max_seq_len, prompt_ids.size(), gen_tokens,
+                engine.expert_cache().num_slots(), cache_mib, eopts.cpu_miss_share, eopts.cpu_threads,
+                eopts.use_cuda_graphs ? 1 : 0, pin_emb ? 1 : 0, seed_cache ? 1 : 0);
+    std::printf("[bench] VRAM: core=%.1f state=%.1f ws=%.1f cache=%.1f | free=%.1f / %.1f MiB | pinned_RAM=%.2f GiB\n",
+                core_mib, state_mib, ws_mib, cache_mib, free_mib, total_mib, pinned_gib);
+    std::fflush(stdout);
+
+    engine.reset_state(/*clear_expert_cache=*/true);
+    std::vector<float> pf_logits;
+    const auto t_pf0 = std::chrono::steady_clock::now();
+    engine.forward_tokens(prompt_ids.data(), static_cast<int>(prompt_ids.size()), pf_logits, nullptr, nullptr);
+    const double prefill_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_pf0).count();
+    const double prefill_tps = static_cast<double>(prompt_ids.size()) / std::max(1e-9, prefill_s);
+
+    int seeded_slots = 0;
+    double seed_s = 0.0;
+    if (seed_cache) {
+        const auto ts0 = std::chrono::steady_clock::now();
+        seeded_slots = engine.seed_cache_from_prefill();
+        seed_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - ts0).count();
+    }
+
+    int32_t next_tok = 0;
+    for (int v = 1; v < cfg.vocab_size; ++v) {
+        if (pf_logits[v] > pf_logits[next_tok]) next_tok = v;
+    }
+
+    engine.reset_decode_stats();
+    std::vector<int32_t> gen_ids;
+    gen_ids.reserve(static_cast<size_t>(gen_tokens));
+    gen_ids.push_back(next_tok);
+
+    const auto t_dec0 = std::chrono::steady_clock::now();
+    const int n_dec_calls = std::max(0, gen_tokens - 1);
+    for (int s = 0; s < n_dec_calls; ++s) {
+        next_tok = engine.decode_step_greedy(next_tok, nullptr);
+        gen_ids.push_back(next_tok);
+    }
+    const double decode_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_dec0).count();
+    const double decode_tps = (n_dec_calls > 0 && decode_s > 0.0) ? (static_cast<double>(n_dec_calls) / decode_s) : 0.0;
+
+    const auto& st = engine.decode_stats();
+    const double denom = std::max<double>(1.0, static_cast<double>(st.decode_tokens));
+    const double pcie_mb_per_tok = static_cast<double>(st.cache.pcie_expert_bytes + st.cache.pcie_misc_bytes) / (1e6 * denom);
+
+    std::printf("[bench] Prefill: %.1f tok/s (%.2fs / %zu tok) | seed=%d slots (%.2fs)\n",
+                prefill_tps, prefill_s, prompt_ids.size(), seeded_slots, seed_s);
+    std::printf("[bench] Decode:  %.2f tok/s (%.3fs / %d steps = %.2f ms/tok)\n",
+                decode_tps, decode_s, n_dec_calls, 1000.0 / std::max(1e-9, decode_tps));
+    std::printf("[bench] Cache:   hit_rate=%.2f%% (hits=%llu / %llu, gpu_miss=%llu, cpu_miss=%llu, evict=%llu) | PCIe=%.2f MB/tok\n",
+                st.cache.hit_rate_pct(),
+                static_cast<unsigned long long>(st.cache.hits),
+                static_cast<unsigned long long>(st.cache.lookups),
+                static_cast<unsigned long long>(st.cache.gpu_misses),
+                static_cast<unsigned long long>(st.cache.cpu_misses),
+                static_cast<unsigned long long>(st.cache.evictions),
+                pcie_mb_per_tok);
+    if (eopts.enable_profile_timing) {
+        std::printf("[prof ms/tok] embed=%.3f mamba=%.3f attn=%.3f moe_router=%.3f moe_shared=%.3f moe_routed_gpu=%.3f moe_cpu_wait=%.3f moe_combine=%.3f lm_head=%.3f | wall=%.3f\n",
+                    st.embed_ms / denom, st.mamba_ms / denom, st.attn_ms / denom,
+                    st.moe_router_ms / denom, st.moe_shared_ms / denom, st.moe_routed_gpu_ms / denom,
+                    st.moe_cpu_wait_ms / denom, st.moe_combine_ms / denom, st.lm_head_ms / denom,
+                    st.total_decode_ms / denom);
+    }
+
+    if (!out_json_path.empty()) {
+        std::ofstream ofs(out_json_path);
+        ofs << "{\n";
+        ofs << "  \"ctx\": " << max_seq_len << ",\n";
+        ofs << "  \"prompt_tokens\": " << prompt_ids.size() << ",\n";
+        ofs << "  \"gen_tokens\": " << gen_tokens << ",\n";
+        ofs << "  \"decode_steps\": " << n_dec_calls << ",\n";
+        ofs << "  \"cache_slots\": " << engine.expert_cache().num_slots() << ",\n";
+        ofs << "  \"cache_mib\": " << cache_mib << ",\n";
+        ofs << "  \"cpu_share\": " << eopts.cpu_miss_share << ",\n";
+        ofs << "  \"cpu_threads\": " << eopts.cpu_threads << ",\n";
+        ofs << "  \"use_cuda_graphs\": " << (eopts.use_cuda_graphs ? "true" : "false") << ",\n";
+        ofs << "  \"pin_emb\": " << (pin_emb ? "true" : "false") << ",\n";
+        ofs << "  \"seed_cache\": " << (seed_cache ? "true" : "false") << ",\n";
+        ofs << "  \"seeded_slots\": " << seeded_slots << ",\n";
+        ofs << "  \"load_s\": " << load_s << ",\n";
+        ofs << "  \"prefill_s\": " << prefill_s << ",\n";
+        ofs << "  \"prefill_tps\": " << prefill_tps << ",\n";
+        ofs << "  \"decode_s\": " << decode_s << ",\n";
+        ofs << "  \"decode_tps\": " << decode_tps << ",\n";
+        ofs << "  \"ms_per_tok\": " << (1000.0 / std::max(1e-9, decode_tps)) << ",\n";
+        ofs << "  \"core_mib\": " << core_mib << ",\n";
+        ofs << "  \"state_mib\": " << state_mib << ",\n";
+        ofs << "  \"ws_mib\": " << ws_mib << ",\n";
+        ofs << "  \"free_vram_mib\": " << free_mib << ",\n";
+        ofs << "  \"pinned_ram_gib\": " << pinned_gib << ",\n";
+        ofs << "  \"hit_rate_pct\": " << st.cache.hit_rate_pct() << ",\n";
+        ofs << "  \"lookups\": " << st.cache.lookups << ",\n";
+        ofs << "  \"hits\": " << st.cache.hits << ",\n";
+        ofs << "  \"gpu_misses\": " << st.cache.gpu_misses << ",\n";
+        ofs << "  \"cpu_misses\": " << st.cache.cpu_misses << ",\n";
+        ofs << "  \"evictions\": " << st.cache.evictions << ",\n";
+        ofs << "  \"pcie_mb_per_tok\": " << pcie_mb_per_tok << ",\n";
+        ofs << "  \"profile_ms_per_tok\": {\n";
+        ofs << "    \"embed\": " << (st.embed_ms / denom) << ",\n";
+        ofs << "    \"mamba\": " << (st.mamba_ms / denom) << ",\n";
+        ofs << "    \"attn\": " << (st.attn_ms / denom) << ",\n";
+        ofs << "    \"moe_router\": " << (st.moe_router_ms / denom) << ",\n";
+        ofs << "    \"moe_shared\": " << (st.moe_shared_ms / denom) << ",\n";
+        ofs << "    \"moe_routed_gpu\": " << (st.moe_routed_gpu_ms / denom) << ",\n";
+        ofs << "    \"moe_cpu_wait\": " << (st.moe_cpu_wait_ms / denom) << ",\n";
+        ofs << "    \"moe_combine\": " << (st.moe_combine_ms / denom) << ",\n";
+        ofs << "    \"lm_head\": " << (st.lm_head_ms / denom) << ",\n";
+        ofs << "    \"total_wall\": " << (st.total_decode_ms / denom) << "\n";
+        ofs << "  }\n";
+        ofs << "}\n";
+    }
+    return 0;
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -1386,10 +1695,28 @@ int main(int argc, char** argv) {
             return run_eval_golden(argv[2], argv[3], argv[4]);
         }
         if (argc >= 5 && std::strcmp(argv[1], "--eval-teacher-forced") == 0) {
-            return run_eval_teacher_forced(argv[2], argv[3], argv[4]);
+            cascade::EngineOptions eopts;
+            bool pin_exp = false;
+            bool pin_emb = false;
+            for (int i = 5; i < argc; ++i) {
+                if (std::strcmp(argv[i], "--moe-cache-mib") == 0 && i + 1 < argc) eopts.moe_cache_mib = std::atoi(argv[++i]);
+                else if (std::strcmp(argv[i], "--cpu-share") == 0 && i + 1 < argc) eopts.cpu_miss_share = std::strtof(argv[++i], nullptr);
+                else if (std::strcmp(argv[i], "--cpu-threads") == 0 && i + 1 < argc) eopts.cpu_threads = std::atoi(argv[++i]);
+                else if (std::strcmp(argv[i], "--no-graphs") == 0) eopts.use_cuda_graphs = false;
+                else if (std::strcmp(argv[i], "--pin-experts") == 0) pin_exp = true;
+                else if (std::strcmp(argv[i], "--pin-emb") == 0) pin_emb = true;
+            }
+            return run_eval_teacher_forced(argv[2], argv[3], argv[4], eopts, pin_exp, pin_emb);
         }
         if (argc >= 3 && std::strcmp(argv[1], "--test-iq4-gemv") == 0) {
             return run_test_iq4_gemv(argv[2]);
+        }
+        if (argc >= 3 && std::strcmp(argv[1], "--test-cpu-iq4") == 0) {
+            const int threads = (argc >= 4) ? std::atoi(argv[3]) : 8;
+            return run_test_cpu_iq4(argv[2], threads);
+        }
+        if (argc >= 4 && std::strcmp(argv[1], "--bench") == 0) {
+            return run_bench(argc, argv);
         }
         if (argc >= 5 && std::strcmp(argv[1], "--trace-steps") == 0) {
             return run_trace_steps(argv[2], argv[3], argv[4]);

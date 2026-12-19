@@ -194,13 +194,14 @@ __global__ void mamba2_gated_group_rmsnorm_kernel(const float* __restrict__ y_in
 
 void mamba2_conv1d_silu(const bf16_t* in_proj, const float* conv_w, const float* conv_b,
                         float* conv_state, float* xbc_out,
-                        int T, int d_in_proj, int d_inner, int conv_dim, int conv_kernel) {
+                        int T, int d_in_proj, int d_inner, int conv_dim, int conv_kernel,
+                        cudaStream_t stream) {
     if (conv_kernel != 4) {
         throw std::runtime_error("mamba2_conv1d_silu requires conv_kernel == 4");
     }
     const int threads = 256;
     const int blocks = (conv_dim + threads - 1) / threads;
-    mamba2_conv1d_silu_k4_kernel<<<blocks, threads>>>(
+    mamba2_conv1d_silu_k4_kernel<<<blocks, threads, 0, stream>>>(
         in_proj, conv_w, conv_b, conv_state, xbc_out, T, d_in_proj, d_inner, conv_dim);
     CUDA_CHECK(cudaGetLastError());
 }
@@ -209,25 +210,27 @@ void mamba2_ssm_scan_f32(const float* xbc, const bf16_t* in_proj,
                          const float* dt_bias, const float* ssm_a, const float* ssm_d,
                          float* ssm_state, float* y_out,
                          int T, int d_in_proj, int d_inner, int conv_dim,
-                         int n_heads, int head_dim, int d_state, int n_groups) {
+                         int n_heads, int head_dim, int d_state, int n_groups,
+                         cudaStream_t stream) {
     if (d_state != 128) {
         throw std::runtime_error("mamba2_ssm_scan_f32 requires d_state == 128");
     }
     const int blocks = (d_inner + 3) / 4;
-    mamba2_ssm_scan_f32_d128_kernel<<<blocks, 128>>>(
+    mamba2_ssm_scan_f32_d128_kernel<<<blocks, 128, 0, stream>>>(
         xbc, in_proj, dt_bias, ssm_a, ssm_d, ssm_state, y_out,
         T, d_in_proj, d_inner, conv_dim, n_heads, head_dim, n_groups);
     CUDA_CHECK(cudaGetLastError());
 }
 
 void mamba2_gated_group_rmsnorm(const float* y_in, const bf16_t* in_proj, const float* norm_w,
-                                bf16_t* out, int T, int d_in_proj, int d_inner, int n_groups, float eps) {
+                                bf16_t* out, int T, int d_in_proj, int d_inner, int n_groups, float eps,
+                                cudaStream_t stream) {
     const int group_size = d_inner / n_groups;
     if (group_size > 512) {
         throw std::runtime_error("mamba2_gated_group_rmsnorm: group_size > 512 not supported");
     }
     dim3 grid(n_groups, T);
-    mamba2_gated_group_rmsnorm_kernel<<<grid, 256>>>(
+    mamba2_gated_group_rmsnorm_kernel<<<grid, 256, 0, stream>>>(
         y_in, in_proj, norm_w, out, d_in_proj, d_inner, group_size, eps);
     CUDA_CHECK(cudaGetLastError());
 }

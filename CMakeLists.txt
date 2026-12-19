@@ -43,8 +43,14 @@ add_library(cascade_core STATIC
     src/model_config.cpp
     src/safetensors_loader.cpp
     src/c3k_loader.cpp
+    src/expert_cache.cpp
+    src/cpu_iq4_worker.cpp
     src/runtime_state.cpp
     src/engine.cpp
+)
+
+set_source_files_properties(src/cpu_iq4_worker.cpp PROPERTIES
+    COMPILE_OPTIONS "-O3;-march=native"
 )
 
 target_include_directories(cascade_core PUBLIC

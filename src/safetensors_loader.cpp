@@ -49,6 +49,12 @@ void ModelWeights::release() {
         }
     }
     gpu_allocs_.clear();
+    for (void* p : pinned_host_allocs_) {
+        if (p != nullptr) {
+            cudaFreeHost(p);
+        }
+    }
+    pinned_host_allocs_.clear();
     for (auto& sh : shards_) {
         if (sh.addr != nullptr && sh.addr != MAP_FAILED) {
             munmap(sh.addr, sh.file_size);
@@ -60,11 +66,15 @@ void ModelWeights::release() {
     shards_.clear();
     index_.clear();
     layers.clear();
+    all_h_expert_iq4.clear();
     d_embeddings = nullptr;
+    h_embeddings_pinned = nullptr;
     d_norm_f = nullptr;
     d_lm_head = nullptr;
     vram_bytes_ = 0;
+    pinned_host_bytes_ = 0;
     experts_are_iq4_ = false;
+    experts_are_pinned_ = false;
     expert_stride_bytes_ = 0;
     expert_up_bytes_ = 0;
     expert_up_qs_bytes_ = 0;

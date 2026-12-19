@@ -2,25 +2,58 @@
 #include "kernels.h"
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
+#include <cstring>
 #include <stdexcept>
 #include <utility>
 
 namespace cascade {
 
+namespace {
+
+inline double elapsed_ms(const std::chrono::steady_clock::time_point& t0,
+                         const std::chrono::steady_clock::time_point& t1) {
+    return std::chrono::duration<double, std::milli>(t1 - t0).count();
+}
+
+inline double event_ms(cudaEvent_t a, cudaEvent_t b) {
+    float ms = 0.0f;
+    CUDA_CHECK(cudaEventElapsedTime(&ms, a, b));
+    return static_cast<double>(ms);
+}
+
+} // namespace
+
 CascadeEngine::~CascadeEngine() {
     release();
 }
 
-void CascadeEngine::init(const ModelWeights& weights, int max_seq_len, int max_chunk_tokens) {
+void CascadeEngine::init(const ModelWeights& weights, int max_seq_len, int max_chunk_tokens,
+                         const EngineOptions& opts) {
     release();
     weights_ = &weights;
+    opts_ = opts;
     max_chunk_tokens_ = max_chunk_tokens;
+
+    CUDA_CHECK(cudaStreamCreateWithFlags(&compute_stream_, cudaStreamNonBlocking));
+    CUDA_CHECK(cudaStreamCreateWithFlags(&copy_stream_, cudaStreamNonBlocking));
 
     CUBLAS_CHECK(cublasCreate(&cublas_));
     CUBLAS_CHECK(cublasSetMathMode(
         cublas_,
         static_cast<cublasMath_t>(CUBLAS_PEDANTIC_MATH | CUBLAS_MATH_DISALLOW_REDUCED_PRECISION_REDUCTION)));
+    CUBLAS_CHECK(cublasSetStream(cublas_, compute_stream_));
+
+    CUDA_CHECK(cudaEventCreateWithFlags(&ev_router_done_, cudaEventDisableTiming));
+    CUDA_CHECK(cudaEventCreateWithFlags(&ev_d2h_done_, cudaEventDisableTiming));
+    CUDA_CHECK(cudaEventCreateWithFlags(&ev_w_ready_, cudaEventDisableTiming));
+    CUDA_CHECK(cudaEventCreateWithFlags(&ev_cpu_out_ready_, cudaEventDisableTiming));
+    for (int i = 0; i < 6; ++i) {
+        CUDA_CHECK(cudaEventCreateWithFlags(&ev_miss_ready_[i], cudaEventDisableTiming));
+    }
+    CUDA_CHECK(cudaEventCreate(&ev_prof_a_));
+    CUDA_CHECK(cudaEventCreate(&ev_prof_b_));
 
     state_.allocate(weights_->config(), max_seq_len);
 
@@ -33,23 +66,45 @@ void CascadeEngine::init(const ModelWeights& weights, int max_seq_len, int max_c
         CUDA_CHECK(cudaMalloc(ptr, nbytes));
         workspace_bytes_ += nbytes;
     };
+    auto alloc_host = [&](auto** ptr, size_t count) {
+        CUDA_CHECK(cudaMallocHost(ptr, count * sizeof(**ptr)));
+    };
 
+    // Pinned host control buffers (zero per-token host allocations)
+    alloc_host(&h_emb_stage_, static_cast<size_t>(max_chunk_tokens_) * H);
+    alloc_host(&h_tok_id_pinned_, 1);
+    alloc_host(&h_past_len_pinned_, 1);
+    alloc_host(&h_argmax_pinned_, 1);
+    alloc_host(&h_topk_idx_pinned_, static_cast<size_t>(cfg.num_experts_per_tok));
+    alloc_host(&h_topk_w_pinned_, static_cast<size_t>(cfg.num_experts_per_tok));
+    alloc_host(&h_sorted_w_pinned_, static_cast<size_t>(cfg.num_experts_per_tok));
+    alloc_host(&h_norm_x_pinned_, static_cast<size_t>(H));
+    alloc_host(&h_cpu_exp_out_pinned_, static_cast<size_t>(cfg.num_experts_per_tok) * H);
+
+    // Core workspace buffers
     alloc(&d_token_ids_, static_cast<size_t>(max_chunk_tokens_));
+    alloc(&d_past_len_, 1);
     alloc(&d_hidden_a_, static_cast<size_t>(max_chunk_tokens_) * H);
     alloc(&d_hidden_b_, static_cast<size_t>(max_chunk_tokens_) * H);
     alloc(&d_norm_buf_, static_cast<size_t>(max_chunk_tokens_) * H);
     alloc(&d_mixer_out_, static_cast<size_t>(max_chunk_tokens_) * H);
     alloc(&d_logits_slice_, static_cast<size_t>(32) * cfg.vocab_size);
+    alloc(&d_argmax_vals_, 128);
+    alloc(&d_argmax_idx_, 128);
+    alloc(&d_argmax_out_, 1);
+
     alloc(&d_q_, static_cast<size_t>(max_chunk_tokens_) * q_dim);
     alloc(&d_k_, static_cast<size_t>(max_chunk_tokens_) * kv_dim);
     alloc(&d_v_, static_cast<size_t>(max_chunk_tokens_) * kv_dim);
     alloc(&d_attn_out_, static_cast<size_t>(max_chunk_tokens_) * q_dim);
 
-    // MoE workspace & BF16 staging buffers
+    // MoE workspace & staging buffers
     alloc(&d_norm_f32_, static_cast<size_t>(max_chunk_tokens_) * H);
     alloc(&d_router_logits_, static_cast<size_t>(max_chunk_tokens_) * cfg.n_routed_experts);
     alloc(&d_topk_indices_, static_cast<size_t>(max_chunk_tokens_) * cfg.num_experts_per_tok);
     alloc(&d_topk_weights_, static_cast<size_t>(max_chunk_tokens_) * cfg.num_experts_per_tok);
+    alloc(&d_sorted_w_, static_cast<size_t>(cfg.num_experts_per_tok));
+    alloc(&d_exp_slot_out_, static_cast<size_t>(cfg.num_experts_per_tok) * H);
     if (weights_->experts_are_iq4()) {
         alloc(&d_exp_iq4_slab_, weights_->expert_stride_bytes());
         alloc(&d_exp_w_f32_, static_cast<size_t>(cfg.moe_intermediate_size) * H);
@@ -72,22 +127,234 @@ void CascadeEngine::init(const ModelWeights& weights, int max_seq_len, int max_c
     alloc(&d_ssm_xbc_, static_cast<size_t>(max_chunk_tokens_) * cfg.mamba_conv_dim);
     alloc(&d_ssm_y_, static_cast<size_t>(max_chunk_tokens_) * cfg.mamba_d_inner);
     alloc(&d_ssm_normed_, static_cast<size_t>(max_chunk_tokens_) * cfg.mamba_d_inner);
+
+    // Allocate VRAM hot-expert LRU cache (for full .c3k models) strictly inside <= 7.5 GiB cap
+    const bool has_all_layers = (weights_->d_lm_head != nullptr &&
+                                 static_cast<int>(weights_->layers.size()) == cfg.num_hidden_layers &&
+                                 weights_->layers[0].d_norm != nullptr &&
+                                 weights_->layers[cfg.num_hidden_layers - 1].d_norm != nullptr);
+    if (weights_->experts_are_iq4() && has_all_layers) {
+        const size_t slot_b = weights_->expert_stride_bytes();
+        int num_slots = 0;
+        if (opts_.moe_cache_mib > 0) {
+            num_slots = static_cast<int>((static_cast<size_t>(opts_.moe_cache_mib) * 1024ULL * 1024ULL) / slot_b);
+        } else if (opts_.moe_cache_mib < 0) {
+            // Auto-fit strictly inside <= 7.5 GiB total VRAM (leave >= 640 MiB free out of 8,192 MiB total -> <= 7,552 MiB total)
+            size_t free_b = 0, total_b = 0;
+            CUDA_CHECK(cudaMemGetInfo(&free_b, &total_b));
+            // Reserve 512 MiB of free VRAM for CUDA graph buffers, cuBLAS descriptors, and desktop safety margin
+            const size_t reserve_b = 512ULL * 1024ULL * 1024ULL;
+            if (free_b > reserve_b) {
+                const size_t avail_b = free_b - reserve_b;
+                num_slots = static_cast<int>(avail_b / slot_b);
+            }
+        }
+        // Need at least 12 slots if cache enabled (so 6 active experts can never exhaust victims); otherwise 0
+        if (num_slots >= 12) {
+            expert_cache_.allocate(cfg.num_moe_layers * cfg.n_routed_experts, num_slots, slot_b);
+        } else {
+            // Uncached async staging pool for up to 6 concurrent H2D misses
+            alloc(&d_exp_iq4_uncached_, 6ULL * slot_b);
+        }
+
+        if (opts_.cpu_miss_share > 0.0f) {
+            cpu_pool_.init(opts_.cpu_threads, H, cfg.moe_intermediate_size,
+                           weights_->expert_up_qs_bytes(), weights_->expert_up_bytes(), weights_->expert_dn_qs_bytes());
+        }
+
+        if (opts_.use_cuda_graphs) {
+            init_decode_graphs();
+        }
+    }
+
+    reset_decode_stats();
 }
 
-void CascadeEngine::reset_state() {
+void CascadeEngine::reset_state(bool clear_expert_cache) {
+    CUDA_CHECK(cudaStreamSynchronize(compute_stream_));
+    CUDA_CHECK(cudaStreamSynchronize(copy_stream_));
     state_.reset();
+    expert_cache_.reset_prefill_counts();
+    if (clear_expert_cache && expert_cache_.enabled()) {
+        expert_cache_.clear();
+    }
+    cpu_miss_credit_ = 0.0f;
+}
+
+void CascadeEngine::reset_decode_stats() {
+    stats_ = {};
+    expert_cache_.reset_stats();
+}
+
+void CascadeEngine::destroy_decode_graphs() {
+    for (auto& g : seg_pre_moe_exec_) {
+        if (g != nullptr) cudaGraphExecDestroy(g);
+    }
+    seg_pre_moe_exec_.clear();
+    for (auto& g : moe_shared_exec_) {
+        if (g != nullptr) cudaGraphExecDestroy(g);
+    }
+    moe_shared_exec_.clear();
+    if (tail_argmax_exec_ != nullptr) {
+        cudaGraphExecDestroy(tail_argmax_exec_);
+        tail_argmax_exec_ = nullptr;
+    }
+    if (tail_logits_exec_ != nullptr) {
+        cudaGraphExecDestroy(tail_logits_exec_);
+        tail_logits_exec_ = nullptr;
+    }
+    graphs_ready_ = false;
+}
+
+void CascadeEngine::init_decode_graphs() {
+    destroy_decode_graphs();
+    const auto& cfg = weights_->config();
+    const int H = cfg.hidden_size;
+    const int q_dim = cfg.num_attention_heads * cfg.head_dim;
+    const int kv_dim = cfg.num_key_value_heads * cfg.head_dim;
+    const int E = cfg.n_routed_experts;
+    const int K_top = cfg.num_experts_per_tok;
+    const int I_sh = cfg.moe_shared_expert_intermediate_size;
+    const float attn_scale = 1.0f / std::sqrt(static_cast<float>(cfg.head_dim));
+
+    // Warm up cuBLAS once on compute_stream_ before capture so internal heuristics/handles are initialized
+    CUDA_CHECK(cudaMemsetAsync(d_hidden_a_, 0, static_cast<size_t>(H) * sizeof(bf16_t), compute_stream_));
+    CUDA_CHECK(cudaMemsetAsync(d_norm_f32_, 0, static_cast<size_t>(H) * sizeof(float), compute_stream_));
+    CUDA_CHECK(cudaMemsetAsync(d_past_len_, 0, sizeof(int32_t), compute_stream_));
+    kernels::linear_bf16(cublas_, d_hidden_a_, weights_->layers[0].d_ssm_in, d_ssm_proj_, 1, cfg.mamba_in_proj_dim, H);
+    kernels::linear_f32(cublas_, d_norm_f32_, weights_->layers[1].d_gate_weight, d_router_logits_, 1, E, H);
+    kernels::linear_bf16_to_f32(cublas_, d_hidden_a_, weights_->d_lm_head, d_logits_slice_, 1, cfg.vocab_size, H);
+    CUDA_CHECK(cudaStreamSynchronize(compute_stream_));
+
+    seg_pre_moe_exec_.resize(cfg.num_moe_layers, nullptr);
+    moe_shared_exec_.resize(cfg.num_moe_layers, nullptr);
+
+    // Helper to capture compute_stream_ into an instantiated cudaGraphExec_t
+    auto capture = [&](auto&& fn) -> cudaGraphExec_t {
+        cudaGraph_t graph = nullptr;
+        cudaGraphExec_t exec = nullptr;
+        CUDA_CHECK(cudaStreamBeginCapture(compute_stream_, cudaStreamCaptureModeRelaxed));
+        fn();
+        CUDA_CHECK(cudaStreamEndCapture(compute_stream_, &graph));
+        CUDA_CHECK(cudaGraphInstantiate(&exec, graph, nullptr, nullptr, 0));
+        CUDA_CHECK(cudaGraphDestroy(graph));
+        return exec;
+    };
+
+    // Walk all 52 layers; each inter-MoE segment ends right after MoE router+topk!
+    int seg_start = 0;
+    for (int lidx = 0; lidx < cfg.num_hidden_layers; ++lidx) {
+        if (cfg.layer_types[lidx] != LayerType::MoE) continue;
+        const int eslot = cfg.layer_type_slot[lidx];
+
+        // Capture [seg_start .. lidx-1] dense layers + lidx MoE pre-RMSNorm + FP32 router + topk
+        seg_pre_moe_exec_[eslot] = capture([&]() {
+            for (int l = seg_start; l < lidx; ++l) {
+                const bf16_t* d_in = (l % 2 == 0) ? d_hidden_a_ : d_hidden_b_;
+                bf16_t* d_out = (l % 2 == 0) ? d_hidden_b_ : d_hidden_a_;
+                const auto& lw = weights_->layers[l];
+                if (lw.type == LayerType::Mamba2) {
+                    const int mslot = cfg.layer_type_slot[l];
+                    kernels::rms_norm_bf16(d_in, lw.d_norm, d_norm_buf_, 1, H, cfg.rms_norm_eps, compute_stream_);
+                    kernels::linear_bf16(cublas_, d_norm_buf_, lw.d_ssm_in, d_ssm_proj_, 1, cfg.mamba_in_proj_dim, H);
+                    kernels::mamba2_conv1d_silu(
+                        d_ssm_proj_, lw.d_conv1d_w, lw.d_conv1d_b,
+                        state_.d_conv_state[mslot], d_ssm_xbc_,
+                        1, cfg.mamba_in_proj_dim, cfg.mamba_d_inner, cfg.mamba_conv_dim, cfg.conv_kernel, compute_stream_);
+                    kernels::mamba2_ssm_scan_f32(
+                        d_ssm_xbc_, d_ssm_proj_, lw.d_dt_bias, lw.d_ssm_a, lw.d_ssm_d,
+                        state_.d_ssm_state[mslot], d_ssm_y_,
+                        1, cfg.mamba_in_proj_dim, cfg.mamba_d_inner, cfg.mamba_conv_dim,
+                        cfg.mamba_num_heads, cfg.mamba_head_dim, cfg.ssm_state_size, cfg.n_groups, compute_stream_);
+                    kernels::mamba2_gated_group_rmsnorm(
+                        d_ssm_y_, d_ssm_proj_, lw.d_ssm_norm, d_ssm_normed_,
+                        1, cfg.mamba_in_proj_dim, cfg.mamba_d_inner, cfg.n_groups, cfg.rms_norm_eps, compute_stream_);
+                    kernels::linear_bf16(cublas_, d_ssm_normed_, lw.d_ssm_out, d_mixer_out_, 1, H, cfg.mamba_d_inner);
+                    kernels::add_residual_bf16(d_in, d_mixer_out_, d_out, H, compute_stream_);
+                } else if (lw.type == LayerType::Attention) {
+                    const int aslot = cfg.layer_type_slot[l];
+                    kernels::rms_norm_bf16(d_in, lw.d_norm, d_norm_buf_, 1, H, cfg.rms_norm_eps, compute_stream_);
+                    kernels::linear_bf16(cublas_, d_norm_buf_, lw.d_q_proj, d_q_, 1, q_dim, H);
+                    kernels::linear_bf16(cublas_, d_norm_buf_, lw.d_k_proj, d_k_, 1, kv_dim, H);
+                    kernels::linear_bf16(cublas_, d_norm_buf_, lw.d_v_proj, d_v_, 1, kv_dim, H);
+                    kernels::kv_cache_append_decode_bf16(
+                        d_k_, d_v_, state_.d_k_cache[aslot], state_.d_v_cache[aslot],
+                        d_past_len_, state_.max_seq_len(), cfg.num_key_value_heads, cfg.head_dim, compute_stream_);
+                    kernels::gqa_decode_attention_bf16(
+                        d_q_, state_.d_k_cache[aslot], state_.d_v_cache[aslot], d_attn_out_,
+                        d_past_len_, state_.max_seq_len(),
+                        cfg.num_attention_heads, cfg.num_key_value_heads, cfg.head_dim, attn_scale, compute_stream_);
+                    kernels::linear_bf16(cublas_, d_attn_out_, lw.d_o_proj, d_mixer_out_, 1, H, q_dim);
+                    kernels::add_residual_bf16(d_in, d_mixer_out_, d_out, H, compute_stream_);
+                }
+            }
+            // Now layer `lidx` (MoE): pre-RMSNorm + FP32 router + top-6 selection
+            const bf16_t* d_moe_in = (lidx % 2 == 0) ? d_hidden_a_ : d_hidden_b_;
+            const auto& mlw = weights_->layers[lidx];
+            kernels::rms_norm_bf16(d_moe_in, mlw.d_norm, d_norm_buf_, 1, H, cfg.rms_norm_eps, compute_stream_);
+            kernels::cast_bf16_to_f32(d_norm_buf_, d_norm_f32_, H, compute_stream_);
+            kernels::linear_f32(cublas_, d_norm_f32_, mlw.d_gate_weight, d_router_logits_, 1, E, H);
+            kernels::moe_router_topk_f32(
+                d_router_logits_, mlw.d_e_score_correction_bias, d_topk_indices_, d_topk_weights_,
+                1, E, K_top, cfg.routed_scaling_factor, compute_stream_);
+        });
+
+        // Capture shared expert for MoE layer `lidx` (runs on compute_stream_ concurrently with D2H + LRU + PCIe DMA + CPU AVX-512)
+        const auto& mlw = weights_->layers[lidx];
+        moe_shared_exec_[eslot] = capture([&]() {
+            kernels::linear_bf16(cublas_, d_norm_buf_, mlw.d_shared_up, d_shared_mid_, 1, I_sh, H);
+            kernels::relu2_bf16_inplace(d_shared_mid_, I_sh, compute_stream_);
+            kernels::linear_bf16(cublas_, d_shared_mid_, mlw.d_shared_down, d_shared_out_, 1, H, I_sh);
+        });
+
+        seg_start = lidx + 1;
+    }
+
+    // Final tail graphs: layer 51 is odd (MoE -> writes d_hidden_a_), so norm_f always reads d_hidden_a_!
+    tail_argmax_exec_ = capture([&]() {
+        kernels::rms_norm_bf16(d_hidden_a_, weights_->d_norm_f, d_norm_buf_, 1, H, cfg.rms_norm_eps, compute_stream_);
+        kernels::linear_bf16_to_f32(cublas_, d_norm_buf_, weights_->d_lm_head, d_logits_slice_, 1, cfg.vocab_size, H);
+        kernels::argmax_f32(d_logits_slice_, cfg.vocab_size, d_argmax_vals_, d_argmax_idx_, d_argmax_out_, compute_stream_);
+    });
+    tail_logits_exec_ = capture([&]() {
+        kernels::rms_norm_bf16(d_hidden_a_, weights_->d_norm_f, d_norm_buf_, 1, H, cfg.rms_norm_eps, compute_stream_);
+        kernels::linear_bf16_to_f32(cublas_, d_norm_buf_, weights_->d_lm_head, d_logits_slice_, 1, cfg.vocab_size, H);
+    });
+
+    graphs_ready_ = true;
 }
 
 void CascadeEngine::release() {
+    destroy_decode_graphs();
+    cpu_pool_.shutdown();
+    expert_cache_.release();
+
     auto free_ptr = [](auto*& p) {
         if (p) { cudaFree(p); p = nullptr; }
     };
+    auto free_host = [](auto*& p) {
+        if (p) { cudaFreeHost(p); p = nullptr; }
+    };
+    free_host(h_emb_stage_);
+    free_host(h_tok_id_pinned_);
+    free_host(h_past_len_pinned_);
+    free_host(h_argmax_pinned_);
+    free_host(h_topk_idx_pinned_);
+    free_host(h_topk_w_pinned_);
+    free_host(h_sorted_w_pinned_);
+    free_host(h_norm_x_pinned_);
+    free_host(h_cpu_exp_out_pinned_);
+
     free_ptr(d_token_ids_);
+    free_ptr(d_past_len_);
     free_ptr(d_hidden_a_);
     free_ptr(d_hidden_b_);
     free_ptr(d_norm_buf_);
     free_ptr(d_mixer_out_);
     free_ptr(d_logits_slice_);
+    free_ptr(d_argmax_vals_);
+    free_ptr(d_argmax_idx_);
+    free_ptr(d_argmax_out_);
     free_ptr(d_q_);
     free_ptr(d_k_);
     free_ptr(d_v_);
@@ -96,9 +363,12 @@ void CascadeEngine::release() {
     free_ptr(d_router_logits_);
     free_ptr(d_topk_indices_);
     free_ptr(d_topk_weights_);
+    free_ptr(d_sorted_w_);
+    free_ptr(d_exp_slot_out_);
     free_ptr(d_exp_w_up_);
     free_ptr(d_exp_w_down_);
     free_ptr(d_exp_iq4_slab_);
+    free_ptr(d_exp_iq4_uncached_);
     free_ptr(d_exp_w_f32_);
     free_ptr(d_exp_in_f32_);
     free_ptr(d_exp_out_f32_);
@@ -114,9 +384,29 @@ void CascadeEngine::release() {
     free_ptr(d_ssm_y_);
     free_ptr(d_ssm_normed_);
     workspace_bytes_ = 0;
+
+    auto destroy_ev = [](cudaEvent_t& e) {
+        if (e) { cudaEventDestroy(e); e = nullptr; }
+    };
+    destroy_ev(ev_router_done_);
+    destroy_ev(ev_d2h_done_);
+    destroy_ev(ev_w_ready_);
+    destroy_ev(ev_cpu_out_ready_);
+    for (int i = 0; i < 6; ++i) destroy_ev(ev_miss_ready_[i]);
+    destroy_ev(ev_prof_a_);
+    destroy_ev(ev_prof_b_);
+
     if (cublas_ != nullptr) {
         cublasDestroy(cublas_);
         cublas_ = nullptr;
+    }
+    if (compute_stream_ != nullptr) {
+        cudaStreamDestroy(compute_stream_);
+        compute_stream_ = nullptr;
+    }
+    if (copy_stream_ != nullptr) {
+        cudaStreamDestroy(copy_stream_);
+        copy_stream_ = nullptr;
     }
     state_.release();
     weights_ = nullptr;
@@ -127,11 +417,28 @@ void CascadeEngine::forward_embeddings(const int32_t* h_token_ids, int T, bf16_t
     if (T <= 0 || T > max_chunk_tokens_) {
         throw std::runtime_error("forward_embeddings: invalid T");
     }
+    const int H = weights_->config().hidden_size;
+    if (weights_->embeddings_on_host()) {
+        if (T == 1) {
+            const uint16_t* src = weights_->h_embeddings_pinned + static_cast<size_t>(h_token_ids[0]) * H;
+            CUDA_CHECK(cudaMemcpyAsync(d_out, src, static_cast<size_t>(H) * sizeof(bf16_t),
+                                       cudaMemcpyHostToDevice, compute_stream_));
+        } else {
+            for (int t = 0; t < T; ++t) {
+                const uint16_t* src = weights_->h_embeddings_pinned + static_cast<size_t>(h_token_ids[t]) * H;
+                std::memcpy(h_emb_stage_ + static_cast<size_t>(t) * H, src, static_cast<size_t>(H) * sizeof(uint16_t));
+            }
+            CUDA_CHECK(cudaMemcpyAsync(d_out, h_emb_stage_, static_cast<size_t>(T) * H * sizeof(bf16_t),
+                                       cudaMemcpyHostToDevice, compute_stream_));
+        }
+        return;
+    }
     if (!weights_->d_embeddings) {
         throw std::runtime_error("forward_embeddings: embeddings weight not loaded");
     }
-    CUDA_CHECK(cudaMemcpy(d_token_ids_, h_token_ids, static_cast<size_t>(T) * sizeof(int32_t), cudaMemcpyHostToDevice));
-    kernels::embedding_lookup_bf16(weights_->d_embeddings, d_token_ids_, d_out, T, weights_->config().hidden_size);
+    CUDA_CHECK(cudaMemcpyAsync(d_token_ids_, h_token_ids, static_cast<size_t>(T) * sizeof(int32_t),
+                               cudaMemcpyHostToDevice, compute_stream_));
+    kernels::embedding_lookup_bf16(weights_->d_embeddings, d_token_ids_, d_out, T, H, compute_stream_);
 }
 
 void CascadeEngine::forward_attention_layer(int layer_idx, const bf16_t* d_x_in, int T, bf16_t* d_x_out) {
@@ -154,30 +461,25 @@ void CascadeEngine::forward_attention_layer(int layer_idx, const bf16_t* d_x_in,
     const int q_dim = cfg.num_attention_heads * cfg.head_dim;
     const int kv_dim = cfg.num_key_value_heads * cfg.head_dim;
 
-    // 1. Pre-RMSNorm
-    kernels::rms_norm_bf16(d_x_in, lw.d_norm, d_norm_buf_, T, H, cfg.rms_norm_eps);
-
-    // 2. Q, K, V projections (NoPE — no RoPE applied)
+    kernels::rms_norm_bf16(d_x_in, lw.d_norm, d_norm_buf_, T, H, cfg.rms_norm_eps, compute_stream_);
     kernels::linear_bf16(cublas_, d_norm_buf_, lw.d_q_proj, d_q_, T, q_dim, H);
     kernels::linear_bf16(cublas_, d_norm_buf_, lw.d_k_proj, d_k_, T, kv_dim, H);
     kernels::linear_bf16(cublas_, d_norm_buf_, lw.d_v_proj, d_v_, T, kv_dim, H);
 
-    // 3. Append K, V into layer KV cache
     bf16_t* k_cache = state_.d_k_cache[attn_slot];
     bf16_t* v_cache = state_.d_v_cache[attn_slot];
-    kernels::kv_cache_append_bf16(d_k_, d_v_, k_cache, v_cache, T, past_len, state_.max_seq_len(), cfg.num_key_value_heads, cfg.head_dim);
+    kernels::kv_cache_append_bf16(d_k_, d_v_, k_cache, v_cache, T, past_len, state_.max_seq_len(),
+                                  cfg.num_key_value_heads, cfg.head_dim, compute_stream_);
 
-    // 4. Causal GQA attention
     const float scale = 1.0f / std::sqrt(static_cast<float>(cfg.head_dim));
     kernels::gqa_causal_attention_bf16(
         d_q_, k_cache, v_cache, d_attn_out_, T, past_len, state_.max_seq_len(),
-        cfg.num_attention_heads, cfg.num_key_value_heads, cfg.head_dim, scale);
+        cfg.num_attention_heads, cfg.num_key_value_heads, cfg.head_dim, scale, compute_stream_);
 
     state_.set_attn_seq_len(attn_slot, past_len + T);
 
-    // 5. Output projection + BF16 residual add
     kernels::linear_bf16(cublas_, d_attn_out_, lw.d_o_proj, d_mixer_out_, T, H, q_dim);
-    kernels::add_residual_bf16(d_x_in, d_mixer_out_, d_x_out, static_cast<int64_t>(T) * H);
+    kernels::add_residual_bf16(d_x_in, d_mixer_out_, d_x_out, static_cast<int64_t>(T) * H, compute_stream_);
 }
 
 void CascadeEngine::forward_moe_layer(int layer_idx, const bf16_t* d_x_in, int T, bf16_t* d_x_out, MoeDebugOut* dbg) {
@@ -195,21 +497,20 @@ void CascadeEngine::forward_moe_layer(int layer_idx, const bf16_t* d_x_in, int T
     const int K = cfg.num_experts_per_tok;
     const int I_exp = cfg.moe_intermediate_size;
     const int I_sh = cfg.moe_shared_expert_intermediate_size;
+    const int eslot = cfg.layer_type_slot[layer_idx];
 
-    // 1. Pre-RMSNorm
-    kernels::rms_norm_bf16(d_x_in, lw.d_norm, d_norm_buf_, T, H, cfg.rms_norm_eps);
-
-    // 2. FP32 Router linear + sigmoid + e_score_correction_bias top-6 selection + normalized scaling (2.5)
-    kernels::cast_bf16_to_f32(d_norm_buf_, d_norm_f32_, static_cast<int64_t>(T) * H);
+    kernels::rms_norm_bf16(d_x_in, lw.d_norm, d_norm_buf_, T, H, cfg.rms_norm_eps, compute_stream_);
+    kernels::cast_bf16_to_f32(d_norm_buf_, d_norm_f32_, static_cast<int64_t>(T) * H, compute_stream_);
     kernels::linear_f32(cublas_, d_norm_f32_, lw.d_gate_weight, d_router_logits_, T, E, H);
     kernels::moe_router_topk_f32(
         d_router_logits_, lw.d_e_score_correction_bias, d_topk_indices_, d_topk_weights_,
-        T, E, K, cfg.routed_scaling_factor);
+        T, E, K, cfg.routed_scaling_factor, compute_stream_);
 
     std::vector<int32_t> h_idx(static_cast<size_t>(T) * K);
     std::vector<float> h_w(static_cast<size_t>(T) * K);
-    CUDA_CHECK(cudaMemcpy(h_idx.data(), d_topk_indices_, h_idx.size() * sizeof(int32_t), cudaMemcpyDeviceToHost));
-    CUDA_CHECK(cudaMemcpy(h_w.data(), d_topk_weights_, h_w.size() * sizeof(float), cudaMemcpyDeviceToHost));
+    CUDA_CHECK(cudaMemcpyAsync(h_idx.data(), d_topk_indices_, h_idx.size() * sizeof(int32_t), cudaMemcpyDeviceToHost, compute_stream_));
+    CUDA_CHECK(cudaMemcpyAsync(h_w.data(), d_topk_weights_, h_w.size() * sizeof(float), cudaMemcpyDeviceToHost, compute_stream_));
+    CUDA_CHECK(cudaStreamSynchronize(compute_stream_));
 
     if (dbg != nullptr) {
         dbg->router_logits.resize(static_cast<size_t>(T) * E);
@@ -219,7 +520,6 @@ void CascadeEngine::forward_moe_layer(int layer_idx, const bf16_t* d_x_in, int T
         dbg->topk_weights = h_w;
     }
 
-    // 3. Routed experts grouped by active expert ID (FP32 accumulation across top-6, consistent prefill & decode)
     std::vector<std::vector<int32_t>> bucket_tok(E);
     std::vector<std::vector<float>> bucket_w(E);
     for (int t = 0; t < T; ++t) {
@@ -230,7 +530,7 @@ void CascadeEngine::forward_moe_layer(int layer_idx, const bf16_t* d_x_in, int T
         }
     }
 
-    CUDA_CHECK(cudaMemset(d_mixer_out_, 0, static_cast<size_t>(T) * H * sizeof(bf16_t)));
+    CUDA_CHECK(cudaMemsetAsync(d_mixer_out_, 0, static_cast<size_t>(T) * H * sizeof(bf16_t), compute_stream_));
     const bool use_iq4 = weights_->experts_are_iq4();
     const size_t exp_w_bytes = static_cast<size_t>(I_exp) * H * sizeof(bf16_t);
 
@@ -238,50 +538,273 @@ void CascadeEngine::forward_moe_layer(int layer_idx, const bf16_t* d_x_in, int T
         const int M = static_cast<int>(bucket_tok[e].size());
         if (M == 0) continue;
 
-        CUDA_CHECK(cudaMemcpy(d_exp_tok_idx_, bucket_tok[e].data(), static_cast<size_t>(M) * sizeof(int32_t), cudaMemcpyHostToDevice));
-        CUDA_CHECK(cudaMemcpy(d_exp_tok_w_, bucket_w[e].data(), static_cast<size_t>(M) * sizeof(float), cudaMemcpyHostToDevice));
-        kernels::moe_gather_tokens_bf16(d_norm_buf_, d_exp_tok_idx_, d_exp_in_, M, H);
+        if (opts_.track_prefill_counts && T > 1) {
+            expert_cache_.record_prefill_use(eslot * E + e, static_cast<uint32_t>(M));
+        }
+
+        CUDA_CHECK(cudaMemcpyAsync(d_exp_tok_idx_, bucket_tok[e].data(), static_cast<size_t>(M) * sizeof(int32_t), cudaMemcpyHostToDevice, compute_stream_));
+        CUDA_CHECK(cudaMemcpyAsync(d_exp_tok_w_, bucket_w[e].data(), static_cast<size_t>(M) * sizeof(float), cudaMemcpyHostToDevice, compute_stream_));
+        kernels::moe_gather_tokens_bf16(d_norm_buf_, d_exp_tok_idx_, d_exp_in_, M, H, compute_stream_);
 
         if (use_iq4) {
-            CUDA_CHECK(cudaMemcpy(d_exp_iq4_slab_, lw.h_expert_iq4[e], weights_->expert_stride_bytes(), cudaMemcpyHostToDevice));
-            const uint8_t* d_up_qs = d_exp_iq4_slab_;
-            const uint16_t* d_up_sc = reinterpret_cast<const uint16_t*>(d_exp_iq4_slab_ + weights_->expert_up_qs_bytes());
-            const uint8_t* d_dn_qs = d_exp_iq4_slab_ + weights_->expert_up_bytes();
+            // Reuse VRAM cache hit if resident during prefill, otherwise copy from pinned RAM into staging slab
+            const uint8_t* d_slab = nullptr;
+            if (expert_cache_.enabled()) {
+                const int cslot = expert_cache_.lookup_hit(eslot * E + e);
+                if (cslot >= 0) {
+                    d_slab = expert_cache_.slot_ptr(cslot);
+                    expert_cache_.unpin_all_active();
+                }
+            }
+            if (d_slab == nullptr) {
+                CUDA_CHECK(cudaMemcpyAsync(d_exp_iq4_slab_, lw.h_expert_iq4[e], weights_->expert_stride_bytes(),
+                                           cudaMemcpyHostToDevice, compute_stream_));
+                d_slab = d_exp_iq4_slab_;
+            }
+            const uint8_t* d_up_qs = d_slab;
+            const uint16_t* d_up_sc = reinterpret_cast<const uint16_t*>(d_slab + weights_->expert_up_qs_bytes());
+            const uint8_t* d_dn_qs = d_slab + weights_->expert_up_bytes();
             const uint16_t* d_dn_sc = reinterpret_cast<const uint16_t*>(d_dn_qs + weights_->expert_dn_qs_bytes());
 
             if (M == 1) {
-                kernels::gemv_iq4_nl_bf16(d_exp_in_, d_up_qs, d_up_sc, d_exp_mid_, 1, I_exp, H);
-                kernels::relu2_bf16_inplace(d_exp_mid_, static_cast<int64_t>(I_exp));
-                kernels::gemv_iq4_nl_bf16(d_exp_mid_, d_dn_qs, d_dn_sc, d_exp_out_, 1, H, I_exp);
+                kernels::gemv_iq4_nl_bf16(d_exp_in_, d_up_qs, d_up_sc, d_exp_mid_, 1, I_exp, H, /*fuse_relu2=*/true, compute_stream_);
+                kernels::gemv_iq4_nl_bf16(d_exp_mid_, d_dn_qs, d_dn_sc, d_exp_out_, 1, H, I_exp, /*fuse_relu2=*/false, compute_stream_);
             } else {
-                kernels::dequant_iq4_nl_to_f32(d_up_qs, d_up_sc, d_exp_w_f32_, I_exp, H);
-                kernels::cast_bf16_to_f32(d_exp_in_, d_exp_in_f32_, static_cast<int64_t>(M) * H);
+                kernels::dequant_iq4_nl_to_f32(d_up_qs, d_up_sc, d_exp_w_f32_, I_exp, H, compute_stream_);
+                kernels::cast_bf16_to_f32(d_exp_in_, d_exp_in_f32_, static_cast<int64_t>(M) * H, compute_stream_);
                 kernels::linear_f32(cublas_, d_exp_in_f32_, d_exp_w_f32_, d_exp_out_f32_, M, I_exp, H);
-                kernels::cast_f32_to_bf16(d_exp_out_f32_, d_exp_mid_, static_cast<int64_t>(M) * I_exp);
-                kernels::relu2_bf16_inplace(d_exp_mid_, static_cast<int64_t>(M) * I_exp);
-                kernels::dequant_iq4_nl_to_f32(d_dn_qs, d_dn_sc, d_exp_w_f32_, H, I_exp);
-                kernels::cast_bf16_to_f32(d_exp_mid_, d_exp_in_f32_, static_cast<int64_t>(M) * I_exp);
+                kernels::cast_f32_to_bf16(d_exp_out_f32_, d_exp_mid_, static_cast<int64_t>(M) * I_exp, compute_stream_);
+                kernels::relu2_bf16_inplace(d_exp_mid_, static_cast<int64_t>(M) * I_exp, compute_stream_);
+                kernels::dequant_iq4_nl_to_f32(d_dn_qs, d_dn_sc, d_exp_w_f32_, H, I_exp, compute_stream_);
+                kernels::cast_bf16_to_f32(d_exp_mid_, d_exp_in_f32_, static_cast<int64_t>(M) * I_exp, compute_stream_);
                 kernels::linear_f32(cublas_, d_exp_in_f32_, d_exp_w_f32_, d_exp_out_f32_, M, H, I_exp);
-                kernels::cast_f32_to_bf16(d_exp_out_f32_, d_exp_out_, static_cast<int64_t>(M) * H);
+                kernels::cast_f32_to_bf16(d_exp_out_f32_, d_exp_out_, static_cast<int64_t>(M) * H, compute_stream_);
             }
         } else {
-            CUDA_CHECK(cudaMemcpy(d_exp_w_up_, lw.h_expert_up[e], exp_w_bytes, cudaMemcpyHostToDevice));
-            CUDA_CHECK(cudaMemcpy(d_exp_w_down_, lw.h_expert_down[e], exp_w_bytes, cudaMemcpyHostToDevice));
+            CUDA_CHECK(cudaMemcpyAsync(d_exp_w_up_, lw.h_expert_up[e], exp_w_bytes, cudaMemcpyHostToDevice, compute_stream_));
+            CUDA_CHECK(cudaMemcpyAsync(d_exp_w_down_, lw.h_expert_down[e], exp_w_bytes, cudaMemcpyHostToDevice, compute_stream_));
             kernels::linear_bf16(cublas_, d_exp_in_, d_exp_w_up_, d_exp_mid_, M, I_exp, H);
-            kernels::relu2_bf16_inplace(d_exp_mid_, static_cast<int64_t>(M) * I_exp);
+            kernels::relu2_bf16_inplace(d_exp_mid_, static_cast<int64_t>(M) * I_exp, compute_stream_);
             kernels::linear_bf16(cublas_, d_exp_mid_, d_exp_w_down_, d_exp_out_, M, H, I_exp);
         }
-        kernels::moe_scatter_weighted_add_bf16(d_exp_out_, d_exp_tok_idx_, d_exp_tok_w_, d_mixer_out_, M, H);
+        kernels::moe_scatter_weighted_add_bf16(d_exp_out_, d_exp_tok_idx_, d_exp_tok_w_, d_mixer_out_, M, H, compute_stream_);
     }
 
-    // 4. Shared expert (always active, non-gated relu2, scale 1.0)
     kernels::linear_bf16(cublas_, d_norm_buf_, lw.d_shared_up, d_shared_mid_, T, I_sh, H);
-    kernels::relu2_bf16_inplace(d_shared_mid_, static_cast<int64_t>(T) * I_sh);
+    kernels::relu2_bf16_inplace(d_shared_mid_, static_cast<int64_t>(T) * I_sh, compute_stream_);
     kernels::linear_bf16(cublas_, d_shared_mid_, lw.d_shared_down, d_shared_out_, T, H, I_sh);
 
-    // 5. Combine routed + shared + block residual (BF16)
-    kernels::add_residual_bf16(d_mixer_out_, d_shared_out_, d_mixer_out_, static_cast<int64_t>(T) * H);
-    kernels::add_residual_bf16(d_x_in, d_mixer_out_, d_x_out, static_cast<int64_t>(T) * H);
+    kernels::add_residual_bf16(d_mixer_out_, d_shared_out_, d_mixer_out_, static_cast<int64_t>(T) * H, compute_stream_);
+    kernels::add_residual_bf16(d_x_in, d_mixer_out_, d_x_out, static_cast<int64_t>(T) * H, compute_stream_);
+}
+
+// Fast streaming T=1 MoE execution:
+//   - Assumes pre-RMSNorm + FP32 router + topk ALREADY ran on compute_stream_ (via graph or profiled op).
+//   - Overlaps copy_stream_ D2H + host LRU lookup + copy_stream_ async H2D misses + CPU AVX-512 misses
+//     with compute_stream_ shared expert + GPU cache hits!
+//   - Zero per-token host allocations; exact HF ascending expert-ID BF16 combine order (numerically transparent).
+void CascadeEngine::forward_moe_decode_streaming(int layer_idx, int eslot, const bf16_t* d_x_in, bf16_t* d_x_out) {
+    const auto& cfg = weights_->config();
+    const auto& lw = weights_->layers[layer_idx];
+    const int H = cfg.hidden_size;
+    const int E = cfg.n_routed_experts;
+    const int I_exp = cfg.moe_intermediate_size;
+    const int I_sh = cfg.moe_shared_expert_intermediate_size;
+    const size_t stride = weights_->expert_stride_bytes();
+    const bool prof = opts_.enable_profile_timing;
+
+    // 1. Signal copy_stream_ to pull top-6 indices/weights (+ x_norm if CPU share active) to pinned host memory
+    CUDA_CHECK(cudaEventRecord(ev_router_done_, compute_stream_));
+    CUDA_CHECK(cudaStreamWaitEvent(copy_stream_, ev_router_done_, 0));
+    CUDA_CHECK(cudaMemcpyAsync(h_topk_idx_pinned_, d_topk_indices_, 6 * sizeof(int32_t), cudaMemcpyDeviceToHost, copy_stream_));
+    CUDA_CHECK(cudaMemcpyAsync(h_topk_w_pinned_, d_topk_weights_, 6 * sizeof(float), cudaMemcpyDeviceToHost, copy_stream_));
+    if (opts_.cpu_miss_share > 0.0f) {
+        CUDA_CHECK(cudaMemcpyAsync(h_norm_x_pinned_, d_norm_buf_, static_cast<size_t>(H) * sizeof(bf16_t),
+                                   cudaMemcpyDeviceToHost, copy_stream_));
+        expert_cache_.stats().pcie_misc_bytes += static_cast<size_t>(H) * sizeof(bf16_t);
+    }
+    CUDA_CHECK(cudaEventRecord(ev_d2h_done_, copy_stream_));
+
+    // 2. IMMEDIATELY launch shared expert on compute_stream_ (hides D2H + LRU + H2D startup latency!)
+    if (prof) {
+        CUDA_CHECK(cudaEventRecord(ev_prof_a_, compute_stream_));
+    }
+    if (graphs_ready_ && !prof) {
+        CUDA_CHECK(cudaGraphLaunch(moe_shared_exec_[eslot], compute_stream_));
+    } else {
+        kernels::linear_bf16(cublas_, d_norm_buf_, lw.d_shared_up, d_shared_mid_, 1, I_sh, H);
+        kernels::relu2_bf16_inplace(d_shared_mid_, I_sh, compute_stream_);
+        kernels::linear_bf16(cublas_, d_shared_mid_, lw.d_shared_down, d_shared_out_, 1, H, I_sh);
+    }
+    if (prof) {
+        CUDA_CHECK(cudaEventRecord(ev_prof_b_, compute_stream_));
+    }
+
+    // 3. Wait for router D2H on copy_stream_ (~8 us, finishes well before shared expert finishes)
+    CUDA_CHECK(cudaEventSynchronize(ev_d2h_done_));
+    if (prof) {
+        // Defer collecting shared_ms until compute_stream_ reaches ev_prof_b_ below
+    }
+
+    // Insertion-sort the 6 selected experts in strict ascending expert-ID order (zero allocations)
+    int32_t s_idx[6];
+    float s_w[6];
+    for (int k = 0; k < 6; ++k) {
+        s_idx[k] = h_topk_idx_pinned_[k];
+        s_w[k] = h_topk_w_pinned_[k];
+    }
+    for (int i = 1; i < 6; ++i) {
+        const int32_t ki = s_idx[i];
+        const float wi = s_w[i];
+        int j = i - 1;
+        while (j >= 0 && s_idx[j] > ki) {
+            s_idx[j + 1] = s_idx[j];
+            s_w[j + 1] = s_w[j];
+            --j;
+        }
+        s_idx[j + 1] = ki;
+        s_w[j + 1] = wi;
+    }
+    for (int k = 0; k < 6; ++k) h_sorted_w_pinned_[k] = s_w[k];
+    CUDA_CHECK(cudaMemcpyAsync(d_sorted_w_, h_sorted_w_pinned_, 6 * sizeof(float), cudaMemcpyHostToDevice, copy_stream_));
+    CUDA_CHECK(cudaEventRecord(ev_w_ready_, copy_stream_));
+
+    // 4. O(1) VRAM LRU Cache classification (zero allocations)
+    struct HitItem { int slot_k; const uint8_t* d_slab; };
+    struct MissItem { int slot_k; int e; int key; const uint8_t* d_dst; };
+    HitItem hits[6];
+    MissItem gpu_misses[6];
+    CpuExpertTask cpu_tasks[6];
+    int cpu_slot_k[6];
+    int n_hits = 0, n_gpu_miss = 0, n_cpu = 0;
+
+    // First pass: lookup hits so all hit slots are pinned BEFORE any victim eviction!
+    int miss_slot_ks[6];
+    int miss_es[6];
+    int n_total_miss = 0;
+    for (int k = 0; k < 6; ++k) {
+        const int e = s_idx[k];
+        const int key = eslot * E + e;
+        const int cslot = expert_cache_.lookup_hit(key);
+        if (cslot >= 0) {
+            hits[n_hits++] = HitItem{k, expert_cache_.slot_ptr(cslot)};
+        } else {
+            miss_slot_ks[n_total_miss] = k;
+            miss_es[n_total_miss] = e;
+            ++n_total_miss;
+        }
+    }
+
+    // Second pass: partition misses between CPU AVX-512 and GPU async PCIe DMA
+    for (int m = 0; m < n_total_miss; ++m) {
+        const int k = miss_slot_ks[m];
+        const int e = miss_es[m];
+        const int key = eslot * E + e;
+
+        bool send_to_cpu = false;
+        if (opts_.cpu_miss_share > 0.0f) {
+            cpu_miss_credit_ += opts_.cpu_miss_share;
+            if (cpu_miss_credit_ >= 1.0f) {
+                cpu_miss_credit_ -= 1.0f;
+                send_to_cpu = true;
+            }
+        }
+
+        if (send_to_cpu) {
+            cpu_slot_k[n_cpu] = k;
+            cpu_tasks[n_cpu] = CpuExpertTask{
+                lw.h_expert_iq4[e],
+                h_cpu_exp_out_pinned_ + static_cast<size_t>(n_cpu) * H
+            };
+            ++n_cpu;
+            ++expert_cache_.stats().cpu_misses;
+        } else {
+            uint8_t* d_dst = nullptr;
+            if (expert_cache_.enabled()) {
+                const int vslot = expert_cache_.allocate_victim_slot(key);
+                d_dst = expert_cache_.slot_ptr(vslot);
+            } else {
+                d_dst = d_exp_iq4_uncached_ + static_cast<size_t>(n_gpu_miss) * stride;
+            }
+            CUDA_CHECK(cudaMemcpyAsync(d_dst, lw.h_expert_iq4[e], stride, cudaMemcpyHostToDevice, copy_stream_));
+            CUDA_CHECK(cudaEventRecord(ev_miss_ready_[n_gpu_miss], copy_stream_));
+            gpu_misses[n_gpu_miss++] = MissItem{k, e, key, d_dst};
+            ++expert_cache_.stats().gpu_misses;
+            expert_cache_.stats().pcie_expert_bytes += stride;
+        }
+    }
+
+    // 5. Kick off persistent AVX-512 CPU threads IMMEDIATELY (overlapping with GPU shared + hits + PCIe DMA!)
+    if (n_cpu > 0) {
+        cpu_pool_.submit(h_norm_x_pinned_, cpu_tasks, n_cpu);
+    }
+
+    // 6. Queue ALL GPU cache hits on compute_stream_ (runs right after shared expert, overlapping with PCIe DMA & CPU!)
+    auto launch_expert_gpu = [&](const uint8_t* d_slab, int slot_k) {
+        const uint8_t* d_up_qs = d_slab;
+        const uint16_t* d_up_sc = reinterpret_cast<const uint16_t*>(d_slab + weights_->expert_up_qs_bytes());
+        const uint8_t* d_dn_qs = d_slab + weights_->expert_up_bytes();
+        const uint16_t* d_dn_sc = reinterpret_cast<const uint16_t*>(d_dn_qs + weights_->expert_dn_qs_bytes());
+        bf16_t* d_dst_out = d_exp_slot_out_ + static_cast<size_t>(slot_k) * H;
+        kernels::gemv_iq4_nl_bf16(d_norm_buf_, d_up_qs, d_up_sc, d_exp_mid_, 1, I_exp, H, /*fuse_relu2=*/true, compute_stream_);
+        kernels::gemv_iq4_nl_bf16(d_exp_mid_, d_dn_qs, d_dn_sc, d_dst_out, 1, H, I_exp, /*fuse_relu2=*/false, compute_stream_);
+    };
+
+    if (prof) {
+        CUDA_CHECK(cudaEventSynchronize(ev_prof_b_));
+        stats_.moe_shared_ms += event_ms(ev_prof_a_, ev_prof_b_);
+        CUDA_CHECK(cudaEventRecord(ev_prof_a_, compute_stream_));
+    }
+
+    for (int h = 0; h < n_hits; ++h) {
+        launch_expert_gpu(hits[h].d_slab, hits[h].slot_k);
+    }
+
+    // 7. Queue GPU misses on compute_stream_, each waiting only for its own PCIe DMA event
+    for (int m = 0; m < n_gpu_miss; ++m) {
+        CUDA_CHECK(cudaStreamWaitEvent(compute_stream_, ev_miss_ready_[m], 0));
+        launch_expert_gpu(gpu_misses[m].d_dst, gpu_misses[m].slot_k);
+    }
+
+    expert_cache_.unpin_all_active();
+
+    if (prof) {
+        CUDA_CHECK(cudaEventRecord(ev_prof_b_, compute_stream_));
+    }
+
+    // 8. Wait for CPU AVX-512 workers (if any) and upload tiny 5.3 KB results over copy_stream_
+    if (n_cpu > 0) {
+        const auto t_cw0 = std::chrono::steady_clock::now();
+        cpu_pool_.wait();
+        if (prof) {
+            stats_.moe_cpu_wait_ms += elapsed_ms(t_cw0, std::chrono::steady_clock::now());
+        }
+        for (int c = 0; c < n_cpu; ++c) {
+            bf16_t* d_dst_out = d_exp_slot_out_ + static_cast<size_t>(cpu_slot_k[c]) * H;
+            CUDA_CHECK(cudaMemcpyAsync(d_dst_out, h_cpu_exp_out_pinned_ + static_cast<size_t>(c) * H,
+                                       static_cast<size_t>(H) * sizeof(bf16_t), cudaMemcpyHostToDevice, copy_stream_));
+            expert_cache_.stats().pcie_misc_bytes += static_cast<size_t>(H) * sizeof(bf16_t);
+        }
+        CUDA_CHECK(cudaEventRecord(ev_cpu_out_ready_, copy_stream_));
+        CUDA_CHECK(cudaStreamWaitEvent(compute_stream_, ev_cpu_out_ready_, 0));
+    } else {
+        CUDA_CHECK(cudaStreamWaitEvent(compute_stream_, ev_w_ready_, 0));
+    }
+
+    if (prof) {
+        CUDA_CHECK(cudaEventSynchronize(ev_prof_b_));
+        stats_.moe_routed_gpu_ms += event_ms(ev_prof_a_, ev_prof_b_);
+        CUDA_CHECK(cudaEventRecord(ev_prof_a_, compute_stream_));
+    }
+
+    // 9. Fused exact ascending expert-ID BF16 combine + shared + block residual
+    kernels::moe_combine_6_bf16(d_exp_slot_out_, d_sorted_w_, d_shared_out_, d_x_in, d_x_out, H, compute_stream_);
+
+    if (prof) {
+        CUDA_CHECK(cudaEventRecord(ev_prof_b_, compute_stream_));
+        CUDA_CHECK(cudaEventSynchronize(ev_prof_b_));
+        stats_.moe_combine_ms += event_ms(ev_prof_a_, ev_prof_b_);
+    }
 }
 
 void CascadeEngine::forward_mamba_layer(int layer_idx, const bf16_t* d_x_in, int T, bf16_t* d_x_out) {
@@ -297,34 +820,23 @@ void CascadeEngine::forward_mamba_layer(int layer_idx, const bf16_t* d_x_in, int
     const int mslot = cfg.layer_type_slot[layer_idx];
     const int H = cfg.hidden_size;
 
-    // 1. Pre-RMSNorm
-    kernels::rms_norm_bf16(d_x_in, lw.d_norm, d_norm_buf_, T, H, cfg.rms_norm_eps);
-
-    // 2. Input projection [T, 2688] -> [T, 10304] = [z: 4096 | xBC: 6144 | dt_raw: 64]
+    kernels::rms_norm_bf16(d_x_in, lw.d_norm, d_norm_buf_, T, H, cfg.rms_norm_eps, compute_stream_);
     kernels::linear_bf16(cublas_, d_norm_buf_, lw.d_ssm_in, d_ssm_proj_, T, cfg.mamba_in_proj_dim, H);
-
-    // 3. Causal depthwise conv1d (K=4, groups=6144) + bias + SiLU + 4-slot conv_state update
     kernels::mamba2_conv1d_silu(
         d_ssm_proj_, lw.d_conv1d_w, lw.d_conv1d_b,
         state_.d_conv_state[mslot], d_ssm_xbc_,
-        T, cfg.mamba_in_proj_dim, cfg.mamba_d_inner, cfg.mamba_conv_dim, cfg.conv_kernel);
-
-    // 4. Unified FP32 selective state space scan + D skip connection
+        T, cfg.mamba_in_proj_dim, cfg.mamba_d_inner, cfg.mamba_conv_dim, cfg.conv_kernel, compute_stream_);
     kernels::mamba2_ssm_scan_f32(
         d_ssm_xbc_, d_ssm_proj_,
         lw.d_dt_bias, lw.d_ssm_a, lw.d_ssm_d,
         state_.d_ssm_state[mslot], d_ssm_y_,
         T, cfg.mamba_in_proj_dim, cfg.mamba_d_inner, cfg.mamba_conv_dim,
-        cfg.mamba_num_heads, cfg.mamba_head_dim, cfg.ssm_state_size, cfg.n_groups);
-
-    // 5. Gated group RMSNorm (norm_before_gate = False: gate BEFORE group RMSNorm)
+        cfg.mamba_num_heads, cfg.mamba_head_dim, cfg.ssm_state_size, cfg.n_groups, compute_stream_);
     kernels::mamba2_gated_group_rmsnorm(
         d_ssm_y_, d_ssm_proj_, lw.d_ssm_norm, d_ssm_normed_,
-        T, cfg.mamba_in_proj_dim, cfg.mamba_d_inner, cfg.n_groups, cfg.rms_norm_eps);
-
-    // 6. Output projection [T, 4096] -> [T, 2688] + BF16 residual add
+        T, cfg.mamba_in_proj_dim, cfg.mamba_d_inner, cfg.n_groups, cfg.rms_norm_eps, compute_stream_);
     kernels::linear_bf16(cublas_, d_ssm_normed_, lw.d_ssm_out, d_mixer_out_, T, H, cfg.mamba_d_inner);
-    kernels::add_residual_bf16(d_x_in, d_mixer_out_, d_x_out, static_cast<int64_t>(T) * H);
+    kernels::add_residual_bf16(d_x_in, d_mixer_out_, d_x_out, static_cast<int64_t>(T) * H, compute_stream_);
 }
 
 void CascadeEngine::forward_lm_head(const bf16_t* d_x_in, int T, bool last_only, bf16_t* d_norm_out, float* d_logits_out) {
@@ -336,7 +848,7 @@ void CascadeEngine::forward_lm_head(const bf16_t* d_x_in, int T, bool last_only,
     }
     const auto& cfg = weights_->config();
     bf16_t* norm_dst = d_norm_out ? d_norm_out : d_norm_buf_;
-    kernels::rms_norm_bf16(d_x_in, weights_->d_norm_f, norm_dst, T, cfg.hidden_size, cfg.rms_norm_eps);
+    kernels::rms_norm_bf16(d_x_in, weights_->d_norm_f, norm_dst, T, cfg.hidden_size, cfg.rms_norm_eps, compute_stream_);
 
     if (d_logits_out != nullptr) {
         if (last_only) {
@@ -348,6 +860,143 @@ void CascadeEngine::forward_lm_head(const bf16_t* d_x_in, int T, bool last_only,
     }
 }
 
+int32_t CascadeEngine::decode_step_greedy(int32_t token_id, std::vector<float>* h_logits_out) {
+    const auto t_tot0 = std::chrono::steady_clock::now();
+    const auto& cfg = weights_->config();
+    const int H = cfg.hidden_size;
+    const int V = cfg.vocab_size;
+    const int past_len = state_.attn_seq_len(0);
+    if (past_len + 1 > state_.max_seq_len()) {
+        throw std::runtime_error("decode_step_greedy: KV cache overflow at seq_len=" + std::to_string(past_len));
+    }
+
+    const bool prof = opts_.enable_profile_timing;
+
+    // 1. Update device-side past_len and load embedding into d_hidden_a_ (zero host allocations)
+    if (prof) CUDA_CHECK(cudaEventRecord(ev_prof_a_, compute_stream_));
+    *h_past_len_pinned_ = past_len;
+    CUDA_CHECK(cudaMemcpyAsync(d_past_len_, h_past_len_pinned_, sizeof(int32_t), cudaMemcpyHostToDevice, compute_stream_));
+    if (weights_->embeddings_on_host()) {
+        const uint16_t* src = weights_->h_embeddings_pinned + static_cast<size_t>(token_id) * H;
+        CUDA_CHECK(cudaMemcpyAsync(d_hidden_a_, src, static_cast<size_t>(H) * sizeof(bf16_t),
+                                   cudaMemcpyHostToDevice, compute_stream_));
+    } else {
+        *h_tok_id_pinned_ = token_id;
+        CUDA_CHECK(cudaMemcpyAsync(d_token_ids_, h_tok_id_pinned_, sizeof(int32_t), cudaMemcpyHostToDevice, compute_stream_));
+        kernels::embedding_lookup_bf16(weights_->d_embeddings, d_token_ids_, d_hidden_a_, 1, H, compute_stream_);
+    }
+    if (prof) {
+        CUDA_CHECK(cudaEventRecord(ev_prof_b_, compute_stream_));
+        CUDA_CHECK(cudaEventSynchronize(ev_prof_b_));
+        stats_.embed_ms += event_ms(ev_prof_a_, ev_prof_b_);
+    }
+
+    // 2. Run all 52 layers via fused CUDA graphs (or per-layer profiled mode)
+    if (graphs_ready_ && !prof) {
+        for (int lidx = 0; lidx < cfg.num_hidden_layers; ++lidx) {
+            if (cfg.layer_types[lidx] != LayerType::MoE) continue;
+            const int eslot = cfg.layer_type_slot[lidx];
+            CUDA_CHECK(cudaGraphLaunch(seg_pre_moe_exec_[eslot], compute_stream_));
+            const bf16_t* d_in = (lidx % 2 == 0) ? d_hidden_a_ : d_hidden_b_;
+            bf16_t* d_out = (lidx % 2 == 0) ? d_hidden_b_ : d_hidden_a_;
+            forward_moe_decode_streaming(lidx, eslot, d_in, d_out);
+        }
+        for (int aslot = 0; aslot < cfg.num_attn_layers; ++aslot) {
+            state_.set_attn_seq_len(aslot, past_len + 1);
+        }
+    } else {
+        bf16_t* d_cur = d_hidden_a_;
+        bf16_t* d_nxt = d_hidden_b_;
+        for (int lidx = 0; lidx < cfg.num_hidden_layers; ++lidx) {
+            const LayerType lt = cfg.layer_types[lidx];
+            if (lt == LayerType::Mamba2) {
+                if (prof) CUDA_CHECK(cudaEventRecord(ev_prof_a_, compute_stream_));
+                forward_mamba_layer(lidx, d_cur, 1, d_nxt);
+                if (prof) {
+                    CUDA_CHECK(cudaEventRecord(ev_prof_b_, compute_stream_));
+                    CUDA_CHECK(cudaEventSynchronize(ev_prof_b_));
+                    stats_.mamba_ms += event_ms(ev_prof_a_, ev_prof_b_);
+                }
+            } else if (lt == LayerType::Attention) {
+                if (prof) CUDA_CHECK(cudaEventRecord(ev_prof_a_, compute_stream_));
+                forward_attention_layer(lidx, d_cur, 1, d_nxt);
+                if (prof) {
+                    CUDA_CHECK(cudaEventRecord(ev_prof_b_, compute_stream_));
+                    CUDA_CHECK(cudaEventSynchronize(ev_prof_b_));
+                    stats_.attn_ms += event_ms(ev_prof_a_, ev_prof_b_);
+                }
+            } else {
+                const int eslot = cfg.layer_type_slot[lidx];
+                const auto& mlw = weights_->layers[lidx];
+                if (prof) CUDA_CHECK(cudaEventRecord(ev_prof_a_, compute_stream_));
+                kernels::rms_norm_bf16(d_cur, mlw.d_norm, d_norm_buf_, 1, H, cfg.rms_norm_eps, compute_stream_);
+                kernels::cast_bf16_to_f32(d_norm_buf_, d_norm_f32_, H, compute_stream_);
+                kernels::linear_f32(cublas_, d_norm_f32_, mlw.d_gate_weight, d_router_logits_, 1, cfg.n_routed_experts, H);
+                kernels::moe_router_topk_f32(
+                    d_router_logits_, mlw.d_e_score_correction_bias, d_topk_indices_, d_topk_weights_,
+                    1, cfg.n_routed_experts, cfg.num_experts_per_tok, cfg.routed_scaling_factor, compute_stream_);
+                if (prof) {
+                    CUDA_CHECK(cudaEventRecord(ev_prof_b_, compute_stream_));
+                    CUDA_CHECK(cudaEventSynchronize(ev_prof_b_));
+                    stats_.moe_router_ms += event_ms(ev_prof_a_, ev_prof_b_);
+                }
+                forward_moe_decode_streaming(lidx, eslot, d_cur, d_nxt);
+            }
+            std::swap(d_cur, d_nxt);
+        }
+    }
+
+    // 3. Final norm + LM head + GPU argmax (or full logits copy if requested)
+    if (prof) CUDA_CHECK(cudaEventRecord(ev_prof_a_, compute_stream_));
+    int32_t next_tok = 0;
+    if (h_logits_out != nullptr) {
+        if (graphs_ready_ && !prof) {
+            CUDA_CHECK(cudaGraphLaunch(tail_logits_exec_, compute_stream_));
+        } else {
+            kernels::rms_norm_bf16(d_hidden_a_, weights_->d_norm_f, d_norm_buf_, 1, H, cfg.rms_norm_eps, compute_stream_);
+            kernels::linear_bf16_to_f32(cublas_, d_norm_buf_, weights_->d_lm_head, d_logits_slice_, 1, V, H);
+        }
+        h_logits_out->resize(V);
+        CUDA_CHECK(cudaMemcpyAsync(h_logits_out->data(), d_logits_slice_,
+                                   static_cast<size_t>(V) * sizeof(float), cudaMemcpyDeviceToHost, compute_stream_));
+        if (prof) CUDA_CHECK(cudaEventRecord(ev_prof_b_, compute_stream_));
+        CUDA_CHECK(cudaStreamSynchronize(compute_stream_));
+        float best_v = (*h_logits_out)[0];
+        for (int v = 1; v < V; ++v) {
+            if ((*h_logits_out)[v] > best_v) {
+                best_v = (*h_logits_out)[v];
+                next_tok = v;
+            }
+        }
+    } else {
+        if (graphs_ready_ && !prof) {
+            CUDA_CHECK(cudaGraphLaunch(tail_argmax_exec_, compute_stream_));
+        } else {
+            kernels::rms_norm_bf16(d_hidden_a_, weights_->d_norm_f, d_norm_buf_, 1, H, cfg.rms_norm_eps, compute_stream_);
+            kernels::linear_bf16_to_f32(cublas_, d_norm_buf_, weights_->d_lm_head, d_logits_slice_, 1, V, H);
+            kernels::argmax_f32(d_logits_slice_, V, d_argmax_vals_, d_argmax_idx_, d_argmax_out_, compute_stream_);
+        }
+        CUDA_CHECK(cudaMemcpyAsync(h_argmax_pinned_, d_argmax_out_, sizeof(int32_t), cudaMemcpyDeviceToHost, compute_stream_));
+        if (prof) CUDA_CHECK(cudaEventRecord(ev_prof_b_, compute_stream_));
+        CUDA_CHECK(cudaStreamSynchronize(compute_stream_));
+        next_tok = *h_argmax_pinned_;
+    }
+
+    if (prof) {
+        stats_.lm_head_ms += event_ms(ev_prof_a_, ev_prof_b_);
+    }
+    ++stats_.decode_tokens;
+    stats_.cache = expert_cache_.stats();
+    stats_.total_decode_ms += elapsed_ms(t_tot0, std::chrono::steady_clock::now());
+    return next_tok;
+}
+
+int CascadeEngine::seed_cache_from_prefill() {
+    if (!expert_cache_.enabled() || !weights_->experts_are_iq4()) return 0;
+    CUDA_CHECK(cudaStreamSynchronize(compute_stream_));
+    return expert_cache_.seed_from_prefill_counts(weights_->all_h_expert_iq4, copy_stream_);
+}
+
 void CascadeEngine::forward_tokens(const int32_t* h_token_ids, int T,
                                    std::vector<float>& h_last_logits_out,
                                    double* out_mean_nll,
@@ -355,6 +1004,13 @@ void CascadeEngine::forward_tokens(const int32_t* h_token_ids, int T,
     if (T <= 0) {
         throw std::runtime_error("forward_tokens: T must be positive");
     }
+
+    // Fast streaming / CUDA-graphed path for T==1 decode in .c3k mode (when no debug hooks or NLL requested)
+    if (T == 1 && hooks == nullptr && out_mean_nll == nullptr && weights_->experts_are_iq4()) {
+        decode_step_greedy(h_token_ids[0], &h_last_logits_out);
+        return;
+    }
+
     const auto& cfg = weights_->config();
     const int H = cfg.hidden_size;
     const int V = cfg.vocab_size;
@@ -375,6 +1031,7 @@ void CascadeEngine::forward_tokens(const int32_t* h_token_ids, int T,
 
         forward_embeddings(h_token_ids + offset, cT, d_cur);
         if (hooks && hooks->on_embeddings) {
+            CUDA_CHECK(cudaStreamSynchronize(compute_stream_));
             hooks->on_embeddings(d_cur, cT);
         }
 
@@ -383,11 +1040,13 @@ void CascadeEngine::forward_tokens(const int32_t* h_token_ids, int T,
             if (lt == LayerType::Mamba2) {
                 forward_mamba_layer(lidx, d_cur, cT, d_nxt);
                 if (hooks && hooks->on_layer_out) {
+                    CUDA_CHECK(cudaStreamSynchronize(compute_stream_));
                     hooks->on_layer_out(lidx, d_nxt, cT, nullptr);
                 }
             } else if (lt == LayerType::Attention) {
                 forward_attention_layer(lidx, d_cur, cT, d_nxt);
                 if (hooks && hooks->on_layer_out) {
+                    CUDA_CHECK(cudaStreamSynchronize(compute_stream_));
                     hooks->on_layer_out(lidx, d_nxt, cT, nullptr);
                 }
             } else {
@@ -395,27 +1054,28 @@ void CascadeEngine::forward_tokens(const int32_t* h_token_ids, int T,
                 const bool want_dbg = (hooks && hooks->on_layer_out && hooks->capture_moe_debug_for_layer[lidx]);
                 forward_moe_layer(lidx, d_cur, cT, d_nxt, want_dbg ? &dbg : nullptr);
                 if (hooks && hooks->on_layer_out) {
+                    CUDA_CHECK(cudaStreamSynchronize(compute_stream_));
                     hooks->on_layer_out(lidx, d_nxt, cT, want_dbg ? &dbg : nullptr);
                 }
             }
             std::swap(d_cur, d_nxt);
         }
 
-        // Final RMSNorm over chunk tokens
-        kernels::rms_norm_bf16(d_cur, weights_->d_norm_f, d_norm_buf_, cT, H, cfg.rms_norm_eps);
+        kernels::rms_norm_bf16(d_cur, weights_->d_norm_f, d_norm_buf_, cT, H, cfg.rms_norm_eps, compute_stream_);
         if (hooks && hooks->on_norm_f) {
+            CUDA_CHECK(cudaStreamSynchronize(compute_stream_));
             hooks->on_norm_f(d_norm_buf_, cT);
         }
 
-        // Compute prompt NLL over shift positions [offset .. min(offset+cT, T-1)) in 32-token slices
         if (out_mean_nll != nullptr && T > 1) {
             const int n_nll_in_chunk = is_last_chunk ? (cT - 1) : cT;
             for (int s0 = 0; s0 < n_nll_in_chunk; s0 += 32) {
                 const int sT = std::min(32, n_nll_in_chunk - s0);
                 const bf16_t* x_sub = d_norm_buf_ + static_cast<int64_t>(s0) * H;
                 kernels::linear_bf16_to_f32(cublas_, x_sub, weights_->d_lm_head, d_logits_slice_, sT, V, H);
-                CUDA_CHECK(cudaMemcpy(h_slice.data(), d_logits_slice_,
-                                      static_cast<size_t>(sT) * V * sizeof(float), cudaMemcpyDeviceToHost));
+                CUDA_CHECK(cudaMemcpyAsync(h_slice.data(), d_logits_slice_,
+                                           static_cast<size_t>(sT) * V * sizeof(float), cudaMemcpyDeviceToHost, compute_stream_));
+                CUDA_CHECK(cudaStreamSynchronize(compute_stream_));
                 for (int r = 0; r < sT; ++r) {
                     const float* row = h_slice.data() + static_cast<size_t>(r) * V;
                     const int target = h_token_ids[offset + s0 + r + 1];
@@ -434,13 +1094,13 @@ void CascadeEngine::forward_tokens(const int32_t* h_token_ids, int T,
             }
         }
 
-        // Last token logits
         if (is_last_chunk) {
             const bf16_t* last_row = d_norm_buf_ + static_cast<int64_t>(cT - 1) * H;
             kernels::linear_bf16_to_f32(cublas_, last_row, weights_->d_lm_head, d_logits_slice_, 1, V, H);
             h_last_logits_out.resize(V);
-            CUDA_CHECK(cudaMemcpy(h_last_logits_out.data(), d_logits_slice_,
-                                  static_cast<size_t>(V) * sizeof(float), cudaMemcpyDeviceToHost));
+            CUDA_CHECK(cudaMemcpyAsync(h_last_logits_out.data(), d_logits_slice_,
+                                       static_cast<size_t>(V) * sizeof(float), cudaMemcpyDeviceToHost, compute_stream_));
+            CUDA_CHECK(cudaStreamSynchronize(compute_stream_));
         }
     }
 

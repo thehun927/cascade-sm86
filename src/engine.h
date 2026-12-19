@@ -1,6 +1,8 @@
 #pragma once
 
 #include "common.h"
+#include "cpu_iq4_worker.h"
+#include "expert_cache.h"
 #include "model_config.h"
 #include "runtime_state.h"
 #include "safetensors_loader.h"
@@ -11,6 +13,39 @@
 #include <vector>
 
 namespace cascade {
+
+struct EngineOptions {
+    // VRAM hot-expert cache sizing:
+    //   -1 = auto-fit inside <= 7.5 GiB total VRAM (target ~7,350 MiB total incl. desktop/context)
+    //    0 = disabled (no VRAM expert cache)
+    //   >0 = explicit cache budget in MiB
+    int moe_cache_mib = -1;
+    // Fraction of MoE cache misses dispatched concurrently to CPU AVX-512 workers (0.0 .. 1.0)
+    float cpu_miss_share = 0.0f;
+    // Number of persistent AVX-512 CPU worker threads (when cpu_miss_share > 0)
+    int cpu_threads = 8;
+    // Enable CUDA-graphed single-slot decode segments
+    bool use_cuda_graphs = true;
+    // Enable per-layer-family GPU/host profiling timers during decode
+    bool enable_profile_timing = false;
+    // Record expert frequencies during prefill for optional cache seeding
+    bool track_prefill_counts = false;
+};
+
+struct DecodeStats {
+    uint64_t decode_tokens = 0;
+    ExpertCacheStats cache{};
+    double embed_ms = 0.0;
+    double mamba_ms = 0.0;
+    double attn_ms = 0.0;
+    double moe_router_ms = 0.0;
+    double moe_shared_ms = 0.0;
+    double moe_routed_gpu_ms = 0.0;
+    double moe_cpu_wait_ms = 0.0;
+    double moe_combine_ms = 0.0;
+    double lm_head_ms = 0.0;
+    double total_decode_ms = 0.0;
+};
 
 struct MoeDebugOut {
     std::vector<float> router_logits;  // [T, 128]
@@ -33,43 +68,101 @@ public:
     CascadeEngine(const CascadeEngine&) = delete;
     CascadeEngine& operator=(const CascadeEngine&) = delete;
 
-    void init(const ModelWeights& weights, int max_seq_len, int max_chunk_tokens = 512);
-    void reset_state();
+    void init(const ModelWeights& weights, int max_seq_len, int max_chunk_tokens = 512,
+              const EngineOptions& opts = {});
+    void reset_state(bool clear_expert_cache = false);
     void release();
 
-    // Per-layer-type primitives (used directly in Step 4 bring-up AND full forward pass)
+    // Per-layer-type primitives (used directly in Phase 2 bring-up AND prefill/ungraphed forward)
     void forward_embeddings(const int32_t* h_token_ids, int T, bf16_t* d_out);
     void forward_attention_layer(int layer_idx, const bf16_t* d_x_in, int T, bf16_t* d_x_out);
     void forward_moe_layer(int layer_idx, const bf16_t* d_x_in, int T, bf16_t* d_x_out, MoeDebugOut* dbg = nullptr);
     void forward_mamba_layer(int layer_idx, const bf16_t* d_x_in, int T, bf16_t* d_x_out);
     void forward_lm_head(const bf16_t* d_x_in, int T, bool last_only, bf16_t* d_norm_out, float* d_logits_out);
 
-    // Full 52-layer forward pass (supports arbitrary T via chunking).
-    // Always writes last-token FP32 logits [vocab_size] to h_last_logits_out.
-    // If out_mean_nll != nullptr and T > 1, computes exact mean cross-entropy NLL over shift_logits[:-1] vs token_ids[1:].
+    // Full 52-layer forward pass (supports arbitrary T via chunking; T==1 routes to fast streaming/graphed decode
+    // when hooks == nullptr and weights_->experts_are_iq4()).
     void forward_tokens(const int32_t* h_token_ids, int T,
                         std::vector<float>& h_last_logits_out,
                         double* out_mean_nll = nullptr,
                         const ForwardHooks* hooks = nullptr);
 
+    // Fast single-token greedy decode step (zero per-token host allocations; returns greedy argmax token ID directly;
+    // optionally copies FP32 logits if h_logits_out != nullptr).
+    int32_t decode_step_greedy(int32_t token_id, std::vector<float>* h_logits_out = nullptr);
+
+    // Optional prefill-frequency cache seeding (populates VRAM hot cache from prefill routing counts)
+    int seed_cache_from_prefill();
+
+    void reset_decode_stats();
+    const DecodeStats& decode_stats() const { return stats_; }
+    const ExpertCache& expert_cache() const { return expert_cache_; }
+    const EngineOptions& options() const { return opts_; }
+
     RuntimeState& state() { return state_; }
     const RuntimeState& state() const { return state_; }
     const ModelWeights& weights() const { return *weights_; }
     size_t workspace_vram_bytes() const { return workspace_bytes_; }
+    size_t cache_vram_bytes() const { return expert_cache_.vram_bytes(); }
 
 private:
+    void init_decode_graphs();
+    void destroy_decode_graphs();
+    void forward_moe_decode_streaming(int layer_idx, int eslot, const bf16_t* d_x_in, bf16_t* d_x_out);
+
     const ModelWeights* weights_ = nullptr;
+    EngineOptions opts_{};
     RuntimeState state_;
+    ExpertCache expert_cache_;
+    CpuIq4WorkerPool cpu_pool_;
     cublasHandle_t cublas_ = nullptr;
+    cudaStream_t compute_stream_ = nullptr;
+    cudaStream_t copy_stream_ = nullptr;
     int max_chunk_tokens_ = 0;
+
+    // Decode synchronization events (created once in init)
+    cudaEvent_t ev_router_done_ = nullptr;
+    cudaEvent_t ev_d2h_done_ = nullptr;
+    cudaEvent_t ev_w_ready_ = nullptr;
+    cudaEvent_t ev_cpu_out_ready_ = nullptr;
+    cudaEvent_t ev_miss_ready_[6] = {};
+    // Optional profiling events
+    cudaEvent_t ev_prof_a_ = nullptr;
+    cudaEvent_t ev_prof_b_ = nullptr;
+
+    // CUDA graphs for single-slot T=1 decode (23 pre-MoE segments + 23 shared experts + 2 tail graphs)
+    bool graphs_ready_ = false;
+    std::vector<cudaGraphExec_t> seg_pre_moe_exec_; // [23]
+    std::vector<cudaGraphExec_t> moe_shared_exec_;  // [23]
+    cudaGraphExec_t tail_argmax_exec_ = nullptr;
+    cudaGraphExec_t tail_logits_exec_ = nullptr;
+
+    // Fractional credit accumulator for exact cpu_miss_share ratio across layers/tokens
+    float cpu_miss_credit_ = 0.0f;
+    DecodeStats stats_{};
+
+    // Pinned host control & staging buffers (allocated once in init — ZERO per-token host allocations)
+    uint16_t* h_emb_stage_ = nullptr;       // [max_chunk_tokens, 2688]
+    int32_t* h_tok_id_pinned_ = nullptr;    // [1]
+    int32_t* h_past_len_pinned_ = nullptr;  // [1]
+    int32_t* h_argmax_pinned_ = nullptr;    // [1]
+    int32_t* h_topk_idx_pinned_ = nullptr;  // [6]
+    float* h_topk_w_pinned_ = nullptr;      // [6]
+    float* h_sorted_w_pinned_ = nullptr;    // [6]
+    uint16_t* h_norm_x_pinned_ = nullptr;   // [2688]
+    uint16_t* h_cpu_exp_out_pinned_ = nullptr; // [6, 2688]
 
     // Shared scratch buffers allocated once in init()
     int32_t* d_token_ids_ = nullptr; // [max_chunk_tokens]
+    int32_t* d_past_len_ = nullptr;  // [1] device-side KV past_len for CUDA-graphed attention
     bf16_t* d_hidden_a_ = nullptr;   // [max_chunk_tokens, 2688]
     bf16_t* d_hidden_b_ = nullptr;   // [max_chunk_tokens, 2688]
     bf16_t* d_norm_buf_ = nullptr;   // [max_chunk_tokens, 2688]
     bf16_t* d_mixer_out_ = nullptr;  // [max_chunk_tokens, 2688]
     float* d_logits_slice_ = nullptr;// [32, 131072] FP32 (16 MiB)
+    float* d_argmax_vals_ = nullptr; // [128]
+    int32_t* d_argmax_idx_ = nullptr;// [128]
+    int32_t* d_argmax_out_ = nullptr;// [1]
 
     // Attention scratch buffers
     bf16_t* d_q_ = nullptr;          // [max_chunk_tokens, 4096]
@@ -77,14 +170,17 @@ private:
     bf16_t* d_v_ = nullptr;          // [max_chunk_tokens, 256]
     bf16_t* d_attn_out_ = nullptr;   // [max_chunk_tokens, 4096]
 
-    // MoE scratch & BF16 active-expert staging buffers
+    // MoE scratch & active-expert staging buffers
     float* d_norm_f32_ = nullptr;      // [max_chunk_tokens, 2688]
     float* d_router_logits_ = nullptr; // [max_chunk_tokens, 128]
     int32_t* d_topk_indices_ = nullptr;// [max_chunk_tokens, 6]
     float* d_topk_weights_ = nullptr;  // [max_chunk_tokens, 6]
+    float* d_sorted_w_ = nullptr;      // [6]
+    bf16_t* d_exp_slot_out_ = nullptr; // [6, 2688] per-expert outputs in ascending expert-ID order
     bf16_t* d_exp_w_up_ = nullptr;     // [1856, 2688] (BF16 safetensors mode)
     bf16_t* d_exp_w_down_ = nullptr;   // [2688, 1856] (BF16 safetensors mode)
-    uint8_t* d_exp_iq4_slab_ = nullptr;// [5,612,544 B] contiguous [up_proj | down_proj] (.c3k IQ4_NL mode)
+    uint8_t* d_exp_iq4_slab_ = nullptr;// [5,612,544 B] single slab for prefill / uncached decode
+    uint8_t* d_exp_iq4_uncached_ = nullptr; // [6 * 5,612,544 B] only when cache disabled
     float* d_exp_w_f32_ = nullptr;     // [1856 * 2688] FP32 dequant scratch for M > 1 prefill GEMM (.c3k mode)
     float* d_exp_in_f32_ = nullptr;    // [max_chunk_tokens, 2688] (.c3k mode)
     float* d_exp_out_f32_ = nullptr;   // [max_chunk_tokens, 2688] (.c3k mode)

@@ -59,6 +59,8 @@ struct LoadOptions {
     bool load_lm_head = true;
     bool load_all_layers = true;
     std::vector<int> only_layers; // used when load_all_layers == false
+    bool pin_experts_host = false;    // allocate 15.39 GiB IQ4 routed-experts slab in CUDA pinned host RAM
+    bool pin_embeddings_host = false; // keep 672 MiB embeddings table in pinned host RAM to free VRAM for hot-expert cache
 };
 
 class ModelWeights {
@@ -75,25 +77,33 @@ public:
 
     const ModelConfig& config() const { return cfg_; }
     size_t vram_bytes() const { return vram_bytes_; }
+    size_t pinned_host_bytes() const { return pinned_host_bytes_; }
     size_t num_indexed_tensors() const { return index_.size(); }
     bool experts_are_iq4() const { return experts_are_iq4_; }
+    bool experts_are_pinned() const { return experts_are_pinned_; }
+    bool embeddings_on_host() const { return h_embeddings_pinned != nullptr; }
     size_t expert_stride_bytes() const { return expert_stride_bytes_; }
     size_t expert_up_bytes() const { return expert_up_bytes_; }
     size_t expert_up_qs_bytes() const { return expert_up_qs_bytes_; }
     size_t expert_dn_qs_bytes() const { return expert_dn_qs_bytes_; }
 
-    bf16_t* d_embeddings = nullptr; // [131072, 2688]
-    float* d_norm_f = nullptr;      // [2688] FP32
-    bf16_t* d_lm_head = nullptr;    // [131072, 2688]
+    bf16_t* d_embeddings = nullptr;        // [131072, 2688] VRAM (if !embeddings_on_host)
+    const uint16_t* h_embeddings_pinned = nullptr; // [131072, 2688] pinned host RAM (if embeddings_on_host)
+    float* d_norm_f = nullptr;             // [2688] FP32
+    bf16_t* d_lm_head = nullptr;           // [131072, 2688]
     std::vector<LayerWeights> layers;
+    std::vector<const uint8_t*> all_h_expert_iq4; // [23 * 128] flat key-indexed pointers for cache seeding
 
 private:
     ModelConfig cfg_;
     std::vector<MmapShard> shards_;
     std::unordered_map<std::string, TensorSlice> index_;
     std::vector<void*> gpu_allocs_;
+    std::vector<void*> pinned_host_allocs_;
     size_t vram_bytes_ = 0;
+    size_t pinned_host_bytes_ = 0;
     bool experts_are_iq4_ = false;
+    bool experts_are_pinned_ = false;
     size_t expert_stride_bytes_ = 0;
     size_t expert_up_bytes_ = 0;
     size_t expert_up_qs_bytes_ = 0;

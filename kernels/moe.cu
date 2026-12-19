@@ -109,37 +109,74 @@ __global__ void moe_scatter_weighted_add_bf16_kernel(const bf16_t* __restrict__ 
     }
 }
 
+// Fused T=1 MoE combine in strict ascending expert-ID order (0..5) + shared + residual.
+// Bit-exact match to sequential moe_scatter_weighted_add_bf16(0..5) + add_residual(shared) + add_residual(x_in).
+__global__ void moe_combine_6_bf16_kernel(const bf16_t* __restrict__ slot_outs,
+                                          const float* __restrict__ sorted_weights,
+                                          const bf16_t* __restrict__ shared_out,
+                                          const bf16_t* __restrict__ x_in,
+                                          bf16_t* __restrict__ x_out,
+                                          int hidden_size) {
+    const int d = blockIdx.x * blockDim.x + threadIdx.x;
+    if (d >= hidden_size) return;
+
+    float acc = 0.0f;
+    #pragma unroll
+    for (int k = 0; k < 6; ++k) {
+        const float w = sorted_weights[k];
+        const float val = __bfloat162float(slot_outs[static_cast<int64_t>(k) * hidden_size + d]);
+        const float term = __bfloat162float(__float2bfloat16(w * val));
+        acc = __bfloat162float(__float2bfloat16(acc + term));
+    }
+    const float sh = __bfloat162float(shared_out[d]);
+    const float mix = __bfloat162float(__float2bfloat16(acc + sh));
+    const float xin = __bfloat162float(x_in[d]);
+    x_out[d] = __float2bfloat16(xin + mix);
+}
+
 } // namespace
 
 void moe_router_topk_f32(const float* router_logits, const float* corr_bias,
                          int32_t* topk_indices, float* topk_weights,
-                         int T, int n_experts, int top_k, float scale) {
+                         int T, int n_experts, int top_k, float scale,
+                         cudaStream_t stream) {
     if (n_experts != 128 || top_k > 16) {
         throw std::runtime_error("moe_router_topk_f32: unsupported n_experts or top_k");
     }
-    moe_router_topk_f32_kernel<<<T, 128>>>(router_logits, corr_bias, topk_indices, topk_weights, n_experts, top_k, scale);
+    moe_router_topk_f32_kernel<<<T, 128, 0, stream>>>(router_logits, corr_bias, topk_indices, topk_weights, n_experts, top_k, scale);
     CUDA_CHECK(cudaGetLastError());
 }
 
-void relu2_bf16_inplace(bf16_t* x, int64_t n) {
+void relu2_bf16_inplace(bf16_t* x, int64_t n, cudaStream_t stream) {
     const int threads = 256;
     const int blocks = static_cast<int>((n + threads - 1) / threads);
-    relu2_bf16_inplace_kernel<<<blocks, threads>>>(x, n);
+    relu2_bf16_inplace_kernel<<<blocks, threads, 0, stream>>>(x, n);
     CUDA_CHECK(cudaGetLastError());
 }
 
-void moe_gather_tokens_bf16(const bf16_t* src, const int32_t* tok_indices, bf16_t* dst, int M, int hidden_size) {
+void moe_gather_tokens_bf16(const bf16_t* src, const int32_t* tok_indices, bf16_t* dst,
+                            int M, int hidden_size, cudaStream_t stream) {
     dim3 block(256);
     dim3 grid((hidden_size + 255) / 256, M);
-    moe_gather_tokens_bf16_kernel<<<grid, block>>>(src, tok_indices, dst, M, hidden_size);
+    moe_gather_tokens_bf16_kernel<<<grid, block, 0, stream>>>(src, tok_indices, dst, M, hidden_size);
     CUDA_CHECK(cudaGetLastError());
 }
 
 void moe_scatter_weighted_add_bf16(const bf16_t* src, const int32_t* tok_indices, const float* tok_weights,
-                                   bf16_t* dst_bf16, int M, int hidden_size) {
+                                   bf16_t* dst_bf16, int M, int hidden_size,
+                                   cudaStream_t stream) {
     dim3 block(256);
     dim3 grid((hidden_size + 255) / 256, M);
-    moe_scatter_weighted_add_bf16_kernel<<<grid, block>>>(src, tok_indices, tok_weights, dst_bf16, M, hidden_size);
+    moe_scatter_weighted_add_bf16_kernel<<<grid, block, 0, stream>>>(src, tok_indices, tok_weights, dst_bf16, M, hidden_size);
+    CUDA_CHECK(cudaGetLastError());
+}
+
+void moe_combine_6_bf16(const bf16_t* slot_outs, const float* sorted_weights,
+                        const bf16_t* shared_out, const bf16_t* x_in,
+                        bf16_t* x_out, int hidden_size, cudaStream_t stream) {
+    const int threads = 256;
+    const int blocks = (hidden_size + threads - 1) / threads;
+    moe_combine_6_bf16_kernel<<<blocks, threads, 0, stream>>>(slot_outs, sorted_weights, shared_out, x_in, x_out, hidden_size);
     CUDA_CHECK(cudaGetLastError());
 }
 

@@ -1,0 +1,78 @@
+#pragma once
+
+#include <atomic>
+#include <condition_variable>
+#include <cstddef>
+#include <cstdint>
+#include <mutex>
+#include <thread>
+#include <vector>
+
+namespace cascade {
+
+struct CpuExpertTask {
+    const uint8_t* expert_slab = nullptr; // contiguous [up_proj | down_proj] IQ4_NL_SOA32 in pinned host RAM
+    uint16_t* out_bf16 = nullptr;         // output [H=2688] BF16 in pinned host RAM
+};
+
+// Persistent AVX-512 multi-threaded CPU worker pool for concurrent MoE miss sharing on 7800X3D.
+// Computes exact IQ4_NL_SOA32 up_proj -> BF16 relu2 -> down_proj -> BF16 matching GPU gemv_iq4_nl_bf16.
+// Zero per-token heap allocations, zero thread-spawn overhead.
+class CpuIq4WorkerPool {
+public:
+    CpuIq4WorkerPool() = default;
+    ~CpuIq4WorkerPool();
+
+    CpuIq4WorkerPool(const CpuIq4WorkerPool&) = delete;
+    CpuIq4WorkerPool& operator=(const CpuIq4WorkerPool&) = delete;
+
+    void init(int num_threads, int hidden_size, int moe_intermediate_size,
+              size_t up_qs_bytes, size_t up_bytes, size_t dn_qs_bytes);
+    void shutdown();
+
+    int num_threads() const { return num_threads_; }
+
+    // Async dispatch of 1..6 experts on the same input x_bf16[hidden_size].
+    // Call wait() before reading task[i].out_bf16.
+    void submit(const uint16_t* x_bf16, const CpuExpertTask* tasks, int n_tasks);
+    void wait();
+
+    // Direct single-expert synchronous helper (used in unit tests)
+    void run_sync(const uint16_t* x_bf16, const CpuExpertTask* tasks, int n_tasks) {
+        submit(x_bf16, tasks, n_tasks);
+        wait();
+    }
+
+private:
+    void worker_loop(int tid);
+    void run_phase_work(int tid);
+
+    int num_threads_ = 0;
+    int H_ = 0;
+    int I_exp_ = 0;
+    int nb_up_ = 0;
+    int nb_dn_ = 0;
+    size_t up_qs_bytes_ = 0;
+    size_t up_bytes_ = 0;
+    size_t dn_qs_bytes_ = 0;
+
+    static constexpr int kMaxTasks = 8;
+    CpuExpertTask tasks_[kMaxTasks]{};
+    int n_tasks_ = 0;
+
+    // Pre-allocated aligned scratch buffers (zero per-token allocations)
+    alignas(64) std::vector<float> x_f32_;                  // [H]
+    alignas(64) std::vector<float> mid_f32_;                // [kMaxTasks * I_exp]
+
+    std::vector<std::thread> workers_;
+    std::atomic<bool> stop_{false};
+    std::atomic<uint64_t> job_gen_{0};
+    std::atomic<int> sleeping_workers_{0};
+    std::atomic<int> phase1_done_{0};
+    std::atomic<int> phase2_done_{0};
+    std::mutex cv_mtx_;
+    std::condition_variable cv_;
+    bool active_ = false;
+};
+
+} // namespace cascade

@@ -93,38 +93,151 @@ __global__ void cast_f32_to_bf16_kernel(const float* __restrict__ in, bf16_t* __
     }
 }
 
+__global__ void argmax_f32_stage1_kernel(const float* __restrict__ logits, int n,
+                                         float* __restrict__ block_vals, int32_t* __restrict__ block_idx) {
+    const int tid = threadIdx.x;
+    const int stride = blockDim.x * gridDim.x;
+    float best_v = -3.402823466e+38f;
+    int32_t best_i = 0;
+    for (int i = blockIdx.x * blockDim.x + tid; i < n; i += stride) {
+        const float v = logits[i];
+        if (v > best_v || (v == best_v && i < best_i)) {
+            best_v = v;
+            best_i = i;
+        }
+    }
+    // Warp reduce
+    #pragma unroll
+    for (int offset = 16; offset > 0; offset >>= 1) {
+        const float ov = __shfl_down_sync(0xffffffffu, best_v, offset);
+        const int32_t oi = __shfl_down_sync(0xffffffffu, best_i, offset);
+        if (ov > best_v || (ov == best_v && oi < best_i)) {
+            best_v = ov;
+            best_i = oi;
+        }
+    }
+    __shared__ float s_v[8];
+    __shared__ int32_t s_i[8];
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    if (lane == 0) {
+        s_v[warp] = best_v;
+        s_i[warp] = best_i;
+    }
+    __syncthreads();
+    if (warp == 0) {
+        float v = (lane < (blockDim.x >> 5)) ? s_v[lane] : -3.402823466e+38f;
+        int32_t idx = (lane < (blockDim.x >> 5)) ? s_i[lane] : 0;
+        #pragma unroll
+        for (int offset = 16; offset > 0; offset >>= 1) {
+            const float ov = __shfl_down_sync(0xffffffffu, v, offset);
+            const int32_t oi = __shfl_down_sync(0xffffffffu, idx, offset);
+            if (ov > v || (ov == v && oi < idx)) {
+                v = ov;
+                idx = oi;
+            }
+        }
+        if (lane == 0) {
+            block_vals[blockIdx.x] = v;
+            block_idx[blockIdx.x] = idx;
+        }
+    }
+}
+
+__global__ void argmax_f32_stage2_kernel(const float* __restrict__ block_vals,
+                                         const int32_t* __restrict__ block_idx,
+                                         int n_blocks, int32_t* __restrict__ out_idx) {
+    const int tid = threadIdx.x;
+    float best_v = -3.402823466e+38f;
+    int32_t best_i = 0;
+    for (int i = tid; i < n_blocks; i += blockDim.x) {
+        const float v = block_vals[i];
+        const int32_t idx = block_idx[i];
+        if (v > best_v || (v == best_v && idx < best_i)) {
+            best_v = v;
+            best_i = idx;
+        }
+    }
+    #pragma unroll
+    for (int offset = 16; offset > 0; offset >>= 1) {
+        const float ov = __shfl_down_sync(0xffffffffu, best_v, offset);
+        const int32_t oi = __shfl_down_sync(0xffffffffu, best_i, offset);
+        if (ov > best_v || (ov == best_v && oi < best_i)) {
+            best_v = ov;
+            best_i = oi;
+        }
+    }
+    __shared__ float s_v[8];
+    __shared__ int32_t s_i[8];
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    if (lane == 0) {
+        s_v[warp] = best_v;
+        s_i[warp] = best_i;
+    }
+    __syncthreads();
+    if (warp == 0) {
+        float v = (lane < (blockDim.x >> 5)) ? s_v[lane] : -3.402823466e+38f;
+        int32_t idx = (lane < (blockDim.x >> 5)) ? s_i[lane] : 0;
+        #pragma unroll
+        for (int offset = 16; offset > 0; offset >>= 1) {
+            const float ov = __shfl_down_sync(0xffffffffu, v, offset);
+            const int32_t oi = __shfl_down_sync(0xffffffffu, idx, offset);
+            if (ov > v || (ov == v && oi < idx)) {
+                v = ov;
+                idx = oi;
+            }
+        }
+        if (lane == 0) {
+            *out_idx = idx;
+        }
+    }
+}
+
 } // namespace
 
-void embedding_lookup_bf16(const bf16_t* table, const int32_t* token_ids, bf16_t* out, int T, int hidden_size) {
+void embedding_lookup_bf16(const bf16_t* table, const int32_t* token_ids, bf16_t* out,
+                           int T, int hidden_size, cudaStream_t stream) {
     dim3 block(256);
     dim3 grid((hidden_size + 255) / 256, T);
-    embedding_lookup_kernel<<<grid, block>>>(table, token_ids, out, T, hidden_size);
+    embedding_lookup_kernel<<<grid, block, 0, stream>>>(table, token_ids, out, T, hidden_size);
     CUDA_CHECK(cudaGetLastError());
 }
 
-void rms_norm_bf16(const bf16_t* x, const float* w, bf16_t* out, int T, int hidden_size, float eps) {
-    rms_norm_bf16_kernel<<<T, 256>>>(x, w, out, hidden_size, eps);
+void rms_norm_bf16(const bf16_t* x, const float* w, bf16_t* out,
+                   int T, int hidden_size, float eps, cudaStream_t stream) {
+    rms_norm_bf16_kernel<<<T, 256, 0, stream>>>(x, w, out, hidden_size, eps);
     CUDA_CHECK(cudaGetLastError());
 }
 
-void add_residual_bf16(const bf16_t* a, const bf16_t* b, bf16_t* out, int64_t n) {
+void add_residual_bf16(const bf16_t* a, const bf16_t* b, bf16_t* out,
+                       int64_t n, cudaStream_t stream) {
     const int threads = 256;
     const int blocks = static_cast<int>((n + threads - 1) / threads);
-    add_residual_bf16_kernel<<<blocks, threads>>>(a, b, out, n);
+    add_residual_bf16_kernel<<<blocks, threads, 0, stream>>>(a, b, out, n);
     CUDA_CHECK(cudaGetLastError());
 }
 
-void cast_bf16_to_f32(const bf16_t* in, float* out, int64_t n) {
+void cast_bf16_to_f32(const bf16_t* in, float* out, int64_t n, cudaStream_t stream) {
     const int threads = 256;
     const int blocks = static_cast<int>((n + threads - 1) / threads);
-    cast_bf16_to_f32_kernel<<<blocks, threads>>>(in, out, n);
+    cast_bf16_to_f32_kernel<<<blocks, threads, 0, stream>>>(in, out, n);
     CUDA_CHECK(cudaGetLastError());
 }
 
-void cast_f32_to_bf16(const float* in, bf16_t* out, int64_t n) {
+void cast_f32_to_bf16(const float* in, bf16_t* out, int64_t n, cudaStream_t stream) {
     const int threads = 256;
     const int blocks = static_cast<int>((n + threads - 1) / threads);
-    cast_f32_to_bf16_kernel<<<blocks, threads>>>(in, out, n);
+    cast_f32_to_bf16_kernel<<<blocks, threads, 0, stream>>>(in, out, n);
+    CUDA_CHECK(cudaGetLastError());
+}
+
+void argmax_f32(const float* logits, int n, float* d_block_vals, int32_t* d_block_idx,
+                int32_t* d_out_idx, cudaStream_t stream) {
+    constexpr int kBlocks = 128;
+    argmax_f32_stage1_kernel<<<kBlocks, 256, 0, stream>>>(logits, n, d_block_vals, d_block_idx);
+    CUDA_CHECK(cudaGetLastError());
+    argmax_f32_stage2_kernel<<<1, 256, 0, stream>>>(d_block_vals, d_block_idx, kBlocks, d_out_idx);
     CUDA_CHECK(cudaGetLastError());
 }
 

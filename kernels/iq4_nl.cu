@@ -33,7 +33,7 @@ __device__ __forceinline__ float dot_word_iq4_nl(uint32_t w, const float4& xlo, 
 //   - Stride-36 float shared-memory layout for X[m, :] -> 0 bank conflicts on LDS.128 (float4)
 //   - Warp-register __shfl_sync LUT lookup -> 0 bank conflicts on IQ4_NL codebook
 //   - Strict FP32 inner-block and cross-block accumulation -> single BF16 write per output element
-template <int WARPS_PER_BLOCK>
+template <int WARPS_PER_BLOCK, bool FUSE_RELU2>
 __global__ void gemv_iq4_nl_bf16_kernel(const bf16_t* __restrict__ x,
                                         const uint8_t* __restrict__ qs,
                                         const uint16_t* __restrict__ scales_u16,
@@ -94,7 +94,13 @@ __global__ void gemv_iq4_nl_bf16_kernel(const bf16_t* __restrict__ x,
     }
 
     if (lane == 0) {
-        y[static_cast<int64_t>(m) * N + row] = __float2bfloat16(acc);
+        if constexpr (FUSE_RELU2) {
+            const float bf_mid = __bfloat162float(__float2bfloat16(acc));
+            const float r2 = (bf_mid > 0.0f) ? (bf_mid * bf_mid) : 0.0f;
+            y[static_cast<int64_t>(m) * N + row] = __float2bfloat16(r2);
+        } else {
+            y[static_cast<int64_t>(m) * N + row] = __float2bfloat16(acc);
+        }
     }
 }
 
@@ -125,7 +131,8 @@ __global__ void dequant_iq4_nl_to_f32_kernel(const uint8_t* __restrict__ qs,
 } // namespace
 
 void gemv_iq4_nl_bf16(const bf16_t* x, const uint8_t* qs, const uint16_t* scales_u16,
-                      bf16_t* y, int M, int N, int K) {
+                      bf16_t* y, int M, int N, int K,
+                      bool fuse_relu2, cudaStream_t stream) {
     if (M <= 0 || N <= 0 || K <= 0 || (K % 32) != 0) {
         throw std::runtime_error("gemv_iq4_nl_bf16: invalid dimensions");
     }
@@ -134,12 +141,16 @@ void gemv_iq4_nl_bf16(const bf16_t* x, const uint8_t* qs, const uint16_t* scales
     const size_t smem_bytes = static_cast<size_t>(nb) * 36ULL * sizeof(float);
     dim3 block(kWarpsPerBlock * 32);
     dim3 grid((N + kWarpsPerBlock - 1) / kWarpsPerBlock, M);
-    gemv_iq4_nl_bf16_kernel<kWarpsPerBlock><<<grid, block, smem_bytes>>>(x, qs, scales_u16, y, N, K, nb);
+    if (fuse_relu2) {
+        gemv_iq4_nl_bf16_kernel<kWarpsPerBlock, true><<<grid, block, smem_bytes, stream>>>(x, qs, scales_u16, y, N, K, nb);
+    } else {
+        gemv_iq4_nl_bf16_kernel<kWarpsPerBlock, false><<<grid, block, smem_bytes, stream>>>(x, qs, scales_u16, y, N, K, nb);
+    }
     CUDA_CHECK(cudaGetLastError());
 }
 
 void dequant_iq4_nl_to_f32(const uint8_t* qs, const uint16_t* scales_u16,
-                           float* out, int N, int K) {
+                           float* out, int N, int K, cudaStream_t stream) {
     if (N <= 0 || K <= 0 || (K % 32) != 0) {
         throw std::runtime_error("dequant_iq4_nl_to_f32: invalid dimensions");
     }
@@ -147,7 +158,7 @@ void dequant_iq4_nl_to_f32(const uint8_t* qs, const uint16_t* scales_u16,
     const int64_t total_threads = total_blocks * 16;
     const int threads = 256;
     const int blocks = static_cast<int>((total_threads + threads - 1) / threads);
-    dequant_iq4_nl_to_f32_kernel<<<blocks, threads>>>(qs, scales_u16, out, total_blocks);
+    dequant_iq4_nl_to_f32_kernel<<<blocks, threads, 0, stream>>>(qs, scales_u16, out, total_blocks);
     CUDA_CHECK(cudaGetLastError());
 }
 

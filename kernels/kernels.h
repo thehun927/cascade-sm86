@@ -17,45 +17,71 @@ void linear_f32(cublasHandle_t handle, const float* x, const float* w, float* y,
 
 // Custom sm_86 IQ4_NL_SOA32 dequant GEMV & prefill dequantizer (kernels/iq4_nl.cu)
 void gemv_iq4_nl_bf16(const bf16_t* x, const uint8_t* qs, const uint16_t* scales_u16,
-                      bf16_t* y, int M, int N, int K);
+                      bf16_t* y, int M, int N, int K,
+                      bool fuse_relu2 = false, cudaStream_t stream = nullptr);
 void dequant_iq4_nl_to_f32(const uint8_t* qs, const uint16_t* scales_u16,
-                           float* out, int N, int K);
+                           float* out, int N, int K, cudaStream_t stream = nullptr);
 
-// Elementwise, Embedding & RMSNorm kernels (kernels/rmsnorm.cu)
-void embedding_lookup_bf16(const bf16_t* table, const int32_t* token_ids, bf16_t* out, int T, int hidden_size);
-void rms_norm_bf16(const bf16_t* x, const float* w, bf16_t* out, int T, int hidden_size, float eps);
-void add_residual_bf16(const bf16_t* a, const bf16_t* b, bf16_t* out, int64_t n);
-void cast_bf16_to_f32(const bf16_t* in, float* out, int64_t n);
-void cast_f32_to_bf16(const float* in, bf16_t* out, int64_t n);
+// Elementwise, Embedding, Argmax & RMSNorm kernels (kernels/rmsnorm.cu)
+void embedding_lookup_bf16(const bf16_t* table, const int32_t* token_ids, bf16_t* out,
+                           int T, int hidden_size, cudaStream_t stream = nullptr);
+void rms_norm_bf16(const bf16_t* x, const float* w, bf16_t* out,
+                   int T, int hidden_size, float eps, cudaStream_t stream = nullptr);
+void add_residual_bf16(const bf16_t* a, const bf16_t* b, bf16_t* out,
+                       int64_t n, cudaStream_t stream = nullptr);
+void cast_bf16_to_f32(const bf16_t* in, float* out, int64_t n, cudaStream_t stream = nullptr);
+void cast_f32_to_bf16(const float* in, bf16_t* out, int64_t n, cudaStream_t stream = nullptr);
+void argmax_f32(const float* logits, int n, float* d_block_vals, int32_t* d_block_idx,
+                int32_t* d_out_idx, cudaStream_t stream = nullptr);
 
 // Attention kernels (kernels/attention.cu)
 void kv_cache_append_bf16(const bf16_t* k_in, const bf16_t* v_in,
                           bf16_t* k_cache, bf16_t* v_cache,
-                          int T, int past_len, int max_seq_len, int n_kv_heads, int head_dim);
+                          int T, int past_len, int max_seq_len, int n_kv_heads, int head_dim,
+                          cudaStream_t stream = nullptr);
 void gqa_causal_attention_bf16(const bf16_t* q, const bf16_t* k_cache, const bf16_t* v_cache,
                                bf16_t* out, int T, int past_len, int max_seq_len,
-                               int n_q_heads, int n_kv_heads, int head_dim, float scale);
+                               int n_q_heads, int n_kv_heads, int head_dim, float scale,
+                               cudaStream_t stream = nullptr);
+// Graph-capturable T=1 decode variants reading past_len from device memory (*d_past_len).
+void kv_cache_append_decode_bf16(const bf16_t* k_in, const bf16_t* v_in,
+                                 bf16_t* k_cache, bf16_t* v_cache,
+                                 const int32_t* d_past_len, int max_seq_len,
+                                 int n_kv_heads, int head_dim, cudaStream_t stream = nullptr);
+void gqa_decode_attention_bf16(const bf16_t* q, const bf16_t* k_cache, const bf16_t* v_cache,
+                               bf16_t* out, const int32_t* d_past_len, int max_seq_len,
+                               int n_q_heads, int n_kv_heads, int head_dim, float scale,
+                               cudaStream_t stream = nullptr);
 
 // MoE kernels (kernels/moe.cu)
 void moe_router_topk_f32(const float* router_logits, const float* corr_bias,
                          int32_t* topk_indices, float* topk_weights,
-                         int T, int n_experts, int top_k, float scale);
-void relu2_bf16_inplace(bf16_t* x, int64_t n);
-void moe_gather_tokens_bf16(const bf16_t* src, const int32_t* tok_indices, bf16_t* dst, int M, int hidden_size);
+                         int T, int n_experts, int top_k, float scale,
+                         cudaStream_t stream = nullptr);
+void relu2_bf16_inplace(bf16_t* x, int64_t n, cudaStream_t stream = nullptr);
+void moe_gather_tokens_bf16(const bf16_t* src, const int32_t* tok_indices, bf16_t* dst,
+                            int M, int hidden_size, cudaStream_t stream = nullptr);
 void moe_scatter_weighted_add_bf16(const bf16_t* src, const int32_t* tok_indices, const float* tok_weights,
-                                   bf16_t* dst_bf16, int M, int hidden_size);
+                                   bf16_t* dst_bf16, int M, int hidden_size,
+                                   cudaStream_t stream = nullptr);
+void moe_combine_6_bf16(const bf16_t* slot_outs, const float* sorted_weights,
+                        const bf16_t* shared_out, const bf16_t* x_in,
+                        bf16_t* x_out, int hidden_size, cudaStream_t stream = nullptr);
 
-// Mamba-2 kernels (kernels/mamba2.cu — brought up LAST in Step 4)
+// Mamba-2 kernels (kernels/mamba2.cu)
 void mamba2_conv1d_silu(const bf16_t* in_proj, const float* conv_w, const float* conv_b,
                         float* conv_state, float* xbc_out,
-                        int T, int d_in_proj, int d_inner, int conv_dim, int conv_kernel);
+                        int T, int d_in_proj, int d_inner, int conv_dim, int conv_kernel,
+                        cudaStream_t stream = nullptr);
 void mamba2_ssm_scan_f32(const float* xbc, const bf16_t* in_proj,
                          const float* dt_bias, const float* ssm_a, const float* ssm_d,
                          float* ssm_state, float* y_out,
                          int T, int d_in_proj, int d_inner, int conv_dim,
-                         int n_heads, int head_dim, int d_state, int n_groups);
+                         int n_heads, int head_dim, int d_state, int n_groups,
+                         cudaStream_t stream = nullptr);
 void mamba2_gated_group_rmsnorm(const float* y_in, const bf16_t* in_proj, const float* norm_w,
-                                bf16_t* out, int T, int d_in_proj, int d_inner, int n_groups, float eps);
+                                bf16_t* out, int T, int d_in_proj, int d_inner, int n_groups, float eps,
+                                cudaStream_t stream = nullptr);
 
 } // namespace kernels
 } // namespace cascade

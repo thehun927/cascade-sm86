@@ -74,7 +74,43 @@
   - Estimated total wall-clock time: `~12–18 min` (worst-case cap ~29 min if zero prompts hit EOS).
 - **Next action:** Execute full 20-prompt golden reference generation (`tools/generate_golden_ref.py --mode full --threads 8 --skip-self-test`) into `tests/golden_ref/`.
 
-### [2026-12-19T04:14:00-05:00] Step 4b — Full 20-Prompt Golden Reference Generation (IN PROGRESS)
-- Running `tools/generate_golden_ref.py --mode full --threads 8 --skip-self-test` in background (resumable per-prompt output in `tests/golden_ref/<id>.json`).
+### [2026-12-19T04:26:31-05:00] Step 4b — Full 20-Prompt Golden Reference Generation (COMPLETE)
+- **Command:** `.venv/bin/python -u tools/generate_golden_ref.py --mode full --threads 8 --skip-self-test`
+- **Environment:** KING CPU-only BF16 resident core + zero-copy read-only `safetensors` mmap for routed experts (`transformers==5.27.1`, `torch==2.16.0`, Ryzen 7 7800X3D, `threads=8`, zero GPU usage — no contention impact).
+- **Wall-clock time:** **`826.74 s` (`13m 47s`)** for all **20/20** prompts (`4,165` total generated tokens; model load `0.29 s`; `RssAnon` stayed `3.86–4.85 GiB` throughout).
+- **Measured CPU/mmap BF16 performance:**
+  - Short/medium prompts warm decode: **`6.07 – 6.68 tok/s`**
+  - `long_01_needle_2k` (2,466 prompt tok): prefill `25.37 s` (`97.2 tok/s`), decode `5.38 tok/s`
+  - `long_02_needle_8k` (9,888 prompt tok): prefill `91.77 s` (`107.7 tok/s`), decode `4.24 tok/s`
+- **Verification & Sanity Audit (20/20 PASS):**
+  - All 20 JSON files + `tests/golden_ref/summary.json` written and verified (`5.1 MiB` total including `micro_oracle.npz`).
+  - Zero NaN/Inf logits across all 20 prompts.
+  - **EOS verification:** All `15/15` naturally-terminating prompts stopped cleanly on **`EOS = 11` (`<|im_end|>`)** (`0` stopped on `2`), confirming the §2 config delta. Remaining `5/20` hit their `max_new_tokens` cap (`4× 512`, `1× 256`).
+  - **Exactness spot-checks:**
+    - `long_01_needle_2k` (2.5k ctx): exact retrieval (`COBALT-MERIDIAN-4917`, `Dr. Elena Vance`).
+    - `long_02_needle_8k` (9.9k ctx, 78 Mamba chunks + 6 NoPE attention layers): exact dual-needle retrieval (`NMX-8842-K`, `+0.0173 rad`, `QUARTZ-FALCON-309`, `04:15 UTC`).
+    - `chat_05_tool_call`: exact `<tool_call><function=read_file>...` XML format matching `chat_template.jinja`.
+    - `state_01_registers`, `chat_03_multiturn_instruct`, `chat_04_json_structured`, `code_02_cuda_sm86`, `code_03_git_diff`: all verified accurate.
+  - **Gate 2 oracle metrics captured:**
+    - Exact greedy `generated_ids` across all 20 prompts (`4,165` tokens, including `512`-token horizons on flagship prompts).
+    - Last-prompt-token FP32 top-64 logits + first-16-step top-5 logits for all 20 prompts.
+    - Exact BF16 teacher-forced prompt mean NLL & perplexity for all 18 prompts ≤ 512 tokens.
+    - 42-tensor per-layer intermediate prefill + decode-1 micro-oracle (`tests/golden_ref/micro_oracle.npz`).
+
+---
+
+## Phase 0 Summary — READY FOR REVIEW
+
+- **Gate 0 Verdict:** **PASS** (`docs/phase0_inventory.md`, `docs/phase0_inventory.json`).
+- **Artifacts delivered:**
+  - `models/Nemotron-Labs-Cascade-3-30B-A3B/` (gitignored; verified 13 BF16 shards + metadata, HF revision `69f8b672dd1512d2c3025183798d2276ef400c52`)
+  - `tools/inventory_checkpoint.py`
+  - `docs/phase0_inventory.json` & `docs/phase0_inventory.md`
+  - `tools/build_golden_prompts.py` & `tests/golden_prompts.json`
+  - `tools/generate_golden_ref.py`
+  - `tests/golden_ref/` (`20` prompt JSONs, `summary.json`, `smoke_report.json`, `micro_oracle.npz`, `micro_oracle_meta.json`)
+  - `docs/PHASE0_STATUS.md`
+- **Next action:** Phase 0 complete. Waiting for Attila's review and Phase 1 (`llama.cpp` conversion & baseline benchmark) go-ahead.
+
 
 

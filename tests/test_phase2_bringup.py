@@ -116,9 +116,63 @@ def run_attention(bin_path: Path, model_dir: Path) -> bool:
     return ok
 
 
+def run_moe(bin_path: Path, model_dir: Path) -> bool:
+    print("=== Step 4c: MoE Layers {1, 6, 51} (FP32 routed-expert accumulation) ===")
+    frozen = np.load("tests/golden_ref/micro_oracle.npz")
+    fixture = np.load("tests/phase2_layer_inputs.npz")
+
+    io_dir = Path("/tmp/opencode/phase2_4c")
+    io_dir.mkdir(parents=True, exist_ok=True)
+
+    # Layer 1 input = frozen layer_00_mamba; Layer 6 input = frozen layer_05_attention; Layer 51 input = fixture layer_50_mamba
+    inputs = {
+        1: (frozen, "layer_00_mamba"),
+        6: (frozen, "layer_05_attention"),
+        51: (fixture, "layer_50_mamba"),
+    }
+    for lidx, (src, suffix) in inputs.items():
+        for tag in ("prefill", "decode1"):
+            src[f"{tag}__{suffix}"].astype(np.float32).tofile(io_dir / f"{tag}_layer{lidx}_in.bin")
+
+    subprocess.run([str(bin_path), "--test-moe", str(model_dir), str(io_dir)], check=True)
+
+    ok = True
+    for lidx in (1, 6, 51):
+        for tag in ("prefill", "decode1"):
+            pfx = f"{tag}__layer_{lidx:02d}_moe"
+            ref_out = frozen[pfx]
+            got_out = np.fromfile(io_dir / f"{tag}_layer{lidx}_out.bin", dtype=np.float32).reshape(ref_out.shape)
+            ok &= check_tensor(f"{pfx} (FROZEN)", got_out, ref_out, min_cos=0.9999, max_rel_l2=1e-2)
+
+            ref_rl = frozen[f"{pfx}_router_logits"]
+            got_rl = np.fromfile(io_dir / f"{tag}_layer{lidx}_router_logits.bin", dtype=np.float32).reshape(ref_rl.shape)
+            ok &= check_tensor(f"{pfx}_router_logits", got_rl, ref_rl, min_cos=0.9999999, max_rel_l2=1e-5)
+
+            ref_idx = frozen[f"{pfx}_topk_indices"]
+            ref_w = frozen[f"{pfx}_topk_weights"]
+            got_idx = np.fromfile(io_dir / f"{tag}_layer{lidx}_topk_indices.bin", dtype=np.int32).reshape(ref_idx.shape)
+            got_w = np.fromfile(io_dir / f"{tag}_layer{lidx}_topk_weights.bin", dtype=np.float32).reshape(ref_w.shape)
+
+            set_match = all(set(got_idx[t].tolist()) == set(ref_idx[t].tolist()) for t in range(ref_idx.shape[0]))
+            max_w_diff = 0.0
+            for t in range(ref_idx.shape[0]):
+                gm = {int(got_idx[t, k]): float(got_w[t, k]) for k in range(6)}
+                rm = {int(ref_idx[t, k]): float(ref_w[t, k]) for k in range(6)}
+                for e, rv in rm.items():
+                    max_w_diff = max(max_w_diff, abs(gm.get(e, -1.0) - rv))
+            sum_err = float(np.abs(got_w.sum(axis=-1) - 2.5).max())
+            tok_ok = set_match and (max_w_diff <= 1e-5) and (sum_err <= 1e-5)
+            status = "PASS" if tok_ok else "FAIL"
+            print(f"  [{status}] {pfx}_topk        set_match={set_match} max_w_diff={max_w_diff:.3e} sum_err={sum_err:.3e}")
+            ok &= tok_ok
+
+    print(f"Step 4c verdict: {'PASS' if ok else 'FAIL'}")
+    return ok
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="Phase 2 Step 4 bring-up tests")
-    parser.add_argument("--stage", choices=["4a", "4b"], required=True)
+    parser.add_argument("--stage", choices=["4a", "4b", "4c"], required=True)
     parser.add_argument("--bin", type=Path, default=Path("build/cascade_engine"))
     parser.add_argument("--model-dir", type=Path, default=Path("models/Nemotron-Labs-Cascade-3-30B-A3B"))
     parser.add_argument("--all-core", action="store_true")
@@ -128,6 +182,8 @@ def main() -> int:
         return 0 if run_foundation(args.bin, args.model_dir, args.all_core) else 1
     if args.stage == "4b":
         return 0 if run_attention(args.bin, args.model_dir) else 1
+    if args.stage == "4c":
+        return 0 if run_moe(args.bin, args.model_dir) else 1
     return 1
 
 

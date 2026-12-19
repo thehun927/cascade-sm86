@@ -39,6 +39,22 @@ void CascadeEngine::init(const ModelWeights& weights, int max_seq_len, int max_c
     alloc(&d_k_, static_cast<size_t>(max_chunk_tokens_) * kv_dim);
     alloc(&d_v_, static_cast<size_t>(max_chunk_tokens_) * kv_dim);
     alloc(&d_attn_out_, static_cast<size_t>(max_chunk_tokens_) * q_dim);
+
+    // MoE workspace & BF16 staging buffers
+    alloc(&d_norm_f32_, static_cast<size_t>(max_chunk_tokens_) * H);
+    alloc(&d_router_logits_, static_cast<size_t>(max_chunk_tokens_) * cfg.n_routed_experts);
+    alloc(&d_topk_indices_, static_cast<size_t>(max_chunk_tokens_) * cfg.num_experts_per_tok);
+    alloc(&d_topk_weights_, static_cast<size_t>(max_chunk_tokens_) * cfg.num_experts_per_tok);
+    alloc(&d_exp_w_up_, static_cast<size_t>(cfg.moe_intermediate_size) * H);
+    alloc(&d_exp_w_down_, static_cast<size_t>(H) * cfg.moe_intermediate_size);
+    alloc(&d_exp_in_, static_cast<size_t>(max_chunk_tokens_) * H);
+    alloc(&d_exp_mid_, static_cast<size_t>(max_chunk_tokens_) * cfg.moe_intermediate_size);
+    alloc(&d_exp_out_, static_cast<size_t>(max_chunk_tokens_) * H);
+    alloc(&d_routed_f32_, static_cast<size_t>(max_chunk_tokens_) * H);
+    alloc(&d_exp_tok_idx_, static_cast<size_t>(max_chunk_tokens_));
+    alloc(&d_exp_tok_w_, static_cast<size_t>(max_chunk_tokens_));
+    alloc(&d_shared_mid_, static_cast<size_t>(max_chunk_tokens_) * cfg.moe_shared_expert_intermediate_size);
+    alloc(&d_shared_out_, static_cast<size_t>(max_chunk_tokens_) * H);
 }
 
 void CascadeEngine::reset_state() {
@@ -46,13 +62,30 @@ void CascadeEngine::reset_state() {
 }
 
 void CascadeEngine::release() {
-    if (d_token_ids_) { cudaFree(d_token_ids_); d_token_ids_ = nullptr; }
-    if (d_norm_buf_) { cudaFree(d_norm_buf_); d_norm_buf_ = nullptr; }
-    if (d_mixer_out_) { cudaFree(d_mixer_out_); d_mixer_out_ = nullptr; }
-    if (d_q_) { cudaFree(d_q_); d_q_ = nullptr; }
-    if (d_k_) { cudaFree(d_k_); d_k_ = nullptr; }
-    if (d_v_) { cudaFree(d_v_); d_v_ = nullptr; }
-    if (d_attn_out_) { cudaFree(d_attn_out_); d_attn_out_ = nullptr; }
+    auto free_ptr = [](auto*& p) {
+        if (p) { cudaFree(p); p = nullptr; }
+    };
+    free_ptr(d_token_ids_);
+    free_ptr(d_norm_buf_);
+    free_ptr(d_mixer_out_);
+    free_ptr(d_q_);
+    free_ptr(d_k_);
+    free_ptr(d_v_);
+    free_ptr(d_attn_out_);
+    free_ptr(d_norm_f32_);
+    free_ptr(d_router_logits_);
+    free_ptr(d_topk_indices_);
+    free_ptr(d_topk_weights_);
+    free_ptr(d_exp_w_up_);
+    free_ptr(d_exp_w_down_);
+    free_ptr(d_exp_in_);
+    free_ptr(d_exp_mid_);
+    free_ptr(d_exp_out_);
+    free_ptr(d_routed_f32_);
+    free_ptr(d_exp_tok_idx_);
+    free_ptr(d_exp_tok_w_);
+    free_ptr(d_shared_mid_);
+    free_ptr(d_shared_out_);
     workspace_bytes_ = 0;
     if (cublas_ != nullptr) {
         cublasDestroy(cublas_);
@@ -120,8 +153,85 @@ void CascadeEngine::forward_attention_layer(int layer_idx, const bf16_t* d_x_in,
     kernels::add_residual_bf16(d_x_in, d_mixer_out_, d_x_out, static_cast<int64_t>(T) * H);
 }
 
-void CascadeEngine::forward_moe_layer(int /*layer_idx*/, const bf16_t* /*d_x_in*/, int /*T*/, bf16_t* /*d_x_out*/, MoeDebugOut* /*dbg*/) {
-    throw std::runtime_error("forward_moe_layer not implemented yet (Step 4c)");
+void CascadeEngine::forward_moe_layer(int layer_idx, const bf16_t* d_x_in, int T, bf16_t* d_x_out, MoeDebugOut* dbg) {
+    const auto& cfg = weights_->config();
+    const auto& lw = weights_->layers[layer_idx];
+    if (lw.type != LayerType::MoE || !lw.d_gate_weight) {
+        throw std::runtime_error("forward_moe_layer: invalid or unloaded MoE layer " + std::to_string(layer_idx));
+    }
+    if (T <= 0 || T > max_chunk_tokens_) {
+        throw std::runtime_error("forward_moe_layer: invalid T");
+    }
+
+    const int H = cfg.hidden_size;
+    const int E = cfg.n_routed_experts;
+    const int K = cfg.num_experts_per_tok;
+    const int I_exp = cfg.moe_intermediate_size;
+    const int I_sh = cfg.moe_shared_expert_intermediate_size;
+
+    // 1. Pre-RMSNorm
+    kernels::rms_norm_bf16(d_x_in, lw.d_norm, d_norm_buf_, T, H, cfg.rms_norm_eps);
+
+    // 2. FP32 Router linear + sigmoid + e_score_correction_bias top-6 selection + normalized scaling (2.5)
+    kernels::cast_bf16_to_f32(d_norm_buf_, d_norm_f32_, static_cast<int64_t>(T) * H);
+    kernels::linear_f32(cublas_, d_norm_f32_, lw.d_gate_weight, d_router_logits_, T, E, H);
+    kernels::moe_router_topk_f32(
+        d_router_logits_, lw.d_e_score_correction_bias, d_topk_indices_, d_topk_weights_,
+        T, E, K, cfg.routed_scaling_factor);
+
+    std::vector<int32_t> h_idx(static_cast<size_t>(T) * K);
+    std::vector<float> h_w(static_cast<size_t>(T) * K);
+    CUDA_CHECK(cudaMemcpy(h_idx.data(), d_topk_indices_, h_idx.size() * sizeof(int32_t), cudaMemcpyDeviceToHost));
+    CUDA_CHECK(cudaMemcpy(h_w.data(), d_topk_weights_, h_w.size() * sizeof(float), cudaMemcpyDeviceToHost));
+
+    if (dbg != nullptr) {
+        dbg->router_logits.resize(static_cast<size_t>(T) * E);
+        CUDA_CHECK(cudaMemcpy(dbg->router_logits.data(), d_router_logits_,
+                              dbg->router_logits.size() * sizeof(float), cudaMemcpyDeviceToHost));
+        dbg->topk_indices = h_idx;
+        dbg->topk_weights = h_w;
+    }
+
+    // 3. Routed experts grouped by active expert ID (FP32 accumulation across top-6, consistent prefill & decode)
+    std::vector<std::vector<int32_t>> bucket_tok(E);
+    std::vector<std::vector<float>> bucket_w(E);
+    for (int t = 0; t < T; ++t) {
+        for (int k = 0; k < K; ++k) {
+            const int e = h_idx[t * K + k];
+            bucket_tok[e].push_back(t);
+            bucket_w[e].push_back(h_w[t * K + k]);
+        }
+    }
+
+    CUDA_CHECK(cudaMemset(d_routed_f32_, 0, static_cast<size_t>(T) * H * sizeof(float)));
+    const size_t exp_w_bytes = static_cast<size_t>(I_exp) * H * sizeof(bf16_t);
+
+    for (int e = 0; e < E; ++e) {
+        const int M = static_cast<int>(bucket_tok[e].size());
+        if (M == 0) continue;
+
+        CUDA_CHECK(cudaMemcpy(d_exp_tok_idx_, bucket_tok[e].data(), static_cast<size_t>(M) * sizeof(int32_t), cudaMemcpyHostToDevice));
+        CUDA_CHECK(cudaMemcpy(d_exp_tok_w_, bucket_w[e].data(), static_cast<size_t>(M) * sizeof(float), cudaMemcpyHostToDevice));
+        CUDA_CHECK(cudaMemcpy(d_exp_w_up_, lw.h_expert_up[e], exp_w_bytes, cudaMemcpyHostToDevice));
+        CUDA_CHECK(cudaMemcpy(d_exp_w_down_, lw.h_expert_down[e], exp_w_bytes, cudaMemcpyHostToDevice));
+
+        kernels::moe_gather_tokens_bf16(d_norm_buf_, d_exp_tok_idx_, d_exp_in_, M, H);
+        kernels::linear_bf16(cublas_, d_exp_in_, d_exp_w_up_, d_exp_mid_, M, I_exp, H);
+        kernels::relu2_bf16_inplace(d_exp_mid_, static_cast<int64_t>(M) * I_exp);
+        kernels::linear_bf16(cublas_, d_exp_mid_, d_exp_w_down_, d_exp_out_, M, H, I_exp);
+        kernels::moe_scatter_weighted_add_bf16_to_f32(d_exp_out_, d_exp_tok_idx_, d_exp_tok_w_, d_routed_f32_, M, H);
+    }
+
+    kernels::cast_f32_to_bf16(d_routed_f32_, d_mixer_out_, static_cast<int64_t>(T) * H);
+
+    // 4. Shared expert (always active, non-gated relu2, scale 1.0)
+    kernels::linear_bf16(cublas_, d_norm_buf_, lw.d_shared_up, d_shared_mid_, T, I_sh, H);
+    kernels::relu2_bf16_inplace(d_shared_mid_, static_cast<int64_t>(T) * I_sh);
+    kernels::linear_bf16(cublas_, d_shared_mid_, lw.d_shared_down, d_shared_out_, T, H, I_sh);
+
+    // 5. Combine routed + shared + block residual (BF16)
+    kernels::add_residual_bf16(d_mixer_out_, d_shared_out_, d_mixer_out_, static_cast<int64_t>(T) * H);
+    kernels::add_residual_bf16(d_x_in, d_mixer_out_, d_x_out, static_cast<int64_t>(T) * H);
 }
 
 void CascadeEngine::forward_mamba_layer(int /*layer_idx*/, const bf16_t* /*d_x_in*/, int /*T*/, bf16_t* /*d_x_out*/) {

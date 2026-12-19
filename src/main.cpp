@@ -216,6 +216,52 @@ int run_test_attention(const std::string& model_dir, const std::string& io_dir) 
     return 0;
 }
 
+// Step 4c: verify MoE layers {1, 6, 51} (router logits, top-6 indices/weights, post-residual output)
+int run_test_moe(const std::string& model_dir, const std::string& io_dir) {
+    const auto cfg = cascade::load_model_config(model_dir);
+    const std::vector<int> moe_layers = {1, 6, 51};
+
+    cascade::LoadOptions opts;
+    opts.load_embeddings = false;
+    opts.load_lm_head = false;
+    opts.load_all_layers = false;
+    opts.only_layers = moe_layers;
+
+    cascade::ModelWeights weights;
+    weights.load_safetensors(model_dir, cfg, opts);
+    cascade::CascadeEngine engine;
+    engine.init(weights, /*max_seq_len=*/64, /*max_chunk_tokens=*/64);
+
+    for (int lidx : moe_layers) {
+        const std::string ltag = "layer" + std::to_string(lidx);
+        for (const std::string& tag : {std::string("prefill"), std::string("decode1")}) {
+            const auto h_in = cascade::read_raw_file<float>(io_dir + "/" + tag + "_" + ltag + "_in.bin");
+            const int T = static_cast<int>(h_in.size()) / cfg.hidden_size;
+            cascade::bf16_t* d_in = nullptr;
+            cascade::bf16_t* d_out = nullptr;
+            CUDA_CHECK(cudaMalloc(&d_in, h_in.size() * sizeof(cascade::bf16_t)));
+            CUDA_CHECK(cudaMalloc(&d_out, h_in.size() * sizeof(cascade::bf16_t)));
+            upload_f32_as_bf16(h_in, d_in);
+
+            cascade::MoeDebugOut dbg;
+            engine.forward_moe_layer(lidx, d_in, T, d_out, &dbg);
+            CUDA_CHECK(cudaDeviceSynchronize());
+
+            auto h_out = download_bf16_as_f32(d_out, h_in.size());
+            cascade::write_raw_file(io_dir + "/" + tag + "_" + ltag + "_out.bin", h_out.data(), h_out.size());
+            cascade::write_raw_file(io_dir + "/" + tag + "_" + ltag + "_router_logits.bin", dbg.router_logits.data(), dbg.router_logits.size());
+            cascade::write_raw_file(io_dir + "/" + tag + "_" + ltag + "_topk_indices.bin", dbg.topk_indices.data(), dbg.topk_indices.size());
+            cascade::write_raw_file(io_dir + "/" + tag + "_" + ltag + "_topk_weights.bin", dbg.topk_weights.data(), dbg.topk_weights.size());
+
+            CUDA_CHECK(cudaFree(d_in));
+            CUDA_CHECK(cudaFree(d_out));
+        }
+    }
+
+    std::printf("[4c] MoE outputs for layers {1, 6, 51} written to %s\n", io_dir.c_str());
+    return 0;
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -230,11 +276,15 @@ int main(int argc, char** argv) {
         if (argc >= 4 && std::strcmp(argv[1], "--test-attention") == 0) {
             return run_test_attention(argv[2], argv[3]);
         }
+        if (argc >= 4 && std::strcmp(argv[1], "--test-moe") == 0) {
+            return run_test_moe(argv[2], argv[3]);
+        }
         std::printf("cascade_engine (Cascade-Mabel Phase 2 sm_86 correctness skeleton)\n");
         std::printf("Usage:\n");
         std::printf("  %s --self-test-empty\n", argv[0]);
         std::printf("  %s --test-foundation <model_dir> <io_dir> [--all-core]\n", argv[0]);
         std::printf("  %s --test-attention <model_dir> <io_dir>\n", argv[0]);
+        std::printf("  %s --test-moe <model_dir> <io_dir>\n", argv[0]);
         return 0;
     } catch (const std::exception& e) {
         std::fprintf(stderr, "FATAL: %s\n", e.what());

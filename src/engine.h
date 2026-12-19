@@ -57,6 +57,22 @@ private:
     bf16_t* d_v_ = nullptr;          // [max_chunk_tokens, 256]
     bf16_t* d_attn_out_ = nullptr;   // [max_chunk_tokens, 4096]
 
+    // MoE scratch & BF16 active-expert staging buffers
+    float* d_norm_f32_ = nullptr;      // [max_chunk_tokens, 2688]
+    float* d_router_logits_ = nullptr; // [max_chunk_tokens, 128]
+    int32_t* d_topk_indices_ = nullptr;// [max_chunk_tokens, 6]
+    float* d_topk_weights_ = nullptr;  // [max_chunk_tokens, 6]
+    bf16_t* d_exp_w_up_ = nullptr;     // [1856, 2688]
+    bf16_t* d_exp_w_down_ = nullptr;   // [2688, 1856]
+    bf16_t* d_exp_in_ = nullptr;       // [max_chunk_tokens, 2688]
+    bf16_t* d_exp_mid_ = nullptr;      // [max_chunk_tokens, 1856]
+    bf16_t* d_exp_out_ = nullptr;      // [max_chunk_tokens, 2688]
+    float* d_routed_f32_ = nullptr;    // [max_chunk_tokens, 2688]
+    int32_t* d_exp_tok_idx_ = nullptr; // [max_chunk_tokens]
+    float* d_exp_tok_w_ = nullptr;     // [max_chunk_tokens]
+    bf16_t* d_shared_mid_ = nullptr;   // [max_chunk_tokens, 3712]
+    bf16_t* d_shared_out_ = nullptr;   // [max_chunk_tokens, 2688]
+
     size_t workspace_bytes_ = 0;
 };
 

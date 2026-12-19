@@ -35,7 +35,9 @@ void moe_router_topk_f32(const float* router_logits, const float* corr_bias,
                          int32_t* topk_indices, float* topk_weights,
                          int T, int n_experts, int top_k, float scale);
 void relu2_bf16_inplace(bf16_t* x, int64_t n);
-void scale_add_bf16_to_f32(const bf16_t* src, float scale, float* dst, int n);
+void moe_gather_tokens_bf16(const bf16_t* src, const int32_t* tok_indices, bf16_t* dst, int M, int hidden_size);
+void moe_scatter_weighted_add_bf16_to_f32(const bf16_t* src, const int32_t* tok_indices, const float* tok_weights,
+                                          float* dst_f32, int M, int hidden_size);
 
 // Mamba-2 kernels (kernels/mamba2.cu — brought up LAST in Step 4)
 void mamba2_conv1d_silu(const bf16_t* in_proj, const float* conv_w, const float* conv_b,

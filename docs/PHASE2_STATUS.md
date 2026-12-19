@@ -69,3 +69,16 @@
   - All 6 attention layers `{5, 12, 19, 26, 33, 42}` (prefill + cached decode1 + K/V caches): **36/36 PASS**, all 12 K/V caches **`cos = 1.00000000`**, all 12 layer outputs `cos >= 0.99999744` (`decode1__layer_19_attention` = `rel_l2 = 2.26e-3`, matching PyTorch CPU eager vs SDPA `2.25e-3`).
 - **Result:** PASS.
 - **Next action:** Step 4c — Bring up MoE layers (`kernels/moe.cu`, `forward_moe_layer` with FP32 routed-expert accumulation, consistent across prefill and decode) and verify Layer 1, Layer 6, and Layer 51 (router logits, top-6 sets/weights, post-residual outputs) directly against frozen `tests/golden_ref/micro_oracle.npz`.
+
+### [2026-12-19T06:16:20-05:00] Step 4c — MoE Layers {1, 6, 51} (COMPLETE — PASS)
+- Implemented `kernels/moe.cu` (`moe_router_topk_f32` with FP32 sigmoid + `e_score_correction_bias` selection + unbiased weight gather + normalize `sum + 1e-20` + `2.5` scale, `relu2_bf16_inplace`, `moe_gather_tokens_bf16`, `moe_scatter_weighted_add_bf16_to_f32`) and `CascadeEngine::forward_moe_layer` (`src/engine.cpp`) using grouped active-expert dispatch and **FP32 accumulation across the 6 routed experts** (consistent across prefill and decode) + shared expert (`relu2`, intermediate `3712`, scale `1.0`).
+- **Verified results (`tests/test_phase2_bringup.py --stage 4c`, 18/18 checks PASS directly against frozen `tests/golden_ref/micro_oracle.npz`; GPU clean `445 MiB` used / `7409 MiB` free):**
+  - `prefill__layer_01_moe`: `rel_l2 = 2.8883e-03`, `cos = 0.99999583`; router `cos = 1.00000000`, top-6 set 100% match (`max_w_diff = 8.94e-8`)
+  - `decode1__layer_01_moe`: `rel_l2 = 2.1818e-03`, `cos = 0.99999763`; router `cos = 1.00000000`, top-6 set 100% match (`max_w_diff = 5.96e-8`)
+  - `prefill__layer_06_moe`: `rel_l2 = 8.2278e-03`, `cos = 0.99996758`; router `cos = 1.00000000`, top-6 set 100% match (`max_w_diff = 2.38e-7`)
+  - `decode1__layer_06_moe`: `rel_l2 = 2.1582e-03`, `cos = 0.99999767`; router `cos = 1.00000000`, top-6 set 100% match (`max_w_diff = 1.19e-7`)
+  - `prefill__layer_51_moe`: `rel_l2 = 1.5867e-03`, `cos = 0.99999877`; router `cos = 1.00000000`, top-6 set 100% match (`max_w_diff = 2.09e-7`)
+  - `decode1__layer_51_moe`: `rel_l2 = 8.3389e-04`, `cos = 0.99999965`; router `cos = 1.00000000`, top-6 set 100% match (`max_w_diff = 1.19e-7`)
+  - Numbers reproduce our Python FP32-accum audit (`tools/audit_phase2.py`) to 8 decimal places.
+- **Result:** PASS.
+- **Next action:** Step 4d — Full non-Mamba stack verification (chaining Attention -> MoE -> ... -> `layer_51_moe` -> `norm_f` -> `lm_head` directly on GPU with Mamba outputs injected from oracle checkpoints, confirming clean multi-layer GPU handoff before touching Mamba-2).

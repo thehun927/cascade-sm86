@@ -1945,6 +1945,54 @@ int run_test_qcore_gemv(const std::string& c3k_path) {
                     c.name, c.N, c.K, cos, rl, ex, c.N, us, gb_s, ok ? "PASS" : "FAIL");
     }
 
+    // 3. Fused Attention QKV IQ4_NL unit & bandwidth check (L05)
+    {
+        const auto& lw = weights.layers[5];
+        upload_f32_as_bf16(make_vec(H, 7777u), d_x);
+        cascade::bf16_t *d_fq = nullptr, *d_fk = nullptr, *d_fv = nullptr;
+        CUDA_CHECK(cudaMalloc(&d_fq, q_dim * sizeof(cascade::bf16_t)));
+        CUDA_CHECK(cudaMalloc(&d_fk, kv_dim * sizeof(cascade::bf16_t)));
+        CUDA_CHECK(cudaMalloc(&d_fv, kv_dim * sizeof(cascade::bf16_t)));
+        cascade::kernels::gemv_iq4_nl_qkv_bf16(
+            d_x,
+            lw.d_q_proj_iq4.qs, lw.d_q_proj_iq4.scales, d_fq, q_dim,
+            lw.d_k_proj_iq4.qs, lw.d_k_proj_iq4.scales, d_fk, kv_dim,
+            lw.d_v_proj_iq4.qs, lw.d_v_proj_iq4.scales, d_fv, kv_dim, H);
+        cascade::kernels::gemv_iq4_nl_bf16(d_x, lw.d_q_proj_iq4.qs, lw.d_q_proj_iq4.scales, d_y0, 1, q_dim, H);
+        cascade::kernels::gemv_iq4_nl_bf16(d_x, lw.d_k_proj_iq4.qs, lw.d_k_proj_iq4.scales, d_y1, 1, kv_dim, H);
+        CUDA_CHECK(cudaDeviceSynchronize());
+        auto aq = download_bf16_as_f32(d_fq, q_dim);
+        auto bq = download_bf16_as_f32(d_y0, q_dim);
+        auto ak = download_bf16_as_f32(d_fk, kv_dim);
+        auto bk = download_bf16_as_f32(d_y1, kv_dim);
+        cascade::kernels::gemv_iq4_nl_bf16(d_x, lw.d_v_proj_iq4.qs, lw.d_v_proj_iq4.scales, d_y1, 1, kv_dim, H);
+        CUDA_CHECK(cudaDeviceSynchronize());
+        auto av = download_bf16_as_f32(d_fv, kv_dim);
+        auto bv = download_bf16_as_f32(d_y1, kv_dim);
+        double ma1, rl1, cos1, ma2, rl2, cos2, ma3, rl3, cos3;
+        int ex1, nf1, ex2, nf2, ex3, nf3;
+        compare_vec(aq, bq, ma1, rl1, cos1, ex1, nf1);
+        compare_vec(ak, bk, ma2, rl2, cos2, ex2, nf2);
+        compare_vec(av, bv, ma3, rl3, cos3, ex3, nf3);
+        const double us = time_us([&]() {
+            cascade::kernels::gemv_iq4_nl_qkv_bf16(
+                d_x,
+                lw.d_q_proj_iq4.qs, lw.d_q_proj_iq4.scales, d_fq, q_dim,
+                lw.d_k_proj_iq4.qs, lw.d_k_proj_iq4.scales, d_fk, kv_dim,
+                lw.d_v_proj_iq4.qs, lw.d_v_proj_iq4.scales, d_fv, kv_dim, H);
+        }, 200);
+        const size_t qkv_bytes = cascade::iq4_nl_matrix_bytes(q_dim, H) + 2ULL * cascade::iq4_nl_matrix_bytes(kv_dim, H);
+        const double gb_s = static_cast<double>(qkv_bytes) / (us * 1e3);
+        const bool ok = (nf1 == 0 && nf2 == 0 && nf3 == 0 && ex1 == q_dim && ex2 == kv_dim && ex3 == kv_dim);
+        if (!ok) all_pass = false;
+        ++checks;
+        std::printf("  [qcore %-14s] [%6d,%4d] IQ4_NL exact=%d/%d | %6.2f us (%5.1f GB/s) | %s\n",
+                    "L05_attn_qkv", q_dim + 2 * kv_dim, H, ex1 + ex2 + ex3, q_dim + 2 * kv_dim, us, gb_s, ok ? "PASS" : "FAIL");
+        CUDA_CHECK(cudaFree(d_fq));
+        CUDA_CHECK(cudaFree(d_fk));
+        CUDA_CHECK(cudaFree(d_fv));
+    }
+
     CUDA_CHECK(cudaEventDestroy(ev0));
     CUDA_CHECK(cudaEventDestroy(ev1));
     CUDA_CHECK(cudaFree(d_x)); CUDA_CHECK(cudaFree(d_res)); CUDA_CHECK(cudaFree(d_y0)); CUDA_CHECK(cudaFree(d_y1));

@@ -34,6 +34,11 @@ void gemv_iq4_nl_bf16(const bf16_t* x, const uint8_t* qs, const uint16_t* scales
                       bf16_t* y, int M, int N, int K,
                       bool fuse_relu2 = false, cudaStream_t stream = nullptr,
                       const bf16_t* residual = nullptr);
+void gemv_iq4_nl_qkv_bf16(const bf16_t* x,
+                          const uint8_t* q_qs, const uint16_t* q_sc, bf16_t* q_y, int N_q,
+                          const uint8_t* k_qs, const uint16_t* k_sc, bf16_t* k_y, int N_k,
+                          const uint8_t* v_qs, const uint16_t* v_sc, bf16_t* v_y, int N_v,
+                          int K, cudaStream_t stream = nullptr);
 void gemv_iq4_nl_multi_bf16(const MultiIq4ExpertBatch& batch, int N, int K,
                             bool fuse_relu2 = false, cudaStream_t stream = nullptr);
 void dequant_iq4_nl_to_f32(const uint8_t* qs, const uint16_t* scales_u16,

@@ -305,9 +305,12 @@ void CascadeEngine::init_decode_graphs() {
                     const int aslot = cfg.layer_type_slot[l];
                     kernels::rms_norm_bf16(d_in, lw.d_norm, d_norm_buf_, 1, H, cfg.rms_norm_eps, compute_stream_);
                     if (lw.attn_is_iq4) {
-                        kernels::gemv_iq4_nl_bf16(d_norm_buf_, lw.d_q_proj_iq4.qs, lw.d_q_proj_iq4.scales, d_q_, 1, q_dim, H, false, compute_stream_);
-                        kernels::gemv_iq4_nl_bf16(d_norm_buf_, lw.d_k_proj_iq4.qs, lw.d_k_proj_iq4.scales, d_k_, 1, kv_dim, H, false, compute_stream_);
-                        kernels::gemv_iq4_nl_bf16(d_norm_buf_, lw.d_v_proj_iq4.qs, lw.d_v_proj_iq4.scales, d_v_, 1, kv_dim, H, false, compute_stream_);
+                        kernels::gemv_iq4_nl_qkv_bf16(
+                            d_norm_buf_,
+                            lw.d_q_proj_iq4.qs, lw.d_q_proj_iq4.scales, d_q_, q_dim,
+                            lw.d_k_proj_iq4.qs, lw.d_k_proj_iq4.scales, d_k_, kv_dim,
+                            lw.d_v_proj_iq4.qs, lw.d_v_proj_iq4.scales, d_v_, kv_dim,
+                            H, compute_stream_);
                     } else {
                         kernels::gemv_bf16_sm86(d_norm_buf_, lw.d_q_proj, d_q_, q_dim, H, false, nullptr, compute_stream_);
                         kernels::gemv_bf16_sm86(d_norm_buf_, lw.d_k_proj, d_k_, kv_dim, H, false, nullptr, compute_stream_);
@@ -564,9 +567,18 @@ void CascadeEngine::forward_attention_layer(int layer_idx, const bf16_t* d_x_in,
 
     kernels::rms_norm_bf16(d_x_in, lw.d_norm, d_norm_buf_, T, H, cfg.rms_norm_eps, compute_stream_);
     if (lw.attn_is_iq4) {
-        launch_iq4_linear_bf16(d_norm_buf_, lw.d_q_proj_iq4, d_q_, T, q_dim, H);
-        launch_iq4_linear_bf16(d_norm_buf_, lw.d_k_proj_iq4, d_k_, T, kv_dim, H);
-        launch_iq4_linear_bf16(d_norm_buf_, lw.d_v_proj_iq4, d_v_, T, kv_dim, H);
+        if (T == 1) {
+            kernels::gemv_iq4_nl_qkv_bf16(
+                d_norm_buf_,
+                lw.d_q_proj_iq4.qs, lw.d_q_proj_iq4.scales, d_q_, q_dim,
+                lw.d_k_proj_iq4.qs, lw.d_k_proj_iq4.scales, d_k_, kv_dim,
+                lw.d_v_proj_iq4.qs, lw.d_v_proj_iq4.scales, d_v_, kv_dim,
+                H, compute_stream_);
+        } else {
+            launch_iq4_linear_bf16(d_norm_buf_, lw.d_q_proj_iq4, d_q_, T, q_dim, H);
+            launch_iq4_linear_bf16(d_norm_buf_, lw.d_k_proj_iq4, d_k_, T, kv_dim, H);
+            launch_iq4_linear_bf16(d_norm_buf_, lw.d_v_proj_iq4, d_v_, T, kv_dim, H);
+        }
     } else if (T == 1) {
         kernels::gemv_bf16_sm86(d_norm_buf_, lw.d_q_proj, d_q_, q_dim, H, false, nullptr, compute_stream_);
         kernels::gemv_bf16_sm86(d_norm_buf_, lw.d_k_proj, d_k_, kv_dim, H, false, nullptr, compute_stream_);

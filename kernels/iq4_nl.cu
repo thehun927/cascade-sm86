@@ -13,21 +13,102 @@ __device__ __constant__ float kIq4NlLutF32[16] = {
     1.0f, 13.0f, 25.0f, 38.0f, 53.0f, 69.0f, 89.0f, 113.0f
 };
 
-// Bank-conflict-free IQ4_NL LUT lookup via replicated shared table s_lut[16][32]:
-// bank(&(s_lut[nib][lane])) == (nib * 32 + lane) % 32 == lane -> 32 distinct banks for all 32 lanes!
-// Eliminates MIO-bound SHFL.IDX instructions on sm_86.
-__device__ __forceinline__ float dot_word_iq4_nl_smem(uint32_t w, const float4& xlo, const float4& xhi,
-                                                      const float (&s_lut)[16][32], int lane) {
+// Step 6b (Lever 2): Pure in-register 4-nibble PRMT codebook lookup + IEEE-754 0x4B000000u bit-exact
+// int->float conversion (0 SMEM, 0 LDS.32, 0 slow MIO/XU I2F instructions, 0 SHF sign-extends, 0 ULP diff).
+// Stored biased by +128 as unsigned bytes u in [1..241]; (0x4B000000u | u) - 8388736.0f == float(u - 128) exactly!
+static constexpr uint32_t kIq4LutU0 = 0x3F2D1801u; // {-127,-104, -83, -65} + 128 = {  1,  24,  45,  63}
+static constexpr uint32_t kIq4LutU1 = 0x766A5D4Fu; // { -49, -35, -22, -10} + 128 = { 79,  93, 106, 118}
+static constexpr uint32_t kIq4LutU2 = 0xA6998D81u; // {  +1, +13, +25, +38} + 128 = {129, 141, 153, 166}
+static constexpr uint32_t kIq4LutU3 = 0xF1D9C5B5u; // { +53, +69, +89,+113} + 128 = {181, 197, 217, 241}
+
+__device__ __forceinline__ uint32_t decode_iq4nl_4nib_u8(uint32_t sel) {
+    const uint32_t idx7 = sel & 0x7777u;
+    const uint32_t neg  = __byte_perm(kIq4LutU0, kIq4LutU1, idx7);
+    const uint32_t pos  = __byte_perm(kIq4LutU2, kIq4LutU3, idx7);
+    const uint32_t mux  = 0x3210u | ((sel & 0x8888u) >> 1);
+    return __byte_perm(neg, pos, mux);
+}
+
+__device__ __forceinline__ float u8_byte_to_iq4_f32(uint32_t packed, uint32_t byte_sel) {
+    // 1 PRMT + 1 FP32 FADD -> exact IEEE-754 float(u - 128) with ZERO I2F/SHF instructions!
+    const uint32_t bits = __byte_perm(packed, 0x4B000000u, byte_sel);
+    return __uint_as_float(bits) - 8388736.0f;
+}
+
+__device__ __forceinline__ float dot_word_iq4_nl_prmt(uint32_t w, const float4& xlo, const float4& xhi) {
+    const uint32_t p0 = decode_iq4nl_4nib_u8(w & 0xFFFFu);
+    const uint32_t p1 = decode_iq4nl_4nib_u8(w >> 16);
     float s = 0.0f;
-    s = fmaf(s_lut[(w >>  0) & 0xFu][lane], xlo.x, s);
-    s = fmaf(s_lut[(w >>  4) & 0xFu][lane], xhi.x, s);
-    s = fmaf(s_lut[(w >>  8) & 0xFu][lane], xlo.y, s);
-    s = fmaf(s_lut[(w >> 12) & 0xFu][lane], xhi.y, s);
-    s = fmaf(s_lut[(w >> 16) & 0xFu][lane], xlo.z, s);
-    s = fmaf(s_lut[(w >> 20) & 0xFu][lane], xhi.z, s);
-    s = fmaf(s_lut[(w >> 24) & 0xFu][lane], xlo.w, s);
-    s = fmaf(s_lut[(w >> 28) & 0xFu][lane], xhi.w, s);
+    s = fmaf(u8_byte_to_iq4_f32(p0, 0x7650u), xlo.x, s);
+    s = fmaf(u8_byte_to_iq4_f32(p0, 0x7651u), xhi.x, s);
+    s = fmaf(u8_byte_to_iq4_f32(p0, 0x7652u), xlo.y, s);
+    s = fmaf(u8_byte_to_iq4_f32(p0, 0x7653u), xhi.y, s);
+    s = fmaf(u8_byte_to_iq4_f32(p1, 0x7650u), xlo.z, s);
+    s = fmaf(u8_byte_to_iq4_f32(p1, 0x7651u), xhi.z, s);
+    s = fmaf(u8_byte_to_iq4_f32(p1, 0x7652u), xlo.w, s);
+    s = fmaf(u8_byte_to_iq4_f32(p1, 0x7653u), xhi.w, s);
     return s;
+}
+
+__device__ __forceinline__ void unpack_u4_bf16_to_2f4(uint4 v, float4& a, float4& b) {
+    const __nv_bfloat162* p = reinterpret_cast<const __nv_bfloat162*>(&v);
+    const float2 f0 = __bfloat1622float2(p[0]);
+    const float2 f1 = __bfloat1622float2(p[1]);
+    const float2 f2 = __bfloat1622float2(p[2]);
+    const float2 f3 = __bfloat1622float2(p[3]);
+    a = make_float4(f0.x, f0.y, f1.x, f1.y);
+    b = make_float4(f2.x, f2.y, f3.x, f3.y);
+}
+
+// Helper computing 2 rows per warp reading x directly through L1 cache (__ldg on uint4; x is only 3.6-8.0 KiB,
+// 100% L1-resident with 0 SMEM, 0 __syncthreads(), 0 spills, and exact Step-5 4-word reduction order!).
+__device__ __forceinline__ void iq4_nl_2row_warp_reduce_l1(
+    const uint4* __restrict__ x_u4,
+    const uint8_t* __restrict__ qs,
+    const uint16_t* __restrict__ scales_u16,
+    int row0, int N, int nb, int lane,
+    float& acc0, float& acc1) {
+    const bool h1 = (row0 + 1 < N);
+
+    const uint4* qs_r0 = reinterpret_cast<const uint4*>(qs) + static_cast<int64_t>(row0) * nb;
+    const uint4* qs_r1 = h1 ? (qs_r0 + nb) : qs_r0;
+    const __half* sc_r0 = reinterpret_cast<const __half*>(scales_u16) + static_cast<int64_t>(row0) * nb;
+    const __half* sc_r1 = h1 ? (sc_r0 + nb) : sc_r0;
+
+    acc0 = 0.0f;
+    acc1 = 0.0f;
+    for (int b0 = 0; b0 < nb; b0 += 32) {
+        const int b = b0 + lane;
+        if (b < nb) {
+            const uint4 qv0 = __ldg(qs_r0 + b);
+            const uint4 qv1 = __ldg(qs_r1 + b);
+            const float d0 = __half2float(__ldg(sc_r0 + b));
+            const float d1 = __half2float(__ldg(sc_r1 + b));
+
+            const uint4* xb = x_u4 + (b << 2);
+            float4 xlo0, xlo1, xhi0, xhi1;
+            unpack_u4_bf16_to_2f4(__ldg(xb + 0), xlo0, xlo1);
+            unpack_u4_bf16_to_2f4(__ldg(xb + 2), xhi0, xhi1);
+
+            float b0s = dot_word_iq4_nl_prmt(qv0.x, xlo0, xhi0) + dot_word_iq4_nl_prmt(qv0.y, xlo1, xhi1);
+            float b1s = dot_word_iq4_nl_prmt(qv1.x, xlo0, xhi0) + dot_word_iq4_nl_prmt(qv1.y, xlo1, xhi1);
+
+            unpack_u4_bf16_to_2f4(__ldg(xb + 1), xlo0, xlo1);
+            unpack_u4_bf16_to_2f4(__ldg(xb + 3), xhi0, xhi1);
+
+            b0s = (b0s + dot_word_iq4_nl_prmt(qv0.z, xlo0, xhi0)) + dot_word_iq4_nl_prmt(qv0.w, xlo1, xhi1);
+            b1s = (b1s + dot_word_iq4_nl_prmt(qv1.z, xlo0, xhi0)) + dot_word_iq4_nl_prmt(qv1.w, xlo1, xhi1);
+
+            acc0 = fmaf(d0, b0s, acc0);
+            acc1 = fmaf(d1, b1s, acc1);
+        }
+    }
+
+    #pragma unroll
+    for (int offset = 16; offset > 0; offset >>= 1) {
+        acc0 += __shfl_down_sync(0xFFFFFFFFu, acc0, offset);
+        acc1 += __shfl_down_sync(0xFFFFFFFFu, acc1, offset);
+    }
 }
 
 template <int WARPS_PER_BLOCK, bool FUSE_RELU2, bool FUSE_RESIDUAL>
@@ -37,180 +118,100 @@ __global__ void gemv_iq4_nl_2row_bf16_kernel(const bf16_t* __restrict__ x,
                                              const bf16_t* __restrict__ residual,
                                              bf16_t* __restrict__ y,
                                              int N, int K, int nb) {
-    __shared__ float s_lut[16][32];
-    extern __shared__ float s_x[]; // [nb * 36]
-
-    for (int i = threadIdx.x; i < 512; i += blockDim.x) {
-        s_lut[i >> 5][i & 31] = kIq4NlLutF32[i >> 5];
-    }
-
     const int m = blockIdx.y;
-    const bf16_t* x_row = x + static_cast<int64_t>(m) * K;
-    for (int idx = threadIdx.x; idx < K; idx += blockDim.x) {
-        const int blk = idx >> 5;
-        const int off = idx & 31;
-        s_x[blk * 36 + off] = __bfloat162float(x_row[idx]);
-    }
-    __syncthreads();
+    const uint4* x_u4 = reinterpret_cast<const uint4*>(x + static_cast<int64_t>(m) * K);
 
     const int warp_id = threadIdx.x >> 5;
     const int lane = threadIdx.x & 31;
     const int row0 = (blockIdx.x * WARPS_PER_BLOCK + warp_id) * 2;
     if (row0 >= N) return;
-    const int row1 = row0 + 1;
-    const bool has_r1 = (row1 < N);
 
-    const uint4* qs_r0 = reinterpret_cast<const uint4*>(qs) + static_cast<int64_t>(row0) * nb;
-    const __half* sc_r0 = reinterpret_cast<const __half*>(scales_u16) + static_cast<int64_t>(row0) * nb;
-    const uint4* qs_r1 = has_r1 ? (qs_r0 + nb) : qs_r0;
-    const __half* sc_r1 = has_r1 ? (sc_r0 + nb) : sc_r0;
-
-    float acc0 = 0.0f;
-    float acc1 = 0.0f;
-    for (int b0 = 0; b0 < nb; b0 += 32) {
-        const int b = b0 + lane;
-        if (b < nb) {
-            const uint4 qv0 = __ldg(qs_r0 + b);
-            const uint4 qv1 = __ldg(qs_r1 + b);
-            const float d0 = __half2float(__ldg(sc_r0 + b));
-            const float d1 = __half2float(__ldg(sc_r1 + b));
-            const float* xb = s_x + b * 36;
-
-            const float4 xlo0 = *reinterpret_cast<const float4*>(xb + 0);
-            const float4 xhi0 = *reinterpret_cast<const float4*>(xb + 16);
-            float bsum0 = dot_word_iq4_nl_smem(qv0.x, xlo0, xhi0, s_lut, lane);
-            float bsum1 = dot_word_iq4_nl_smem(qv1.x, xlo0, xhi0, s_lut, lane);
-
-            const float4 xlo1 = *reinterpret_cast<const float4*>(xb + 4);
-            const float4 xhi1 = *reinterpret_cast<const float4*>(xb + 20);
-            bsum0 += dot_word_iq4_nl_smem(qv0.y, xlo1, xhi1, s_lut, lane);
-            bsum1 += dot_word_iq4_nl_smem(qv1.y, xlo1, xhi1, s_lut, lane);
-
-            const float4 xlo2 = *reinterpret_cast<const float4*>(xb + 8);
-            const float4 xhi2 = *reinterpret_cast<const float4*>(xb + 24);
-            bsum0 += dot_word_iq4_nl_smem(qv0.z, xlo2, xhi2, s_lut, lane);
-            bsum1 += dot_word_iq4_nl_smem(qv1.z, xlo2, xhi2, s_lut, lane);
-
-            const float4 xlo3 = *reinterpret_cast<const float4*>(xb + 12);
-            const float4 xhi3 = *reinterpret_cast<const float4*>(xb + 28);
-            bsum0 += dot_word_iq4_nl_smem(qv0.w, xlo3, xhi3, s_lut, lane);
-            bsum1 += dot_word_iq4_nl_smem(qv1.w, xlo3, xhi3, s_lut, lane);
-
-            acc0 = fmaf(d0, bsum0, acc0);
-            acc1 = fmaf(d1, bsum1, acc1);
-        }
-    }
-
-    #pragma unroll
-    for (int offset = 16; offset > 0; offset >>= 1) {
-        acc0 += __shfl_down_sync(0xFFFFFFFFu, acc0, offset);
-        acc1 += __shfl_down_sync(0xFFFFFFFFu, acc1, offset);
-    }
+    float acc0, acc1;
+    iq4_nl_2row_warp_reduce_l1(x_u4, qs, scales_u16, row0, N, nb, lane, acc0, acc1);
 
     if (lane == 0) {
-        auto write_out = [&](int r, float val) {
+        const int64_t y_base = static_cast<int64_t>(m) * N;
+        auto write_one = [&](int row, float val) {
             if constexpr (FUSE_RELU2) {
                 const float bf_mid = __bfloat162float(__float2bfloat16(val));
                 const float r2 = (bf_mid > 0.0f) ? (bf_mid * bf_mid) : 0.0f;
-                y[static_cast<int64_t>(m) * N + r] = __float2bfloat16(r2);
+                y[y_base + row] = __float2bfloat16(r2);
             } else if constexpr (FUSE_RESIDUAL) {
                 const float bf_mid = __bfloat162float(__float2bfloat16(val));
-                const float res = __bfloat162float(residual[static_cast<int64_t>(m) * N + r]);
-                y[static_cast<int64_t>(m) * N + r] = __float2bfloat16(res + bf_mid);
+                const float res = __bfloat162float(residual[y_base + row]);
+                y[y_base + row] = __float2bfloat16(res + bf_mid);
             } else {
-                y[static_cast<int64_t>(m) * N + r] = __float2bfloat16(val);
+                y[y_base + row] = __float2bfloat16(val);
             }
         };
-        write_out(row0, acc0);
-        if (has_r1) write_out(row1, acc1);
+        write_one(row0, acc0);
+        if (row0 + 1 < N) write_one(row0 + 1, acc1);
+    }
+}
+
+// Fused Attention Q + K + V IQ4_NL GEMV sharing L1-cached d_norm_buf_.
+template <int WARPS_PER_BLOCK>
+__global__ void gemv_iq4_nl_qkv_2row_bf16_kernel(const bf16_t* __restrict__ x,
+                                                 const uint8_t* __restrict__ q_qs, const uint16_t* __restrict__ q_sc, bf16_t* __restrict__ q_y, int N_q,
+                                                 const uint8_t* __restrict__ k_qs, const uint16_t* __restrict__ k_sc, bf16_t* __restrict__ k_y, int N_k,
+                                                 const uint8_t* __restrict__ v_qs, const uint16_t* __restrict__ v_sc, bf16_t* __restrict__ v_y, int N_v,
+                                                 int nb) {
+    const uint4* x_u4 = reinterpret_cast<const uint4*>(x);
+
+    const int warp_id = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const int vrow0 = (blockIdx.x * WARPS_PER_BLOCK + warp_id) * 2;
+
+    const uint8_t* qs = nullptr;
+    const uint16_t* sc = nullptr;
+    bf16_t* y = nullptr;
+    int row0 = 0;
+    int N = 0;
+    if (vrow0 < N_q) {
+        qs = q_qs; sc = q_sc; y = q_y; row0 = vrow0; N = N_q;
+    } else if (vrow0 < N_q + N_k) {
+        qs = k_qs; sc = k_sc; y = k_y; row0 = vrow0 - N_q; N = N_k;
+    } else if (vrow0 < N_q + N_k + N_v) {
+        qs = v_qs; sc = v_sc; y = v_y; row0 = vrow0 - N_q - N_k; N = N_v;
+    } else {
+        return;
+    }
+
+    float acc0, acc1;
+    iq4_nl_2row_warp_reduce_l1(x_u4, qs, sc, row0, N, nb, lane, acc0, acc1);
+
+    if (lane == 0) {
+        y[row0] = __float2bfloat16(acc0);
+        if (row0 + 1 < N) y[row0 + 1] = __float2bfloat16(acc1);
     }
 }
 
 template <int WARPS_PER_BLOCK, bool FUSE_RELU2>
-__global__ void gemv_iq4_nl_multi_2row_bf16_kernel(MultiIq4ExpertBatch batch, int N, int K, int nb) {
-    __shared__ float s_lut[16][32];
-    extern __shared__ float s_x[]; // [nb * 36]
-
-    for (int i = threadIdx.x; i < 512; i += blockDim.x) {
-        s_lut[i >> 5][i & 31] = kIq4NlLutF32[i >> 5];
-    }
-
+__global__ void gemv_iq4_nl_multi_2row_bf16_kernel(MultiIq4ExpertBatch batch, int N, int nb) {
     const int e_idx = blockIdx.y;
-    const bf16_t* x_row = batch.x[e_idx];
-    for (int idx = threadIdx.x; idx < K; idx += blockDim.x) {
-        const int blk = idx >> 5;
-        const int off = idx & 31;
-        s_x[blk * 36 + off] = __bfloat162float(x_row[idx]);
-    }
-    __syncthreads();
+    const uint4* x_u4 = reinterpret_cast<const uint4*>(batch.x[e_idx]);
 
     const int warp_id = threadIdx.x >> 5;
     const int lane = threadIdx.x & 31;
     const int row0 = (blockIdx.x * WARPS_PER_BLOCK + warp_id) * 2;
     if (row0 >= N) return;
-    const int row1 = row0 + 1;
-    const bool has_r1 = (row1 < N);
 
-    const uint4* qs_r0 = reinterpret_cast<const uint4*>(batch.qs[e_idx]) + static_cast<int64_t>(row0) * nb;
-    const __half* sc_r0 = reinterpret_cast<const __half*>(batch.scales[e_idx]) + static_cast<int64_t>(row0) * nb;
-    const uint4* qs_r1 = has_r1 ? (qs_r0 + nb) : qs_r0;
-    const __half* sc_r1 = has_r1 ? (sc_r0 + nb) : sc_r0;
-
-    float acc0 = 0.0f;
-    float acc1 = 0.0f;
-    for (int b0 = 0; b0 < nb; b0 += 32) {
-        const int b = b0 + lane;
-        if (b < nb) {
-            const uint4 qv0 = __ldg(qs_r0 + b);
-            const uint4 qv1 = __ldg(qs_r1 + b);
-            const float d0 = __half2float(__ldg(sc_r0 + b));
-            const float d1 = __half2float(__ldg(sc_r1 + b));
-            const float* xb = s_x + b * 36;
-
-            const float4 xlo0 = *reinterpret_cast<const float4*>(xb + 0);
-            const float4 xhi0 = *reinterpret_cast<const float4*>(xb + 16);
-            float bsum0 = dot_word_iq4_nl_smem(qv0.x, xlo0, xhi0, s_lut, lane);
-            float bsum1 = dot_word_iq4_nl_smem(qv1.x, xlo0, xhi0, s_lut, lane);
-
-            const float4 xlo1 = *reinterpret_cast<const float4*>(xb + 4);
-            const float4 xhi1 = *reinterpret_cast<const float4*>(xb + 20);
-            bsum0 += dot_word_iq4_nl_smem(qv0.y, xlo1, xhi1, s_lut, lane);
-            bsum1 += dot_word_iq4_nl_smem(qv1.y, xlo1, xhi1, s_lut, lane);
-
-            const float4 xlo2 = *reinterpret_cast<const float4*>(xb + 8);
-            const float4 xhi2 = *reinterpret_cast<const float4*>(xb + 24);
-            bsum0 += dot_word_iq4_nl_smem(qv0.z, xlo2, xhi2, s_lut, lane);
-            bsum1 += dot_word_iq4_nl_smem(qv1.z, xlo2, xhi2, s_lut, lane);
-
-            const float4 xlo3 = *reinterpret_cast<const float4*>(xb + 12);
-            const float4 xhi3 = *reinterpret_cast<const float4*>(xb + 28);
-            bsum0 += dot_word_iq4_nl_smem(qv0.w, xlo3, xhi3, s_lut, lane);
-            bsum1 += dot_word_iq4_nl_smem(qv1.w, xlo3, xhi3, s_lut, lane);
-
-            acc0 = fmaf(d0, bsum0, acc0);
-            acc1 = fmaf(d1, bsum1, acc1);
-        }
-    }
-
-    #pragma unroll
-    for (int offset = 16; offset > 0; offset >>= 1) {
-        acc0 += __shfl_down_sync(0xFFFFFFFFu, acc0, offset);
-        acc1 += __shfl_down_sync(0xFFFFFFFFu, acc1, offset);
-    }
+    float acc0, acc1;
+    iq4_nl_2row_warp_reduce_l1(x_u4, batch.qs[e_idx], batch.scales[e_idx], row0, N, nb, lane, acc0, acc1);
 
     if (lane == 0) {
         bf16_t* y = batch.y[e_idx];
-        auto write_out = [&](int r, float val) {
+        auto write_one = [&](int row, float val) {
             if constexpr (FUSE_RELU2) {
                 const float bf_mid = __bfloat162float(__float2bfloat16(val));
                 const float r2 = (bf_mid > 0.0f) ? (bf_mid * bf_mid) : 0.0f;
-                y[r] = __float2bfloat16(r2);
+                y[row] = __float2bfloat16(r2);
             } else {
-                y[r] = __float2bfloat16(val);
+                y[row] = __float2bfloat16(val);
             }
         };
-        write_out(row0, acc0);
-        if (has_r1) write_out(row1, acc1);
+        write_one(row0, acc0);
+        if (row0 + 1 < N) write_one(row0 + 1, acc1);
     }
 }
 
@@ -346,22 +347,41 @@ void gemv_iq4_nl_bf16(const bf16_t* x, const uint8_t* qs, const uint16_t* scales
     if (M <= 0 || N <= 0 || K <= 0 || (K % 32) != 0) {
         throw std::runtime_error("gemv_iq4_nl_bf16: invalid dimensions");
     }
-    constexpr int kWarpsPerBlock = 4;
+    constexpr int kWarpsPerBlock = 2;
     constexpr int kRowsPerBlock = kWarpsPerBlock * 2;
     const int nb = K / 32;
-    const size_t smem_bytes = static_cast<size_t>(nb) * 36ULL * sizeof(float);
     dim3 block(kWarpsPerBlock * 32);
     dim3 grid((N + kRowsPerBlock - 1) / kRowsPerBlock, M);
     if (fuse_relu2) {
-        gemv_iq4_nl_2row_bf16_kernel<kWarpsPerBlock, true, false><<<grid, block, smem_bytes, stream>>>(
+        gemv_iq4_nl_2row_bf16_kernel<kWarpsPerBlock, true, false><<<grid, block, 0, stream>>>(
             x, qs, scales_u16, nullptr, y, N, K, nb);
     } else if (residual != nullptr) {
-        gemv_iq4_nl_2row_bf16_kernel<kWarpsPerBlock, false, true><<<grid, block, smem_bytes, stream>>>(
+        gemv_iq4_nl_2row_bf16_kernel<kWarpsPerBlock, false, true><<<grid, block, 0, stream>>>(
             x, qs, scales_u16, residual, y, N, K, nb);
     } else {
-        gemv_iq4_nl_2row_bf16_kernel<kWarpsPerBlock, false, false><<<grid, block, smem_bytes, stream>>>(
+        gemv_iq4_nl_2row_bf16_kernel<kWarpsPerBlock, false, false><<<grid, block, 0, stream>>>(
             x, qs, scales_u16, nullptr, y, N, K, nb);
     }
+    CUDA_CHECK(cudaGetLastError());
+}
+
+void gemv_iq4_nl_qkv_bf16(const bf16_t* x,
+                          const uint8_t* q_qs, const uint16_t* q_sc, bf16_t* q_y, int N_q,
+                          const uint8_t* k_qs, const uint16_t* k_sc, bf16_t* k_y, int N_k,
+                          const uint8_t* v_qs, const uint16_t* v_sc, bf16_t* v_y, int N_v,
+                          int K, cudaStream_t stream) {
+    if (N_q <= 0 || N_k <= 0 || N_v <= 0 || K <= 0 || (K % 32) != 0 ||
+        (N_q % 4) != 0 || (N_k % 4) != 0 || (N_v % 4) != 0) {
+        throw std::runtime_error("gemv_iq4_nl_qkv_bf16: invalid dimensions (N_q/k/v must be multiples of 4)");
+    }
+    constexpr int kWarpsPerBlock = 2;
+    constexpr int kRowsPerBlock = kWarpsPerBlock * 2;
+    const int nb = K / 32;
+    const int total_rows = N_q + N_k + N_v;
+    dim3 block(kWarpsPerBlock * 32);
+    dim3 grid(total_rows / kRowsPerBlock);
+    gemv_iq4_nl_qkv_2row_bf16_kernel<kWarpsPerBlock><<<grid, block, 0, stream>>>(
+        x, q_qs, q_sc, q_y, N_q, k_qs, k_sc, k_y, N_k, v_qs, v_sc, v_y, N_v, nb);
     CUDA_CHECK(cudaGetLastError());
 }
 
@@ -371,16 +391,15 @@ void gemv_iq4_nl_multi_bf16(const MultiIq4ExpertBatch& batch, int N, int K,
     if (batch.count > 6 || N <= 0 || K <= 0 || (K % 32) != 0) {
         throw std::runtime_error("gemv_iq4_nl_multi_bf16: invalid batch or dimensions");
     }
-    constexpr int kWarpsPerBlock = 4;
+    constexpr int kWarpsPerBlock = 2;
     constexpr int kRowsPerBlock = kWarpsPerBlock * 2;
     const int nb = K / 32;
-    const size_t smem_bytes = static_cast<size_t>(nb) * 36ULL * sizeof(float);
     dim3 block(kWarpsPerBlock * 32);
     dim3 grid((N + kRowsPerBlock - 1) / kRowsPerBlock, batch.count);
     if (fuse_relu2) {
-        gemv_iq4_nl_multi_2row_bf16_kernel<kWarpsPerBlock, true><<<grid, block, smem_bytes, stream>>>(batch, N, K, nb);
+        gemv_iq4_nl_multi_2row_bf16_kernel<kWarpsPerBlock, true><<<grid, block, 0, stream>>>(batch, N, nb);
     } else {
-        gemv_iq4_nl_multi_2row_bf16_kernel<kWarpsPerBlock, false><<<grid, block, smem_bytes, stream>>>(batch, N, K, nb);
+        gemv_iq4_nl_multi_2row_bf16_kernel<kWarpsPerBlock, false><<<grid, block, 0, stream>>>(batch, N, nb);
     }
     CUDA_CHECK(cudaGetLastError());
 }

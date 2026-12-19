@@ -1665,6 +1665,122 @@ int run_bench(int argc, char** argv) {
     return 0;
 }
 
+// Quick T=1 dense GEMV parity & bandwidth test: custom sm_86 gemv_bf16_sm86 vs cuBLAS PEDANTIC
+int run_test_bf16_gemv() {
+    cublasHandle_t cublas = nullptr;
+    CUBLAS_CHECK(cublasCreate(&cublas));
+    CUBLAS_CHECK(cublasSetMathMode(
+        cublas,
+        static_cast<cublasMath_t>(CUBLAS_PEDANTIC_MATH | CUBLAS_MATH_DISALLOW_REDUCED_PRECISION_REDUCTION)));
+
+    struct Shape { const char* name; int N; int K; bool f32_out; bool router; };
+    const Shape shapes[] = {
+        {"mamba_in_proj",  10304, 2688, false, false},
+        {"mamba_out_proj",  2688, 4096, false, false},
+        {"shared_up",       3712, 2688, false, false},
+        {"shared_down",     2688, 3712, false, false},
+        {"attn_q_proj",     4096, 2688, false, false},
+        {"attn_k_proj",      256, 2688, false, false},
+        {"attn_o_proj",     2688, 4096, false, false},
+        {"lm_head",       131072, 2688, true,  false},
+        {"moe_router",       128, 2688, true,  true},
+    };
+
+    const size_t max_w = 131072ULL * 2688ULL;
+    cascade::bf16_t *d_x = nullptr, *d_w = nullptr, *d_y0 = nullptr, *d_y1 = nullptr;
+    float *d_xf = nullptr, *d_wf = nullptr, *d_yf0 = nullptr, *d_yf1 = nullptr;
+    CUDA_CHECK(cudaMalloc(&d_x, 4096 * sizeof(cascade::bf16_t)));
+    CUDA_CHECK(cudaMalloc(&d_w, max_w * sizeof(cascade::bf16_t)));
+    CUDA_CHECK(cudaMalloc(&d_y0, 131072 * sizeof(cascade::bf16_t)));
+    CUDA_CHECK(cudaMalloc(&d_y1, 131072 * sizeof(cascade::bf16_t)));
+    CUDA_CHECK(cudaMalloc(&d_xf, 4096 * sizeof(float)));
+    CUDA_CHECK(cudaMalloc(&d_wf, 128ULL * 2688ULL * sizeof(float)));
+    CUDA_CHECK(cudaMalloc(&d_yf0, 131072 * sizeof(float)));
+    CUDA_CHECK(cudaMalloc(&d_yf1, 131072 * sizeof(float)));
+
+    std::vector<float> h_x(4096);
+    for (int i = 0; i < 4096; ++i) h_x[i] = std::sin(static_cast<float>(i) * 0.13f) * 0.5f;
+    upload_f32_as_bf16(h_x, d_x);
+    std::vector<float> h_w(10304ULL * 2688ULL);
+    for (size_t i = 0; i < h_w.size(); ++i) h_w[i] = std::cos(static_cast<float>(i % 9973) * 0.07f) * 0.03f;
+    upload_f32_as_bf16(h_w, d_w);
+    CUDA_CHECK(cudaMemcpy(d_wf, h_w.data(), 128ULL * 2688ULL * sizeof(float), cudaMemcpyHostToDevice));
+
+    cudaEvent_t e0, e1;
+    CUDA_CHECK(cudaEventCreate(&e0));
+    CUDA_CHECK(cudaEventCreate(&e1));
+
+    for (const auto& s : shapes) {
+        auto time_us = [&](auto&& fn, int iters) {
+            for (int i = 0; i < 10; ++i) fn();
+            CUDA_CHECK(cudaDeviceSynchronize());
+            CUDA_CHECK(cudaEventRecord(e0));
+            for (int i = 0; i < iters; ++i) fn();
+            CUDA_CHECK(cudaEventRecord(e1));
+            CUDA_CHECK(cudaEventSynchronize(e1));
+            float ms = 0.0f;
+            CUDA_CHECK(cudaEventElapsedTime(&ms, e0, e1));
+            return (static_cast<double>(ms) * 1000.0) / iters;
+        };
+
+        const int iters = (s.N > 20000) ? 50 : 200;
+        double us_cublas = 0.0, us_custom = 0.0;
+        double cos = 1.0, rel_l2 = 0.0;
+        if (s.router) {
+            us_cublas = time_us([&]() {
+                cascade::kernels::cast_bf16_to_f32(d_x, d_xf, s.K);
+                cascade::kernels::linear_f32(cublas, d_xf, d_wf, d_yf0, 1, s.N, s.K);
+            }, iters);
+            us_custom = time_us([&]() {
+                cascade::kernels::gemv_bf16_f32w_to_f32_sm86(d_x, d_wf, d_yf1, s.N, s.K);
+            }, iters);
+            std::vector<float> a(s.N), b(s.N);
+            CUDA_CHECK(cudaMemcpy(a.data(), d_yf0, s.N * sizeof(float), cudaMemcpyDeviceToHost));
+            CUDA_CHECK(cudaMemcpy(b.data(), d_yf1, s.N * sizeof(float), cudaMemcpyDeviceToHost));
+            double num = 0, den = 0, da = 0, db = 0, dot = 0;
+            for (int i = 0; i < s.N; ++i) {
+                num += (a[i] - b[i]) * (a[i] - b[i]);
+                den += a[i] * a[i]; da += a[i] * a[i]; db += b[i] * b[i]; dot += a[i] * b[i];
+            }
+            rel_l2 = std::sqrt(num / den); cos = dot / std::sqrt(da * db);
+        } else if (s.f32_out) {
+            us_cublas = time_us([&]() { cascade::kernels::linear_bf16_to_f32(cublas, d_x, d_w, d_yf0, 1, s.N, s.K); }, iters);
+            us_custom = time_us([&]() { cascade::kernels::gemv_bf16_to_f32_sm86(d_x, d_w, d_yf1, s.N, s.K); }, iters);
+            std::vector<float> a(s.N), b(s.N);
+            CUDA_CHECK(cudaMemcpy(a.data(), d_yf0, s.N * sizeof(float), cudaMemcpyDeviceToHost));
+            CUDA_CHECK(cudaMemcpy(b.data(), d_yf1, s.N * sizeof(float), cudaMemcpyDeviceToHost));
+            double num = 0, den = 0, da = 0, db = 0, dot = 0;
+            for (int i = 0; i < s.N; ++i) {
+                num += (a[i] - b[i]) * (a[i] - b[i]);
+                den += a[i] * a[i]; da += a[i] * a[i]; db += b[i] * b[i]; dot += a[i] * b[i];
+            }
+            rel_l2 = std::sqrt(num / den); cos = dot / std::sqrt(da * db);
+        } else {
+            us_cublas = time_us([&]() { cascade::kernels::linear_bf16(cublas, d_x, d_w, d_y0, 1, s.N, s.K); }, iters);
+            us_custom = time_us([&]() { cascade::kernels::gemv_bf16_sm86(d_x, d_w, d_y1, s.N, s.K); }, iters);
+            auto a = download_bf16_as_f32(d_y0, s.N);
+            auto b = download_bf16_as_f32(d_y1, s.N);
+            double num = 0, den = 0, da = 0, db = 0, dot = 0;
+            for (int i = 0; i < s.N; ++i) {
+                num += (a[i] - b[i]) * (a[i] - b[i]);
+                den += a[i] * a[i]; da += a[i] * a[i]; db += b[i] * b[i]; dot += a[i] * b[i];
+            }
+            rel_l2 = std::sqrt(num / den); cos = dot / std::sqrt(da * db);
+        }
+        const double bytes = static_cast<double>(s.N) * s.K * (s.router ? 4.0 : 2.0);
+        std::printf("  %-15s [%6d, %4d]: cuBLAS=%7.2f us (%5.1f GB/s) | custom=%7.2f us (%5.1f GB/s) | speedup=%.2fx | cos=%.8f rel=%.2e\n",
+                    s.name, s.N, s.K, us_cublas, bytes / (us_cublas * 1e3), us_custom, bytes / (us_custom * 1e3),
+                    us_cublas / us_custom, cos, rel_l2);
+    }
+
+    CUDA_CHECK(cudaEventDestroy(e0));
+    CUDA_CHECK(cudaEventDestroy(e1));
+    CUDA_CHECK(cudaFree(d_x)); CUDA_CHECK(cudaFree(d_w)); CUDA_CHECK(cudaFree(d_y0)); CUDA_CHECK(cudaFree(d_y1));
+    CUDA_CHECK(cudaFree(d_xf)); CUDA_CHECK(cudaFree(d_wf)); CUDA_CHECK(cudaFree(d_yf0)); CUDA_CHECK(cudaFree(d_yf1));
+    CUBLAS_CHECK(cublasDestroy(cublas));
+    return 0;
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -1707,6 +1823,9 @@ int main(int argc, char** argv) {
                 else if (std::strcmp(argv[i], "--pin-emb") == 0) pin_emb = true;
             }
             return run_eval_teacher_forced(argv[2], argv[3], argv[4], eopts, pin_exp, pin_emb);
+        }
+        if (argc >= 2 && std::strcmp(argv[1], "--test-bf16-gemv") == 0) {
+            return run_test_bf16_gemv();
         }
         if (argc >= 3 && std::strcmp(argv[1], "--test-iq4-gemv") == 0) {
             return run_test_iq4_gemv(argv[2]);

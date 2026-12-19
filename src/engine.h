@@ -126,6 +126,8 @@ private:
     cudaEvent_t ev_w_ready_ = nullptr;
     cudaEvent_t ev_cpu_out_ready_ = nullptr;
     cudaEvent_t ev_miss_ready_[6] = {};
+    cudaEvent_t ev_pf_buf_ready_[2] = {};
+    cudaEvent_t ev_pf_buf_done_[2] = {};
     // Optional profiling events
     cudaEvent_t ev_prof_a_ = nullptr;
     cudaEvent_t ev_prof_b_ = nullptr;
@@ -164,11 +166,15 @@ private:
     int32_t* d_argmax_idx_ = nullptr;// [128]
     int32_t* d_argmax_out_ = nullptr;// [1]
 
-    // Attention scratch buffers
+    // Attention scratch buffers + FlashDecoding Split-K buffers (1.02 MiB total)
+    static constexpr int kAttnFlashSplits = 64;
     bf16_t* d_q_ = nullptr;          // [max_chunk_tokens, 4096]
     bf16_t* d_k_ = nullptr;          // [max_chunk_tokens, 256]
     bf16_t* d_v_ = nullptr;          // [max_chunk_tokens, 256]
     bf16_t* d_attn_out_ = nullptr;   // [max_chunk_tokens, 4096]
+    float* d_attn_split_m_ = nullptr;   // [32, 64]
+    float* d_attn_split_l_ = nullptr;   // [32, 64]
+    float* d_attn_split_acc_ = nullptr; // [32, 64, 128]
 
     // MoE scratch & active-expert staging buffers
     float* d_norm_f32_ = nullptr;      // [max_chunk_tokens, 2688]
@@ -176,10 +182,11 @@ private:
     int32_t* d_topk_indices_ = nullptr;// [max_chunk_tokens, 6]
     float* d_topk_weights_ = nullptr;  // [max_chunk_tokens, 6]
     float* d_sorted_w_ = nullptr;      // [6]
+    bf16_t* d_exp_mid_slots_ = nullptr;// [6, 1856] intermediate outputs for batched multi-expert hits
     bf16_t* d_exp_slot_out_ = nullptr; // [6, 2688] per-expert outputs in ascending expert-ID order
     bf16_t* d_exp_w_up_ = nullptr;     // [1856, 2688] (BF16 safetensors mode)
     bf16_t* d_exp_w_down_ = nullptr;   // [2688, 1856] (BF16 safetensors mode)
-    uint8_t* d_exp_iq4_slab_ = nullptr;// [5,612,544 B] single slab for prefill / uncached decode
+    uint8_t* d_exp_iq4_slab_ = nullptr;// [2 * 5,612,544 B] double-buffered slab for async prefill prefetch
     uint8_t* d_exp_iq4_uncached_ = nullptr; // [6 * 5,612,544 B] only when cache disabled
     float* d_exp_w_f32_ = nullptr;     // [1856 * 2688] FP32 dequant scratch for M > 1 prefill GEMM (.c3k mode)
     float* d_exp_in_f32_ = nullptr;    // [max_chunk_tokens, 2688] (.c3k mode)

@@ -18,6 +18,8 @@ void ExpertCache::allocate(int num_total_keys, int num_slots, size_t slot_bytes)
 
     key_to_slot_.assign(static_cast<size_t>(num_total_keys_), -1);
     prefill_counts_.assign(static_cast<size_t>(num_total_keys_), 0);
+    freq_.assign(static_cast<size_t>(num_total_keys_), 0);
+    freq_ops_ = 0;
     if (num_slots_ == 0) {
         return;
     }
@@ -47,6 +49,8 @@ void ExpertCache::release() {
     pinned_.clear();
     pinned_list_.clear();
     prefill_counts_.clear();
+    freq_.clear();
+    freq_ops_ = 0;
     head_ = -1;
     tail_ = -1;
     stats_ = {};
@@ -56,6 +60,8 @@ void ExpertCache::clear() {
     std::fill(key_to_slot_.begin(), key_to_slot_.end(), -1);
     std::fill(slot_to_key_.begin(), slot_to_key_.end(), -1);
     std::fill(pinned_.begin(), pinned_.end(), 0);
+    std::fill(freq_.begin(), freq_.end(), 0);
+    freq_ops_ = 0;
     pinned_list_.clear();
     if (num_slots_ > 0) {
         for (int i = 0; i < num_slots_; ++i) {
@@ -92,6 +98,12 @@ void ExpertCache::touch_mru(int slot) {
 
 int ExpertCache::lookup_hit(int key) {
     ++stats_.lookups;
+    if (key >= 0 && key < num_total_keys_) {
+        if (freq_[key] < 65535u) ++freq_[key];
+        if ((++freq_ops_ & 32767ULL) == 0ULL) {
+            maybe_decay_freq();
+        }
+    }
     if (!enabled()) return -1;
     const int slot = key_to_slot_[key];
     if (slot < 0) return -1;
@@ -102,6 +114,24 @@ int ExpertCache::lookup_hit(int key) {
         pinned_list_.push_back(slot);
     }
     return slot;
+}
+
+bool ExpertCache::should_admit(int key) const {
+    if (!enabled()) return false;
+    int victim = tail_;
+    while (victim >= 0 && pinned_[victim]) {
+        victim = prev_[victim];
+    }
+    if (victim < 0) return false;
+    const int old_key = slot_to_key_[victim];
+    if (old_key < 0) return true; // Empty slot available: always admit!
+    return freq_[key] >= freq_[old_key];
+}
+
+void ExpertCache::maybe_decay_freq() {
+    for (auto& c : freq_) {
+        c >>= 1;
+    }
 }
 
 int ExpertCache::allocate_victim_slot(int key) {
@@ -170,6 +200,8 @@ int ExpertCache::seed_from_prefill_counts(const std::vector<const uint8_t*>& h_k
         const int slot = allocate_victim_slot(key);
         unpin_all_active();
         CUDA_CHECK(cudaMemcpyAsync(slot_ptr(slot), h_key_ptrs[key], slot_bytes_, cudaMemcpyHostToDevice, stream));
+        // Seed initial TinyLFU warm weight gently (capped at 4) so genuinely hotter decode experts can still promote
+        freq_[key] = static_cast<uint16_t>(std::min<uint64_t>(4ULL, prefill_counts_[key]));
         ++seeded;
     }
     CUDA_CHECK(cudaStreamSynchronize(stream));

@@ -16,8 +16,9 @@ struct CpuExpertTask {
 };
 
 // Persistent AVX-512 multi-threaded CPU worker pool for concurrent MoE miss sharing on 7800X3D.
-// Computes exact IQ4_NL_SOA32 up_proj -> BF16 relu2 -> down_proj -> BF16 matching GPU gemv_iq4_nl_bf16.
-// Zero per-token heap allocations, zero thread-spawn overhead.
+// Spawns (num_threads - 1) background workers; main calling thread participates as tid=0 inside wait()
+// with dynamic 32-row chunk stealing -> 8 threads on 8 physical cores, ZERO 9-on-8 SMT contention and
+// ZERO straggler penalty when main thread joins after queuing GPU kernels!
 class CpuIq4WorkerPool {
 public:
     CpuIq4WorkerPool() = default;
@@ -33,11 +34,10 @@ public:
     int num_threads() const { return num_threads_; }
 
     // Async dispatch of 1..6 experts on the same input x_bf16[hidden_size].
-    // Call wait() before reading task[i].out_bf16.
+    // Background workers start immediately; calling thread joins work inside wait().
     void submit(const uint16_t* x_bf16, const CpuExpertTask* tasks, int n_tasks);
     void wait();
 
-    // Direct single-expert synchronous helper (used in unit tests)
     void run_sync(const uint16_t* x_bf16, const CpuExpertTask* tasks, int n_tasks) {
         submit(x_bf16, tasks, n_tasks);
         wait();
@@ -45,7 +45,7 @@ public:
 
 private:
     void worker_loop(int tid);
-    void run_phase_work(int tid);
+    void run_phase_work();
 
     int num_threads_ = 0;
     int H_ = 0;
@@ -60,16 +60,17 @@ private:
     CpuExpertTask tasks_[kMaxTasks]{};
     int n_tasks_ = 0;
 
-    // Pre-allocated aligned scratch buffers (zero per-token allocations)
-    alignas(64) std::vector<float> x_f32_;                  // [H]
-    alignas(64) std::vector<float> mid_f32_;                // [kMaxTasks * I_exp]
+    alignas(64) std::vector<float> x_f32_;   // [H]
+    alignas(64) std::vector<float> mid_f32_; // [kMaxTasks * I_exp]
 
-    std::vector<std::thread> workers_;
+    std::vector<std::thread> workers_; // num_threads_ - 1 background threads
     std::atomic<bool> stop_{false};
     std::atomic<uint64_t> job_gen_{0};
     std::atomic<int> sleeping_workers_{0};
-    std::atomic<int> phase1_done_{0};
-    std::atomic<int> phase2_done_{0};
+    alignas(64) std::atomic<int> next_up_row_{0};
+    alignas(64) std::atomic<int> next_dn_row_{0};
+    alignas(64) std::atomic<int> phase1_done_{0};
+    alignas(64) std::atomic<int> phase2_done_{0};
     std::mutex cv_mtx_;
     std::condition_variable cv_;
     bool active_ = false;

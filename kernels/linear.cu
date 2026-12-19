@@ -1,7 +1,132 @@
 #include "kernels.h"
 
+#include <stdexcept>
+
 namespace cascade {
 namespace kernels {
+
+namespace {
+
+__device__ __forceinline__ float dot_u4_bf16(uint4 x4, uint4 w4) {
+    float s = 0.0f;
+    const __nv_bfloat162* xb = reinterpret_cast<const __nv_bfloat162*>(&x4);
+    const __nv_bfloat162* wb = reinterpret_cast<const __nv_bfloat162*>(&w4);
+    #pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        const float2 xf = __bfloat1622float2(xb[i]);
+        const float2 wf = __bfloat1622float2(wb[i]);
+        s = fmaf(xf.x, wf.x, s);
+        s = fmaf(xf.y, wf.y, s);
+    }
+    return s;
+}
+
+// Coalesced sm_86 BF16 GEMV (T == 1, strict FP32 accumulation, 0 Split-K BF16 reduction):
+//   Y[N] = X[K] @ W[N, K]^T (optional fused BF16 relu2, optional fused residual add, optional FP32 output).
+//   8 warps/block x 2 rows/warp = 16 rows/block; s_x stored as uint4 (8 BF16s) -> 0 bank conflicts on LDS.128!
+template <int WARPS_PER_BLOCK, bool FUSE_RELU2, bool FUSE_RESIDUAL, bool OUT_F32>
+__global__ void gemv_bf16_sm86_kernel(const bf16_t* __restrict__ x,
+                                      const bf16_t* __restrict__ w,
+                                      const bf16_t* __restrict__ residual,
+                                      void* __restrict__ y_out,
+                                      int N, int K_vec8) {
+    extern __shared__ uint4 s_x_u4[]; // [K_vec8]
+    const uint4* x_u4 = reinterpret_cast<const uint4*>(x);
+    for (int i = threadIdx.x; i < K_vec8; i += blockDim.x) {
+        s_x_u4[i] = __ldg(x_u4 + i);
+    }
+    __syncthreads();
+
+    const int warp_id = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const int row0 = (blockIdx.x * WARPS_PER_BLOCK + warp_id) * 2;
+    if (row0 >= N) return;
+    const int row1 = row0 + 1;
+    const bool has_r1 = (row1 < N);
+
+    const uint4* w_r0 = reinterpret_cast<const uint4*>(w) + static_cast<int64_t>(row0) * K_vec8;
+    const uint4* w_r1 = has_r1 ? (w_r0 + K_vec8) : w_r0;
+
+    float acc0 = 0.0f;
+    float acc1 = 0.0f;
+    for (int k = lane; k < K_vec8; k += 32) {
+        const uint4 xv = s_x_u4[k];
+        const uint4 w0 = __ldg(w_r0 + k);
+        const uint4 w1 = __ldg(w_r1 + k);
+        acc0 += dot_u4_bf16(xv, w0);
+        acc1 += dot_u4_bf16(xv, w1);
+    }
+
+    #pragma unroll
+    for (int offset = 16; offset > 0; offset >>= 1) {
+        acc0 += __shfl_down_sync(0xFFFFFFFFu, acc0, offset);
+        acc1 += __shfl_down_sync(0xFFFFFFFFu, acc1, offset);
+    }
+
+    if (lane == 0) {
+        auto write_row = [&](int r, float val) {
+            if constexpr (OUT_F32) {
+                static_cast<float*>(y_out)[r] = val;
+            } else {
+                bf16_t* yb = static_cast<bf16_t*>(y_out);
+                if constexpr (FUSE_RELU2) {
+                    const float bf = __bfloat162float(__float2bfloat16(val));
+                    yb[r] = __float2bfloat16((bf > 0.0f) ? (bf * bf) : 0.0f);
+                } else if constexpr (FUSE_RESIDUAL) {
+                    const float bf = __bfloat162float(__float2bfloat16(val));
+                    const float res = __bfloat162float(residual[r]);
+                    yb[r] = __float2bfloat16(res + bf);
+                } else {
+                    yb[r] = __float2bfloat16(val);
+                }
+            }
+        };
+        write_row(row0, acc0);
+        if (has_r1) write_row(row1, acc1);
+    }
+}
+
+// Fused BF16-input x FP32-weight -> FP32-output GEMV for T == 1 MoE router (eliminates cast_bf16_to_f32 + cublasSgemm).
+// Grid: (N / 4) = 32 blocks (for N=128), 4 warps/block = 1 warp/row, coalesced float4 LDG.E.128 on W_f32!
+__global__ void gemv_bf16_f32w_to_f32_kernel(const bf16_t* __restrict__ x_bf16,
+                                             const float* __restrict__ w_f32,
+                                             float* __restrict__ y_f32,
+                                             int N, int K) {
+    extern __shared__ float s_x[]; // [K]
+    for (int i = threadIdx.x; i < K; i += blockDim.x) {
+        s_x[i] = __bfloat162float(x_bf16[i]);
+    }
+    __syncthreads();
+
+    const int warp_id = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const int row = blockIdx.x * 4 + warp_id;
+    if (row >= N) return;
+
+    const int K4 = K >> 2;
+    const float4* w4 = reinterpret_cast<const float4*>(w_f32 + static_cast<int64_t>(row) * K);
+    const float4* x4 = reinterpret_cast<const float4*>(s_x);
+
+    float acc = 0.0f;
+    for (int k = lane; k < K4; k += 32) {
+        const float4 xv = x4[k];
+        const float4 wv = __ldg(w4 + k);
+        acc = fmaf(xv.x, wv.x, acc);
+        acc = fmaf(xv.y, wv.y, acc);
+        acc = fmaf(xv.z, wv.z, acc);
+        acc = fmaf(xv.w, wv.w, acc);
+    }
+
+    #pragma unroll
+    for (int offset = 16; offset > 0; offset >>= 1) {
+        acc += __shfl_down_sync(0xFFFFFFFFu, acc, offset);
+    }
+    if (lane == 0) {
+        y_f32[row] = acc;
+    }
+}
+
+} // namespace
 
 __global__ void scaffold_ping_kernel(int* out) {
     if (threadIdx.x == 0 && blockIdx.x == 0) {
@@ -68,6 +193,50 @@ void linear_f32(cublasHandle_t handle, const float* x, const float* w, float* y,
         x, K,
         &beta,
         y, N));
+}
+
+void gemv_bf16_sm86(const bf16_t* x, const bf16_t* w, bf16_t* y, int N, int K,
+                    bool fuse_relu2, const bf16_t* residual, cudaStream_t stream) {
+    if ((K % 8) != 0) {
+        throw std::runtime_error("gemv_bf16_sm86 requires K % 8 == 0");
+    }
+    constexpr int kWarps = 8;
+    constexpr int kRows = kWarps * 2;
+    const int K_vec8 = K >> 3;
+    const size_t smem = static_cast<size_t>(K_vec8) * sizeof(uint4);
+    const int grid = (N + kRows - 1) / kRows;
+    if (fuse_relu2) {
+        gemv_bf16_sm86_kernel<kWarps, true, false, false><<<grid, kWarps * 32, smem, stream>>>(x, w, nullptr, y, N, K_vec8);
+    } else if (residual != nullptr) {
+        gemv_bf16_sm86_kernel<kWarps, false, true, false><<<grid, kWarps * 32, smem, stream>>>(x, w, residual, y, N, K_vec8);
+    } else {
+        gemv_bf16_sm86_kernel<kWarps, false, false, false><<<grid, kWarps * 32, smem, stream>>>(x, w, nullptr, y, N, K_vec8);
+    }
+    CUDA_CHECK(cudaGetLastError());
+}
+
+void gemv_bf16_to_f32_sm86(const bf16_t* x, const bf16_t* w, float* y, int N, int K, cudaStream_t stream) {
+    if ((K % 8) != 0) {
+        throw std::runtime_error("gemv_bf16_to_f32_sm86 requires K % 8 == 0");
+    }
+    constexpr int kWarps = 8;
+    constexpr int kRows = kWarps * 2;
+    const int K_vec8 = K >> 3;
+    const size_t smem = static_cast<size_t>(K_vec8) * sizeof(uint4);
+    const int grid = (N + kRows - 1) / kRows;
+    gemv_bf16_sm86_kernel<kWarps, false, false, true><<<grid, kWarps * 32, smem, stream>>>(x, w, nullptr, y, N, K_vec8);
+    CUDA_CHECK(cudaGetLastError());
+}
+
+void gemv_bf16_f32w_to_f32_sm86(const bf16_t* x_bf16, const float* w_f32, float* y_f32,
+                                int N, int K, cudaStream_t stream) {
+    if ((K % 4) != 0) {
+        throw std::runtime_error("gemv_bf16_f32w_to_f32_sm86 requires K % 4 == 0");
+    }
+    const int grid = (N + 3) / 4;
+    const size_t smem = static_cast<size_t>(K) * sizeof(float);
+    gemv_bf16_f32w_to_f32_kernel<<<grid, 128, smem, stream>>>(x_bf16, w_f32, y_f32, N, K);
+    CUDA_CHECK(cudaGetLastError());
 }
 
 } // namespace kernels

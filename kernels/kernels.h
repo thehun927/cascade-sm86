@@ -14,11 +14,26 @@ int scaffold_ping();
 void linear_bf16(cublasHandle_t handle, const bf16_t* x, const bf16_t* w, bf16_t* y, int T, int N, int K);
 void linear_bf16_to_f32(cublasHandle_t handle, const bf16_t* x, const bf16_t* w, float* y, int T, int N, int K);
 void linear_f32(cublasHandle_t handle, const float* x, const float* w, float* y, int T, int N, int K);
+void gemv_bf16_sm86(const bf16_t* x, const bf16_t* w, bf16_t* y, int N, int K,
+                    bool fuse_relu2 = false, const bf16_t* residual = nullptr, cudaStream_t stream = nullptr);
+void gemv_bf16_to_f32_sm86(const bf16_t* x, const bf16_t* w, float* y, int N, int K, cudaStream_t stream = nullptr);
+void gemv_bf16_f32w_to_f32_sm86(const bf16_t* x_bf16, const float* w_f32, float* y_f32,
+                                int N, int K, cudaStream_t stream = nullptr);
 
 // Custom sm_86 IQ4_NL_SOA32 dequant GEMV & prefill dequantizer (kernels/iq4_nl.cu)
+struct MultiIq4ExpertBatch {
+    const uint8_t* qs[6];
+    const uint16_t* scales[6];
+    const bf16_t* x[6]; // per-expert input vector [K] (may all point to same x for up_proj)
+    bf16_t* y[6];       // per-expert output vector [N]
+    int count;
+};
+
 void gemv_iq4_nl_bf16(const bf16_t* x, const uint8_t* qs, const uint16_t* scales_u16,
                       bf16_t* y, int M, int N, int K,
                       bool fuse_relu2 = false, cudaStream_t stream = nullptr);
+void gemv_iq4_nl_multi_bf16(const MultiIq4ExpertBatch& batch, int N, int K,
+                            bool fuse_relu2 = false, cudaStream_t stream = nullptr);
 void dequant_iq4_nl_to_f32(const uint8_t* qs, const uint16_t* scales_u16,
                            float* out, int N, int K, cudaStream_t stream = nullptr);
 
@@ -48,10 +63,11 @@ void kv_cache_append_decode_bf16(const bf16_t* k_in, const bf16_t* v_in,
                                  bf16_t* k_cache, bf16_t* v_cache,
                                  const int32_t* d_past_len, int max_seq_len,
                                  int n_kv_heads, int head_dim, cudaStream_t stream = nullptr);
-void gqa_decode_attention_bf16(const bf16_t* q, const bf16_t* k_cache, const bf16_t* v_cache,
-                               bf16_t* out, const int32_t* d_past_len, int max_seq_len,
-                               int n_q_heads, int n_kv_heads, int head_dim, float scale,
-                               cudaStream_t stream = nullptr);
+void gqa_flash_decode_bf16(const bf16_t* q, const bf16_t* k_cache, const bf16_t* v_cache,
+                           bf16_t* out, const int32_t* d_past_len, int max_seq_len,
+                           int n_q_heads, int n_kv_heads, int head_dim, float scale,
+                           float* d_split_m, float* d_split_l, float* d_split_acc, int num_splits,
+                           cudaStream_t stream = nullptr);
 
 // MoE kernels (kernels/moe.cu)
 void moe_router_topk_f32(const float* router_logits, const float* corr_bias,

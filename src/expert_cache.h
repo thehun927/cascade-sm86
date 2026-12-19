@@ -46,8 +46,16 @@ public:
     // Returns VRAM slot index >= 0 on hit (moving slot to MRU and pinning it for current step), or -1 on miss.
     int lookup_hit(int key);
 
+    // TinyLFU scan-resistant admission check: returns true if `key` should be admitted into VRAM cache
+    // (always true while cache has empty slots; once full, true iff freq[key] >= freq[lru_victim]).
+    bool should_admit(int key) const;
+    uint16_t key_freq(int key) const { return (key >= 0 && key < num_total_keys_) ? freq_[key] : 0u; }
+
     // Allocates an unpinned LRU victim slot for `key` (updating key<->slot maps, moving to MRU, and pinning it).
     int allocate_victim_slot(int key);
+
+    // Optional frequency decay (halves counts periodically to adapt to shifting topics/contexts)
+    void maybe_decay_freq();
 
     // Releases active-step pins after a layer finishes queuing its 6 experts.
     void unpin_all_active();
@@ -82,6 +90,8 @@ private:
     int32_t tail_ = -1;
 
     std::vector<uint64_t> prefill_counts_;
+    std::vector<uint16_t> freq_;
+    uint64_t freq_ops_ = 0;
     ExpertCacheStats stats_{};
 };
 

@@ -207,3 +207,31 @@
   - **3(c) High-gap mismatch accounting:** All 2 mismatches with CPU `ref-cand > 1.0` (`term_01` step 14 at `2.000`, `chat_01` step 34 at `1.375`) and the 1 non-shared mismatch at `>= 0.75` (`code_01` step 233 at `0.875`) — plus the 2 shared misses at `0.75` (`raw_01` step 46, `chat_02` step 202) — are traced and **EXPLAINED** (`0` unexplained).
 - **Result:** Carbon's diagnostic trace condition satisfied with zero non-routing kernel bugs. **Gate 2 remains FAIL as scored — LINE STILL STOPPED.**
 - **Next action:** Wait for Mabel/Carbon sign-off and Attila's Gate 2 ruling.
+
+### [2026-12-19T10:32:49-05:00] Step 5e — Gate 2 Ruling & Phase 2 Closure (COMPLETE — GATE 2 PASS UNDER AMENDED CRITERIA)
+- **Ruling (2026-12-19):** Attila (gate owner) approved the amended Gate 2 criteria (`C1'' / C2'' / C3''`, `docs/PHASE2_GATE2_RULING_PACKET.md` §5, incorporating Carbon's tightened form). Mabel verified Step 5d's traces satisfy Carbon's condition in full (zero non-routing kernel bugs, 0 unexplained high-gap misses). **Gate 2 Verdict: PASS (amended criteria).**
+- **Closure actions executed:**
+  1. **Frozen BF16 baseline for Phase 3 (`tests/bf16_baseline/`, commit `a640d6a`, script `tools/freeze_bf16_baseline.py`):** Materialized all 20 golden prompts' verified BF16 engine outputs (`autoregressive` greedy generations, per-prompt NLL/PPL, `prompt_last_top64`, `first_steps_top5`, plus full 4,165-step `teacher_forced` argmax IDs and FP32 logits at `probe_top5_token_ids`) with SHA-256 checksums, source hashes, binary SHA-256 (`77bb94d8f7bd883dc225cbb8349e01ec47f51f033fa6f17dec25770386771646`), GPU state, and generation settings in `tests/bf16_baseline/manifest.json` (`1.30 MB` total; corpus BF16 PPL `35.070062`, `4,072` AR tokens, `4,165` TF steps). Phase 3 IQ4 work will be measured directly against this frozen BF16 baseline (Carbon's quantization-camouflage rule).
+  2. **Amended `docs/TEST_PLAN.md` Phase 2 section:** Recorded original criteria, original FAIL as scored (`docs/phase2_gate2.md` left untouched as historical record), full diagnostics + Carbon review + trace evidence chain, verbatim `C1'' / C2'' / C3''`, and Attila's approval dated 2026-12-19.
+  3. **Wrote Phase 2 → Phase 3 session-rotation handoff:** `docs/handoffs/phase2-to-phase3.md`.
+
+---
+
+## Phase 2 Summary — COMPLETE, GATE 2 PASS (Amended Criteria `C1'' / C2'' / C3''`)
+
+- **Branch:** `phase2-correctness-skeleton` (branched from `phase1-llamacpp-baseline` tip `93c5d68`; local commits only, not merged, not pushed).
+- **Engine delivered:** Standalone C++17 / CUDA 13.5 (`-arch=sm_86` only, CMake/Ninja) BF16 safetensors correctness skeleton (`src/`, `kernels/`, `CMakeLists.txt`, `tools/build_phase2.sh`). Core VRAM `4,219.0 MiB` + state `108.2 MiB` (at `max_seq_len=10240`) + workspace `106.9 MiB` (`2,853.4 MiB` free on RTX 3070).
+- **Verified Amended Gate 2 Evidence Chain:**
+  - Audit & review: `docs/phase2_audit.md`, `docs/PHASE2_AUDIT_REVIEW.md`, `tools/audit_phase2.py`
+  - Per-layer bring-up (`4a`–`4f`, Attention + MoE first, Mamba-2 last): `tests/test_phase2_bringup.py`, `tests/phase2_layer_inputs.npz` (19/19 `0.0` anchors vs frozen `micro_oracle.npz`)
+  - Original Gate 2 FAIL record (untouched): `docs/phase2_gate2.md`, `tests/phase2_gate2_results.json`
+  - Diagnostics (PyTorch CUDA control, 4,165-tok TF + margins, Mamba-2 decode parity): `docs/phase2_gate2_diagnostics.md`, `tests/phase2_gate2_diagnostics.json`
+  - Independent review & ruling packet: `docs/PHASE2_GATE2_CARBON_REVIEW.md`, `docs/PHASE2_GATE2_RULING_PACKET.md`
+  - Direct `L=0..51` traces vs `PT-CUDA rpr=off`, isolated bug-exclusion tests, 4,165-step TF cosine: `docs/phase2_gate2_traces.md`, `tests/phase2_gate2_traces.json`
+  - Frozen BF16 baseline for Phase 3: `tests/bf16_baseline/manifest.json` + 20 per-prompt JSONs (`a640d6a`)
+  - Session-rotation handoff: `docs/handoffs/phase2-to-phase3.md`
+- **Amended Gate 2 Final Scoreboard (all PASS):**
+  - **C1′′:** `4,108 / 4,165` (`98.63%` ≥ `98.5%`, > `PT-CUDA rpr=off` `98.39%`); worst prompt `chat_01` `93.65%` ≥ `93%`; `3/3` high-gap misses traced & explained (`0` unexplained); direct `Our Engine` vs `PT-CUDA rpr=off` agreement `4,096 / 4,165` (`98.34%`).
+  - **C2′′:** Step-0 top-5 cosine min `0.999331` ≥ `0.999`; 4,165-step TF top-5 cosine mean `0.999902` ≥ `0.999`, `p01` `0.999263` ≥ `0.995`.
+  - **C3′′:** Corpus PPL delta `+0.1282%` vs CPU (`35.0701` vs `35.0252`, ≤ `1%`), `+0.0997%` vs `PT-CUDA rpr=off` (`35.0352`, ≤ `0.25%`); `code_04_think_algo` (`+0.069 nats/tok`) traced to single token `tok=42` `L13` flip (`pt_gap=0.00015`, 0 kernel bugs).
+- **Next action:** STOP and wait. Phase 2 is closed and ready for Attila's review/merge and explicit go-ahead for Phase 3 in a fresh rotated session per `docs/handoffs/phase2-to-phase3.md`.

@@ -58,6 +58,9 @@ struct ModelConfig {
     int num_attn_layers = 6;
 };
 
+struct JsonValue;
+
+ModelConfig parse_model_config_json(const JsonValue& root);
 ModelConfig load_model_config(const std::string& model_dir);
 
 } // namespace cascade

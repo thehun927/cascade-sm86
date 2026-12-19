@@ -1,0 +1,265 @@
+#include "c3k_format.h"
+#include "json_min.h"
+#include "safetensors_loader.h"
+#include "sha256.h"
+
+#include <fcntl.h>
+#include <sys/mman.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
+#include <cmath>
+#include <cstring>
+#include <stdexcept>
+#include <unordered_map>
+#include <unordered_set>
+
+namespace cascade {
+
+namespace {
+
+void check_shape_c3k(const std::string& name, const TensorSlice& sl, const std::vector<int64_t>& exp_shape) {
+    if (sl.shape != exp_shape) {
+        throw std::runtime_error("C3K shape mismatch for tensor " + name);
+    }
+}
+
+void check_dtype_c3k(const std::string& name, const TensorSlice& sl, const std::string& exp_dtype) {
+    if (sl.dtype != exp_dtype) {
+        throw std::runtime_error("C3K dtype mismatch for tensor " + name + ": got " + sl.dtype + ", expected " + exp_dtype);
+    }
+}
+
+} // namespace
+
+void ModelWeights::load_c3k(const std::string& c3k_path, const LoadOptions& opts, bool verify_core_checksums) {
+    release();
+
+    int fd = ::open(c3k_path.c_str(), O_RDONLY);
+    if (fd < 0) {
+        throw std::runtime_error("Failed to open .c3k container: " + c3k_path);
+    }
+    struct stat st{};
+    if (::fstat(fd, &st) != 0) {
+        ::close(fd);
+        throw std::runtime_error("fstat failed for .c3k container: " + c3k_path);
+    }
+    const size_t fsize = static_cast<size_t>(st.st_size);
+    void* addr = ::mmap(nullptr, fsize, PROT_READ, MAP_PRIVATE, fd, 0);
+    if (addr == MAP_FAILED) {
+        ::close(fd);
+        throw std::runtime_error("mmap failed for .c3k container: " + c3k_path);
+    }
+    ::madvise(addr, fsize, MADV_RANDOM);
+    shards_.push_back(MmapShard{fd, addr, fsize});
+
+    if (fsize < sizeof(C3kHeader)) {
+        throw std::runtime_error("Truncated .c3k header: " + c3k_path);
+    }
+    const auto* base = static_cast<const uint8_t*>(addr);
+    C3kHeader hdr{};
+    std::memcpy(&hdr, base, sizeof(hdr));
+    if (std::memcmp(hdr.magic, kC3kMagic, 8) != 0 || hdr.version != kC3kVersion ||
+        hdr.header_bytes != sizeof(C3kHeader)) {
+        throw std::runtime_error("Invalid .c3k header magic/version: " + c3k_path);
+    }
+    if (hdr.manifest_offset + hdr.manifest_bytes > hdr.core_data_offset ||
+        hdr.core_data_offset + hdr.core_data_bytes > hdr.experts_data_offset ||
+        hdr.experts_data_offset + hdr.experts_data_bytes != fsize) {
+        throw std::runtime_error("Corrupt .c3k section layout: " + c3k_path);
+    }
+
+    std::string manifest_str(reinterpret_cast<const char*>(base + hdr.manifest_offset),
+                             static_cast<size_t>(hdr.manifest_bytes));
+    const JsonValue mdoc = parse_json(manifest_str);
+
+    // Enforce Phase 2 / AGENTS.md hard invariants recorded in manifest
+    if (mdoc.at("q_k_permuted").bool_val) {
+        throw std::runtime_error("Refusing .c3k container with permuted Q/K weights!");
+    }
+    if (mdoc.at("mamba_quantized").bool_val) {
+        throw std::runtime_error("Refusing .c3k container violating Rule 3 (Mamba weights must stay BF16)!");
+    }
+
+    cfg_ = parse_model_config_json(mdoc.at("config"));
+
+    const auto& iq_spec = mdoc.at("iq4_nl_spec");
+    if (iq_spec.at("block_size").int_val != kIq4NlBlockSize ||
+        iq_spec.at("layout").str_val != "soa_qs_then_fp16_scales") {
+        throw std::runtime_error("Unsupported IQ4_NL spec in .c3k container");
+    }
+    expert_stride_bytes_ = static_cast<size_t>(iq_spec.at("expert_stride_bytes").int_val);
+    expert_up_bytes_ = static_cast<size_t>(iq_spec.at("up_proj_bytes").int_val);
+    expert_up_qs_bytes_ = static_cast<size_t>(iq_spec.at("up_qs_bytes").int_val);
+    expert_dn_qs_bytes_ = static_cast<size_t>(iq_spec.at("down_qs_bytes").int_val);
+
+    const size_t exp_up_qs = iq4_nl_qs_bytes(cfg_.moe_intermediate_size, cfg_.hidden_size);
+    const size_t exp_up = iq4_nl_matrix_bytes(cfg_.moe_intermediate_size, cfg_.hidden_size);
+    const size_t exp_dn_qs = iq4_nl_qs_bytes(cfg_.hidden_size, cfg_.moe_intermediate_size);
+    const size_t exp_dn = iq4_nl_matrix_bytes(cfg_.hidden_size, cfg_.moe_intermediate_size);
+    if (expert_up_qs_bytes_ != exp_up_qs || expert_up_bytes_ != exp_up ||
+        expert_dn_qs_bytes_ != exp_dn_qs || expert_stride_bytes_ != exp_up + exp_dn) {
+        throw std::runtime_error("C3K expert stride/size mismatch with ModelConfig");
+    }
+
+    // Index all 6,243 tensors from manifest
+    const auto& tarr = mdoc.at("tensors").arr_val;
+    if (tarr.size() != 6243) {
+        throw std::runtime_error("Expected 6243 tensors in .c3k manifest, found " + std::to_string(tarr.size()));
+    }
+    index_.reserve(tarr.size());
+    std::unordered_map<std::string, std::string> expected_sha;
+    expected_sha.reserve(tarr.size());
+
+    for (const auto& t : tarr) {
+        const std::string& name = t.at("name").str_val;
+        const uint64_t off = static_cast<uint64_t>(t.at("offset").int_val);
+        const uint64_t nb = static_cast<uint64_t>(t.at("nbytes").int_val);
+        if (off + nb > fsize) {
+            throw std::runtime_error("Out-of-bounds offset in .c3k for " + name);
+        }
+        TensorSlice sl;
+        sl.host_ptr = base + off;
+        sl.nbytes = static_cast<size_t>(nb);
+        sl.dtype = t.at("dtype").str_val;
+        for (const auto& d : t.at("shape").arr_val) {
+            sl.shape.push_back(d.int_val);
+        }
+        index_.emplace(name, std::move(sl));
+        if (verify_core_checksums) {
+            expected_sha.emplace(name, t.at("sha256").str_val);
+        }
+    }
+
+    auto get_slice = [&](const std::string& name, bool check_sha) -> const TensorSlice& {
+        auto it = index_.find(name);
+        if (it == index_.end()) {
+            throw std::runtime_error("Missing required tensor in .c3k: " + name);
+        }
+        if (check_sha && verify_core_checksums) {
+            const std::string got = Sha256::hex(it->second.host_ptr, it->second.nbytes);
+            if (got != expected_sha.at(name)) {
+                throw std::runtime_error("SHA-256 mismatch loading .c3k tensor: " + name);
+            }
+        }
+        return it->second;
+    };
+
+    auto upload_bf16 = [&](const std::string& name, const std::vector<int64_t>& exp_shape) -> bf16_t* {
+        const TensorSlice& sl = get_slice(name, /*check_sha=*/true);
+        check_dtype_c3k(name, sl, "BF16");
+        check_shape_c3k(name, sl, exp_shape);
+        void* d_ptr = nullptr;
+        CUDA_CHECK(cudaMalloc(&d_ptr, sl.nbytes));
+        CUDA_CHECK(cudaMemcpy(d_ptr, sl.host_ptr, sl.nbytes, cudaMemcpyHostToDevice));
+        gpu_allocs_.push_back(d_ptr);
+        vram_bytes_ += sl.nbytes;
+        return static_cast<bf16_t*>(d_ptr);
+    };
+
+    auto upload_as_f32 = [&](const std::string& name, const std::vector<int64_t>& exp_shape,
+                             const std::string& exp_disk_dtype, bool neg_exp_transform = false) -> float* {
+        const TensorSlice& sl = get_slice(name, /*check_sha=*/true);
+        check_dtype_c3k(name, sl, exp_disk_dtype);
+        check_shape_c3k(name, sl, exp_shape);
+        size_t numel = 1;
+        for (int64_t d : exp_shape) numel *= static_cast<size_t>(d);
+
+        std::vector<float> tmp(numel);
+        if (exp_disk_dtype == "F32") {
+            std::memcpy(tmp.data(), sl.host_ptr, numel * sizeof(float));
+        } else if (exp_disk_dtype == "BF16") {
+            const auto* src = static_cast<const uint16_t*>(sl.host_ptr);
+            for (size_t i = 0; i < numel; ++i) {
+                tmp[i] = bf16_to_f32_host(src[i]);
+            }
+        } else {
+            throw std::runtime_error("Unsupported disk dtype in .c3k: " + exp_disk_dtype);
+        }
+        if (neg_exp_transform) {
+            for (size_t i = 0; i < numel; ++i) {
+                tmp[i] = -std::exp(tmp[i]);
+            }
+        }
+
+        const size_t nbytes = numel * sizeof(float);
+        void* d_ptr = nullptr;
+        CUDA_CHECK(cudaMalloc(&d_ptr, nbytes));
+        CUDA_CHECK(cudaMemcpy(d_ptr, tmp.data(), nbytes, cudaMemcpyHostToDevice));
+        gpu_allocs_.push_back(d_ptr);
+        vram_bytes_ += nbytes;
+        return static_cast<float*>(d_ptr);
+    };
+
+    // Upload global BF16/FP32 core tensors (identical to Phase 2 safetensors loader)
+    if (opts.load_embeddings) {
+        d_embeddings = upload_bf16("backbone.embeddings.weight", {cfg_.vocab_size, cfg_.hidden_size});
+    }
+    if (opts.load_lm_head) {
+        d_norm_f = upload_as_f32("backbone.norm_f.weight", {cfg_.hidden_size}, "BF16");
+        d_lm_head = upload_bf16("lm_head.weight", {cfg_.vocab_size, cfg_.hidden_size});
+    }
+
+    std::unordered_set<int> wanted;
+    if (opts.load_all_layers) {
+        for (int i = 0; i < cfg_.num_hidden_layers; ++i) wanted.insert(i);
+    } else {
+        for (int l : opts.only_layers) wanted.insert(l);
+    }
+
+    // Upload per-layer core weights + bind routing-order contiguous IQ4_NL_SOA32 expert pointers
+    layers.resize(cfg_.num_hidden_layers);
+    for (int i = 0; i < cfg_.num_hidden_layers; ++i) {
+        auto& lw = layers[i];
+        lw.type = cfg_.layer_types[i];
+        if (wanted.find(i) == wanted.end()) continue;
+
+        const std::string pfx = "backbone.layers." + std::to_string(i) + ".";
+        lw.d_norm = upload_as_f32(pfx + "norm.weight", {cfg_.hidden_size}, "BF16");
+
+        if (lw.type == LayerType::Attention) {
+            const int q_dim = cfg_.num_attention_heads * cfg_.head_dim;
+            const int kv_dim = cfg_.num_key_value_heads * cfg_.head_dim;
+            lw.d_q_proj = upload_bf16(pfx + "mixer.q_proj.weight", {q_dim, cfg_.hidden_size});
+            lw.d_k_proj = upload_bf16(pfx + "mixer.k_proj.weight", {kv_dim, cfg_.hidden_size});
+            lw.d_v_proj = upload_bf16(pfx + "mixer.v_proj.weight", {kv_dim, cfg_.hidden_size});
+            lw.d_o_proj = upload_bf16(pfx + "mixer.o_proj.weight", {cfg_.hidden_size, q_dim});
+        } else if (lw.type == LayerType::MoE) {
+            lw.d_gate_weight = upload_as_f32(pfx + "mixer.gate.weight", {cfg_.n_routed_experts, cfg_.hidden_size}, "BF16");
+            lw.d_e_score_correction_bias = upload_as_f32(pfx + "mixer.gate.e_score_correction_bias", {cfg_.n_routed_experts}, "F32");
+            lw.d_shared_up = upload_bf16(pfx + "mixer.shared_experts.up_proj.weight", {cfg_.moe_shared_expert_intermediate_size, cfg_.hidden_size});
+            lw.d_shared_down = upload_bf16(pfx + "mixer.shared_experts.down_proj.weight", {cfg_.hidden_size, cfg_.moe_shared_expert_intermediate_size});
+
+            lw.h_expert_iq4.resize(cfg_.n_routed_experts, nullptr);
+            for (int e = 0; e < cfg_.n_routed_experts; ++e) {
+                const std::string ep = pfx + "mixer.experts." + std::to_string(e) + ".";
+                const TensorSlice& s_up = get_slice(ep + "up_proj.weight", /*check_sha=*/false);
+                const TensorSlice& s_dn = get_slice(ep + "down_proj.weight", /*check_sha=*/false);
+                check_dtype_c3k(ep + "up_proj.weight", s_up, "IQ4_NL_SOA32");
+                check_shape_c3k(ep + "up_proj.weight", s_up, {cfg_.moe_intermediate_size, cfg_.hidden_size});
+                check_dtype_c3k(ep + "down_proj.weight", s_dn, "IQ4_NL_SOA32");
+                check_shape_c3k(ep + "down_proj.weight", s_dn, {cfg_.hidden_size, cfg_.moe_intermediate_size});
+                const auto* p_up = static_cast<const uint8_t*>(s_up.host_ptr);
+                const auto* p_dn = static_cast<const uint8_t*>(s_dn.host_ptr);
+                if (p_up + expert_up_bytes_ != p_dn || s_up.nbytes != expert_up_bytes_ ||
+                    s_dn.nbytes != (expert_stride_bytes_ - expert_up_bytes_)) {
+                    throw std::runtime_error("Non-contiguous expert slab in .c3k at " + ep);
+                }
+                lw.h_expert_iq4[e] = p_up;
+            }
+        } else if (lw.type == LayerType::Mamba2) {
+            lw.d_ssm_in = upload_bf16(pfx + "mixer.in_proj.weight", {cfg_.mamba_in_proj_dim, cfg_.hidden_size});
+            lw.d_conv1d_w = upload_as_f32(pfx + "mixer.conv1d.weight", {cfg_.mamba_conv_dim, 1, cfg_.conv_kernel}, "BF16");
+            lw.d_conv1d_b = upload_as_f32(pfx + "mixer.conv1d.bias", {cfg_.mamba_conv_dim}, "BF16");
+            lw.d_dt_bias = upload_as_f32(pfx + "mixer.dt_bias", {cfg_.mamba_num_heads}, "BF16");
+            lw.d_ssm_a = upload_as_f32(pfx + "mixer.A_log", {cfg_.mamba_num_heads}, "BF16", /*neg_exp_transform=*/true);
+            lw.d_ssm_d = upload_as_f32(pfx + "mixer.D", {cfg_.mamba_num_heads}, "BF16");
+            lw.d_ssm_norm = upload_as_f32(pfx + "mixer.norm.weight", {cfg_.mamba_d_inner}, "BF16");
+            lw.d_ssm_out = upload_bf16(pfx + "mixer.out_proj.weight", {cfg_.hidden_size, cfg_.mamba_d_inner});
+        }
+    }
+
+    experts_are_iq4_ = true;
+}
+
+} // namespace cascade

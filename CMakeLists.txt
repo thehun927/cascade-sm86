@@ -17,6 +17,7 @@ find_package(OpenMP REQUIRED)
 
 add_library(cascade_kernels STATIC
     kernels/linear.cu
+    kernels/iq4_nl.cu
     kernels/rmsnorm.cu
     kernels/attention.cu
     kernels/moe.cu
@@ -41,6 +42,7 @@ add_library(cascade_core STATIC
     src/json_min.cpp
     src/model_config.cpp
     src/safetensors_loader.cpp
+    src/c3k_loader.cpp
     src/runtime_state.cpp
     src/engine.cpp
 )

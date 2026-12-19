@@ -42,3 +42,31 @@
     - Smooth and tightly bounded across all layers (`L01..L51`), zero outliers.
 - **Result:** **PASS.**
 - **Next action:** Step 2 — Implement custom `sm_86` `IQ4_NL` dequant GEMV (`kernels/iq4_nl.cu`), integrate `.c3k` container loader into `ModelWeights` and `CascadeEngine` (keeping all Phase 2 invariants intact), unit-test the kernel bit-precisely against FP64/FP32 reference, and run full correctness evaluation DIRECTLY against frozen `tests/bf16_baseline/`.
+
+### [2026-12-19T11:07:48-05:00] Step 2 — `sm_86` `IQ4_NL` Dequant GEMV, `.c3k` Integration & Direct Correctness vs `tests/bf16_baseline/` (COMPLETE — STOPPING FOR REVIEW)
+- **Implementation:**
+  - `kernels/iq4_nl.cu` (+ `kernels/kernels.h`): custom `sm_86` `gemv_iq4_nl_bf16` (4 warps/block, 1 warp/row, coalesced `LDG.E.128` on 256B-aligned `qs`, coalesced FP16 `scales`, stride-36 shared `s_x` with zero bank conflicts on `LDS.128`, warp-register `__shfl_sync` codebook lookup, strict FP32 accumulation -> BF16) + coalesced `dequant_iq4_nl_to_f32` for `M > 1` prefill `cublasSgemm` (exact same FP32 weight reconstruction as `M = 1` GEMV).
+  - `src/c3k_loader.cpp` (+ `src/safetensors_loader.h`, `src/model_config.h/.cpp`, `src/engine.h/.cpp`, `src/main.cpp`, `CMakeLists.txt`): loads `.c3k` containers with manifest invariant checks (`q_k_permuted == false`, `mamba_quantized == false`), per-tensor SHA-256 verification on loaded core tensors, and routing-order contiguous `h_expert_iq4[128]` binding; keeps Phase 2 BF16 safetensors path intact.
+  - `tests/run_phase3_step2_eval.py`: automated Step 2 correctness & invariance harness comparing DIRECTLY against frozen `tests/bf16_baseline/` (Carbon's camouflage rule; CPU oracle not used).
+- **Build (`bash tools/build_phase2.sh`):** Clean green build on `sm_86`, CUDA `13.5.79`, GCC `16.2.1`, 0 warnings, 0 errors, clean CUDA 13 linkage (`libcudart.so.13`, `libcublas.so.13`).
+- **GPU window verified clean before and after:**
+  - Start: `NVIDIA GeForce RTX 3070, 8192 MiB, 244 MiB used, 7611 MiB free, 0 % util` (`kwin_wayland` 36 MiB only; `mabel-voice` and `ComfyUI` stopped).
+  - End: `NVIDIA GeForce RTX 3070, 8192 MiB, 243 MiB used, 7612 MiB free, 0 % util` (`kwin_wayland` 36 MiB only).
+  - Engine VRAM footprint (`max_seq_len=10240`, `.c3k` mode): core `4,219.0 MiB` + state `108.2 MiB` + workspace `122.8 MiB`, `2,838.2 MiB` free out of `7,853.6 MiB`.
+- **Kernel unit test (`./build/cascade_engine --test-iq4-gemv models/cascade3_iq4nl_bf16core.c3k`):**
+  - **20/20 PASS** across `L01, L20, L51` x `E0, E42, E127` x `{up_M1, down_M1, up_M4, down_M4}`: **`cos = 1.00000000`** vs both CPU FP64 dequantized matvec and GPU `dequant_iq4_nl_to_f32 + cublasSgemm`, predominantly bit-exact BF16 (`1856/1856`, `2688/2688`), `rel_l2 <= 8.90e-5`, `0` NaN/Inf.
+  - Raw resident `M=1` kernel timing (200 timed iters, unoptimized first pass): `up_proj` `14.16 us` (`198.8 GB/s`), `down_proj` `12.74 us` (`221.0 GB/s`).
+- **Isolated layer-type invariance (`.c3k` vs Phase 2 BF16 safetensors):**
+  - Attention (all 6 layers, `36/36` tensors incl. K/V caches): **`0.00e+00` BIT-EXACT** (un-permuted Q/K & cuBLAS pedantic preserved).
+  - Mamba-2 (`L0, L2` + `T=210` multichunk + conv/SSM states, `10/10` tensors): **`0.00e+00` BIT-EXACT** (Rule 3 BF16 weights & FP32 scan preserved).
+  - MoE router (`L01, L06, L51`, prefill & decode1): **`0.00e+00` BIT-EXACT**; isolated MoE IQ4 outputs smooth (`decode1` `cos = 0.999285..0.999948`, `prefill` `cos = 0.995712..0.999963`).
+- **Full 20-prompt / 4,165-step correctness DIRECTLY against frozen `tests/bf16_baseline/` (`.venv/bin/python tests/run_phase3_step2_eval.py`, `357.3s` eval wall time, synchronous unpinned mmap / 0% cache):**
+  - **Artifacts:** `docs/phase3_step2_correctness.md`, `tests/phase3_step2_correctness.json`.
+  - **Non-finite logits:** **`0 / 545,914,880`** (`0` NaN/Inf).
+  - **Teacher-forced next-token match vs `bf16_argmax_ids`:** **`4,050 / 4,165` (`97.24%`)**, `115` mismatches (`7/20` prompts `100.00%`, incl. `long_01_needle_2k` `31/31` and `long_02_needle_8k` `59/59`; worst prompt `chat_01_instruct_short` `56/63 = 88.89%`). Mismatch BF16 probe top1-top2 margin median `0.2821` (IQ4 gap median `0.2897`).
+  - **4,165-step TF top-5 logit cosine vs `bf16_logits_at_probe_top5`:** **`mean = 0.999674`**, `median = 0.999833`, `p05 = 0.998957`, **`p01 = 0.997543`**, `min = 0.977920` (`state_02_arithmetic_think` step `92`, which still matched argmax `True`).
+  - **Step-0 cosine vs `bf16_baseline` (20 prompts):** top-5 `mean = 0.999744` (`min = 0.998042`), top-64 `mean = 0.999352` (`min = 0.998202`).
+  - **Corpus PPL vs frozen BF16 (`18` PPL prompts, `1,727` shift tokens):** **`35.973993` vs `35.070062` (`+2.5775%`, `+0.025448` nats/tok)**. Single-prompt `|delta|` mean `5.02%`, median `3.94%`, signed range `-15.87%` (`raw_01_micro`, 5 shift tokens) to `+12.08%` (`code_01_python_bugfix`, `98.96%` TF match) / `+11.92%` (`chat_05_tool_call`, `100.00%` TF match).
+  - **Stop-and-escalate signatures:** All 4 checks CLEAN (0 NaN/Inf, 0 layer blowups, 0 prompt blowups, 0 layout/tiling bug signatures).
+- **Result:** **PASS — STOPPING HERE FOR MABEL'S REVIEW** before starting Step 3 (pinned host RAM, VRAM hot-expert cache, async PCIe prefetch, and AVX-512 miss sharing).
+- **Next action:** Wait for Mabel's review of Steps 1–2 (`docs/phase3_packer_validation.md`, `docs/phase3_step2_correctness.md`, `docs/PHASE3_STATUS.md`) and Step 3 work order.

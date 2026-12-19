@@ -50,8 +50,15 @@ void CascadeEngine::init(const ModelWeights& weights, int max_seq_len, int max_c
     alloc(&d_router_logits_, static_cast<size_t>(max_chunk_tokens_) * cfg.n_routed_experts);
     alloc(&d_topk_indices_, static_cast<size_t>(max_chunk_tokens_) * cfg.num_experts_per_tok);
     alloc(&d_topk_weights_, static_cast<size_t>(max_chunk_tokens_) * cfg.num_experts_per_tok);
-    alloc(&d_exp_w_up_, static_cast<size_t>(cfg.moe_intermediate_size) * H);
-    alloc(&d_exp_w_down_, static_cast<size_t>(H) * cfg.moe_intermediate_size);
+    if (weights_->experts_are_iq4()) {
+        alloc(&d_exp_iq4_slab_, weights_->expert_stride_bytes());
+        alloc(&d_exp_w_f32_, static_cast<size_t>(cfg.moe_intermediate_size) * H);
+        alloc(&d_exp_in_f32_, static_cast<size_t>(max_chunk_tokens_) * H);
+        alloc(&d_exp_out_f32_, static_cast<size_t>(max_chunk_tokens_) * H);
+    } else {
+        alloc(&d_exp_w_up_, static_cast<size_t>(cfg.moe_intermediate_size) * H);
+        alloc(&d_exp_w_down_, static_cast<size_t>(H) * cfg.moe_intermediate_size);
+    }
     alloc(&d_exp_in_, static_cast<size_t>(max_chunk_tokens_) * H);
     alloc(&d_exp_mid_, static_cast<size_t>(max_chunk_tokens_) * cfg.moe_intermediate_size);
     alloc(&d_exp_out_, static_cast<size_t>(max_chunk_tokens_) * H);
@@ -91,6 +98,10 @@ void CascadeEngine::release() {
     free_ptr(d_topk_weights_);
     free_ptr(d_exp_w_up_);
     free_ptr(d_exp_w_down_);
+    free_ptr(d_exp_iq4_slab_);
+    free_ptr(d_exp_w_f32_);
+    free_ptr(d_exp_in_f32_);
+    free_ptr(d_exp_out_f32_);
     free_ptr(d_exp_in_);
     free_ptr(d_exp_mid_);
     free_ptr(d_exp_out_);
@@ -220,6 +231,7 @@ void CascadeEngine::forward_moe_layer(int layer_idx, const bf16_t* d_x_in, int T
     }
 
     CUDA_CHECK(cudaMemset(d_mixer_out_, 0, static_cast<size_t>(T) * H * sizeof(bf16_t)));
+    const bool use_iq4 = weights_->experts_are_iq4();
     const size_t exp_w_bytes = static_cast<size_t>(I_exp) * H * sizeof(bf16_t);
 
     for (int e = 0; e < E; ++e) {
@@ -228,13 +240,37 @@ void CascadeEngine::forward_moe_layer(int layer_idx, const bf16_t* d_x_in, int T
 
         CUDA_CHECK(cudaMemcpy(d_exp_tok_idx_, bucket_tok[e].data(), static_cast<size_t>(M) * sizeof(int32_t), cudaMemcpyHostToDevice));
         CUDA_CHECK(cudaMemcpy(d_exp_tok_w_, bucket_w[e].data(), static_cast<size_t>(M) * sizeof(float), cudaMemcpyHostToDevice));
-        CUDA_CHECK(cudaMemcpy(d_exp_w_up_, lw.h_expert_up[e], exp_w_bytes, cudaMemcpyHostToDevice));
-        CUDA_CHECK(cudaMemcpy(d_exp_w_down_, lw.h_expert_down[e], exp_w_bytes, cudaMemcpyHostToDevice));
-
         kernels::moe_gather_tokens_bf16(d_norm_buf_, d_exp_tok_idx_, d_exp_in_, M, H);
-        kernels::linear_bf16(cublas_, d_exp_in_, d_exp_w_up_, d_exp_mid_, M, I_exp, H);
-        kernels::relu2_bf16_inplace(d_exp_mid_, static_cast<int64_t>(M) * I_exp);
-        kernels::linear_bf16(cublas_, d_exp_mid_, d_exp_w_down_, d_exp_out_, M, H, I_exp);
+
+        if (use_iq4) {
+            CUDA_CHECK(cudaMemcpy(d_exp_iq4_slab_, lw.h_expert_iq4[e], weights_->expert_stride_bytes(), cudaMemcpyHostToDevice));
+            const uint8_t* d_up_qs = d_exp_iq4_slab_;
+            const uint16_t* d_up_sc = reinterpret_cast<const uint16_t*>(d_exp_iq4_slab_ + weights_->expert_up_qs_bytes());
+            const uint8_t* d_dn_qs = d_exp_iq4_slab_ + weights_->expert_up_bytes();
+            const uint16_t* d_dn_sc = reinterpret_cast<const uint16_t*>(d_dn_qs + weights_->expert_dn_qs_bytes());
+
+            if (M == 1) {
+                kernels::gemv_iq4_nl_bf16(d_exp_in_, d_up_qs, d_up_sc, d_exp_mid_, 1, I_exp, H);
+                kernels::relu2_bf16_inplace(d_exp_mid_, static_cast<int64_t>(I_exp));
+                kernels::gemv_iq4_nl_bf16(d_exp_mid_, d_dn_qs, d_dn_sc, d_exp_out_, 1, H, I_exp);
+            } else {
+                kernels::dequant_iq4_nl_to_f32(d_up_qs, d_up_sc, d_exp_w_f32_, I_exp, H);
+                kernels::cast_bf16_to_f32(d_exp_in_, d_exp_in_f32_, static_cast<int64_t>(M) * H);
+                kernels::linear_f32(cublas_, d_exp_in_f32_, d_exp_w_f32_, d_exp_out_f32_, M, I_exp, H);
+                kernels::cast_f32_to_bf16(d_exp_out_f32_, d_exp_mid_, static_cast<int64_t>(M) * I_exp);
+                kernels::relu2_bf16_inplace(d_exp_mid_, static_cast<int64_t>(M) * I_exp);
+                kernels::dequant_iq4_nl_to_f32(d_dn_qs, d_dn_sc, d_exp_w_f32_, H, I_exp);
+                kernels::cast_bf16_to_f32(d_exp_mid_, d_exp_in_f32_, static_cast<int64_t>(M) * I_exp);
+                kernels::linear_f32(cublas_, d_exp_in_f32_, d_exp_w_f32_, d_exp_out_f32_, M, H, I_exp);
+                kernels::cast_f32_to_bf16(d_exp_out_f32_, d_exp_out_, static_cast<int64_t>(M) * H);
+            }
+        } else {
+            CUDA_CHECK(cudaMemcpy(d_exp_w_up_, lw.h_expert_up[e], exp_w_bytes, cudaMemcpyHostToDevice));
+            CUDA_CHECK(cudaMemcpy(d_exp_w_down_, lw.h_expert_down[e], exp_w_bytes, cudaMemcpyHostToDevice));
+            kernels::linear_bf16(cublas_, d_exp_in_, d_exp_w_up_, d_exp_mid_, M, I_exp, H);
+            kernels::relu2_bf16_inplace(d_exp_mid_, static_cast<int64_t>(M) * I_exp);
+            kernels::linear_bf16(cublas_, d_exp_mid_, d_exp_w_down_, d_exp_out_, M, H, I_exp);
+        }
         kernels::moe_scatter_weighted_add_bf16(d_exp_out_, d_exp_tok_idx_, d_exp_tok_w_, d_mixer_out_, M, H);
     }
 

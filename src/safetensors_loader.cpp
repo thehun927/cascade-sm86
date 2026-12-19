@@ -64,6 +64,11 @@ void ModelWeights::release() {
     d_norm_f = nullptr;
     d_lm_head = nullptr;
     vram_bytes_ = 0;
+    experts_are_iq4_ = false;
+    expert_stride_bytes_ = 0;
+    expert_up_bytes_ = 0;
+    expert_up_qs_bytes_ = 0;
+    expert_dn_qs_bytes_ = 0;
 }
 
 void ModelWeights::load_safetensors(const std::string& model_dir, const ModelConfig& cfg, const LoadOptions& opts) {

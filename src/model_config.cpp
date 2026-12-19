@@ -5,8 +5,7 @@
 
 namespace cascade {
 
-ModelConfig load_model_config(const std::string& model_dir) {
-    const JsonValue root = parse_json_file(model_dir + "/config.json");
+ModelConfig parse_model_config_json(const JsonValue& root) {
     ModelConfig cfg;
 
     cfg.num_hidden_layers = static_cast<int>(root.at("num_hidden_layers").int_val);
@@ -78,6 +77,10 @@ ModelConfig load_model_config(const std::string& model_dir) {
     }
 
     return cfg;
+}
+
+ModelConfig load_model_config(const std::string& model_dir) {
+    return parse_model_config_json(parse_json_file(model_dir + "/config.json"));
 }
 
 } // namespace cascade

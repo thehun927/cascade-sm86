@@ -82,8 +82,12 @@ private:
     float* d_router_logits_ = nullptr; // [max_chunk_tokens, 128]
     int32_t* d_topk_indices_ = nullptr;// [max_chunk_tokens, 6]
     float* d_topk_weights_ = nullptr;  // [max_chunk_tokens, 6]
-    bf16_t* d_exp_w_up_ = nullptr;     // [1856, 2688]
-    bf16_t* d_exp_w_down_ = nullptr;   // [2688, 1856]
+    bf16_t* d_exp_w_up_ = nullptr;     // [1856, 2688] (BF16 safetensors mode)
+    bf16_t* d_exp_w_down_ = nullptr;   // [2688, 1856] (BF16 safetensors mode)
+    uint8_t* d_exp_iq4_slab_ = nullptr;// [5,612,544 B] contiguous [up_proj | down_proj] (.c3k IQ4_NL mode)
+    float* d_exp_w_f32_ = nullptr;     // [1856 * 2688] FP32 dequant scratch for M > 1 prefill GEMM (.c3k mode)
+    float* d_exp_in_f32_ = nullptr;    // [max_chunk_tokens, 2688] (.c3k mode)
+    float* d_exp_out_f32_ = nullptr;   // [max_chunk_tokens, 2688] (.c3k mode)
     bf16_t* d_exp_in_ = nullptr;       // [max_chunk_tokens, 2688]
     bf16_t* d_exp_mid_ = nullptr;      // [max_chunk_tokens, 1856]
     bf16_t* d_exp_out_ = nullptr;      // [max_chunk_tokens, 2688]

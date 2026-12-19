@@ -15,6 +15,12 @@ void linear_bf16(cublasHandle_t handle, const bf16_t* x, const bf16_t* w, bf16_t
 void linear_bf16_to_f32(cublasHandle_t handle, const bf16_t* x, const bf16_t* w, float* y, int T, int N, int K);
 void linear_f32(cublasHandle_t handle, const float* x, const float* w, float* y, int T, int N, int K);
 
+// Custom sm_86 IQ4_NL_SOA32 dequant GEMV & prefill dequantizer (kernels/iq4_nl.cu)
+void gemv_iq4_nl_bf16(const bf16_t* x, const uint8_t* qs, const uint16_t* scales_u16,
+                      bf16_t* y, int M, int N, int K);
+void dequant_iq4_nl_to_f32(const uint8_t* qs, const uint16_t* scales_u16,
+                           float* out, int N, int K);
+
 // Elementwise, Embedding & RMSNorm kernels (kernels/rmsnorm.cu)
 void embedding_lookup_bf16(const bf16_t* table, const int32_t* token_ids, bf16_t* out, int T, int hidden_size);
 void rms_norm_bf16(const bf16_t* x, const float* w, bf16_t* out, int T, int hidden_size, float eps);

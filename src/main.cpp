@@ -1,3 +1,4 @@
+#include "c3k_format.h"
 #include "common.h"
 #include "engine.h"
 #include "json_min.h"
@@ -17,6 +18,23 @@
 #include <vector>
 
 namespace {
+
+bool is_c3k_path(const std::string& p) {
+    return p.size() >= 4 && p.compare(p.size() - 4, 4, ".c3k") == 0;
+}
+
+cascade::ModelConfig load_model_auto(const std::string& model_path,
+                                     cascade::ModelWeights& weights,
+                                     const cascade::LoadOptions& opts,
+                                     bool verify_c3k_core = true) {
+    if (is_c3k_path(model_path)) {
+        weights.load_c3k(model_path, opts, verify_c3k_core);
+        return weights.config();
+    }
+    const auto cfg = cascade::load_model_config(model_path);
+    weights.load_safetensors(model_path, cfg, opts);
+    return cfg;
+}
 
 int run_empty_self_test() {
     int dev_count = 0;
@@ -157,20 +175,15 @@ std::vector<float> download_kv_slice(const cascade::bf16_t* d_cache, int n_kv_he
 
 // Step 4b: verify all 6 NoPE GQA Attention layers (prefill + cached decode1 + KV caches)
 int run_test_attention(const std::string& model_dir, const std::string& io_dir) {
-    const auto cfg = cascade::load_model_config(model_dir);
-    std::vector<int> attn_layers;
-    for (int i = 0; i < cfg.num_hidden_layers; ++i) {
-        if (cfg.layer_types[i] == cascade::LayerType::Attention) attn_layers.push_back(i);
-    }
-
     cascade::LoadOptions opts;
     opts.load_embeddings = false;
     opts.load_lm_head = false;
     opts.load_all_layers = false;
-    opts.only_layers = attn_layers;
+    opts.only_layers = {5, 12, 19, 26, 33, 42};
 
     cascade::ModelWeights weights;
-    weights.load_safetensors(model_dir, cfg, opts);
+    const auto cfg = load_model_auto(model_dir, weights, opts);
+    const std::vector<int> attn_layers = {5, 12, 19, 26, 33, 42};
     cascade::CascadeEngine engine;
     engine.init(weights, /*max_seq_len=*/64, /*max_chunk_tokens=*/64);
 
@@ -224,7 +237,6 @@ int run_test_attention(const std::string& model_dir, const std::string& io_dir) 
 
 // Step 4c: verify MoE layers {1, 6, 51} (router logits, top-6 indices/weights, post-residual output)
 int run_test_moe(const std::string& model_dir, const std::string& io_dir) {
-    const auto cfg = cascade::load_model_config(model_dir);
     const std::vector<int> moe_layers = {1, 6, 51};
 
     cascade::LoadOptions opts;
@@ -234,7 +246,7 @@ int run_test_moe(const std::string& model_dir, const std::string& io_dir) {
     opts.only_layers = moe_layers;
 
     cascade::ModelWeights weights;
-    weights.load_safetensors(model_dir, cfg, opts);
+    const auto cfg = load_model_auto(model_dir, weights, opts);
     cascade::CascadeEngine engine;
     engine.init(weights, /*max_seq_len=*/64, /*max_chunk_tokens=*/64);
 
@@ -391,7 +403,6 @@ int run_test_non_mamba(const std::string& model_dir, const std::string& io_dir) 
 // Step 4e: verify Mamba-2 layers {0, 2} (prefill + cached decode1 + conv_state + FP32 ssm_state)
 // plus multi-chunk (>128 tok) Layer 0 prefill + decode1 check.
 int run_test_mamba(const std::string& model_dir, const std::string& io_dir) {
-    const auto cfg = cascade::load_model_config(model_dir);
     const std::vector<int> mamba_layers = {0, 2};
 
     cascade::LoadOptions opts;
@@ -401,7 +412,7 @@ int run_test_mamba(const std::string& model_dir, const std::string& io_dir) {
     opts.only_layers = mamba_layers;
 
     cascade::ModelWeights weights;
-    weights.load_safetensors(model_dir, cfg, opts);
+    const auto cfg = load_model_auto(model_dir, weights, opts);
     cascade::CascadeEngine engine;
     engine.init(weights, /*max_seq_len=*/512, /*max_chunk_tokens=*/512);
 
@@ -469,14 +480,13 @@ int run_test_mamba(const std::string& model_dir, const std::string& io_dir) {
 // Step 4f: Full 52-layer end-to-end forward pass on raw_01_micro (prefill + cached decode1)
 // Captures all 41 non-aliased tensors of micro_oracle.npz + prompt NLL/PPL.
 int run_test_full52(const std::string& model_dir, const std::string& io_dir) {
-    const auto cfg = cascade::load_model_config(model_dir);
     cascade::LoadOptions opts;
     opts.load_embeddings = true;
     opts.load_lm_head = true;
     opts.load_all_layers = true;
 
     cascade::ModelWeights weights;
-    weights.load_safetensors(model_dir, cfg, opts);
+    const auto cfg = load_model_auto(model_dir, weights, opts);
     cascade::CascadeEngine engine;
     engine.init(weights, /*max_seq_len=*/256, /*max_chunk_tokens=*/64);
 
@@ -604,7 +614,6 @@ TopKRecord extract_topk(const std::vector<float>& logits, int k) {
 // Step 5: Run Gate 2 golden prompt suite in a single model load.
 // Reads tasks JSON (from tests/run_gate2.py) and writes per-prompt JSON results to out_dir.
 int run_eval_golden(const std::string& model_dir, const std::string& tasks_json_path, const std::string& out_dir) {
-    const auto cfg = cascade::load_model_config(model_dir);
     const auto tasks_doc = cascade::parse_json_file(tasks_json_path);
     const int max_seq_len = static_cast<int>(tasks_doc.at("max_seq_len").int_val);
     const int max_chunk = static_cast<int>(tasks_doc.at("max_chunk_tokens").int_val);
@@ -623,7 +632,7 @@ int run_eval_golden(const std::string& model_dir, const std::string& tasks_json_
     opts.load_all_layers = true;
 
     cascade::ModelWeights weights;
-    weights.load_safetensors(model_dir, cfg, opts);
+    const auto cfg = load_model_auto(model_dir, weights, opts);
     cascade::CascadeEngine engine;
     engine.init(weights, max_seq_len, max_chunk);
     const double load_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_load0).count();
@@ -805,27 +814,32 @@ int run_eval_golden(const std::string& model_dir, const std::string& tasks_json_
     return 0;
 }
 
-// Diagnostic Experiment 2: step-by-step T=1 teacher-forced next-token match across all 4,165 ref tokens.
-// Uses the exact unmodified CascadeEngine::forward_tokens path (zero kernel/math changes).
+// Teacher-forced evaluation + optional prompt NLL/PPL (used in Phase 2 diagnostics and Phase 3 Step 2 vs bf16_baseline).
+// Feeds input_ids on s=0 and feed_ids[s-1] on s>=1, scoring argmax against target_ids[s] (defaults to feed_ids[s]).
 int run_eval_teacher_forced(const std::string& model_dir, const std::string& tasks_json_path, const std::string& out_dir) {
-    const auto cfg = cascade::load_model_config(model_dir);
     const auto tasks_doc = cascade::parse_json_file(tasks_json_path);
     const int max_seq_len = static_cast<int>(tasks_doc.at("max_seq_len").int_val);
     const int max_chunk = static_cast<int>(tasks_doc.at("max_chunk_tokens").int_val);
 
+    const auto t_load0 = std::chrono::steady_clock::now();
     cascade::LoadOptions opts;
     opts.load_embeddings = true;
     opts.load_lm_head = true;
     opts.load_all_layers = true;
 
     cascade::ModelWeights weights;
-    weights.load_safetensors(model_dir, cfg, opts);
+    const auto cfg = load_model_auto(model_dir, weights, opts);
     cascade::CascadeEngine engine;
     engine.init(weights, max_seq_len, max_chunk);
+    const double load_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_load0).count();
 
     size_t free_b = 0, total_b = 0;
     CUDA_CHECK(cudaMemGetInfo(&free_b, &total_b));
-    std::printf("[tf-ours] Model ready | VRAM free=%.1f / %.1f MiB\n",
+    std::printf("[tf] Model ready in %.2fs (iq4=%d) | core=%.1f MiB state=%.1f MiB ws=%.1f MiB | VRAM free=%.1f / %.1f MiB\n",
+                load_s, weights.experts_are_iq4() ? 1 : 0,
+                static_cast<double>(weights.vram_bytes()) / (1024.0 * 1024.0),
+                static_cast<double>(engine.state().vram_bytes()) / (1024.0 * 1024.0),
+                static_cast<double>(engine.workspace_vram_bytes()) / (1024.0 * 1024.0),
                 static_cast<double>(free_b) / (1024.0 * 1024.0),
                 static_cast<double>(total_b) / (1024.0 * 1024.0));
     std::fflush(stdout);
@@ -836,11 +850,21 @@ int run_eval_teacher_forced(const std::string& model_dir, const std::string& tas
     for (size_t pi = 0; pi < n_prompts; ++pi) {
         const auto& p = prompts[pi];
         const std::string pid = p.at("id").str_val;
-        std::vector<int32_t> input_ids, ref_gen;
+        const bool compute_ppl = p.has("compute_ppl") ? p.at("compute_ppl").bool_val : false;
+        std::vector<int32_t> input_ids, feed_ids, target_ids;
         for (const auto& x : p.at("input_ids").arr_val) input_ids.push_back(static_cast<int32_t>(x.int_val));
-        for (const auto& x : p.at("ref_generated_ids").arr_val) ref_gen.push_back(static_cast<int32_t>(x.int_val));
+        const auto& feed_arr = p.has("feed_ids") ? p.at("feed_ids").arr_val : p.at("ref_generated_ids").arr_val;
+        for (const auto& x : feed_arr) feed_ids.push_back(static_cast<int32_t>(x.int_val));
+        if (p.has("target_ids")) {
+            for (const auto& x : p.at("target_ids").arr_val) target_ids.push_back(static_cast<int32_t>(x.int_val));
+        } else {
+            target_ids = feed_ids;
+        }
+        if (target_ids.size() != feed_ids.size()) {
+            throw std::runtime_error("target_ids/feed_ids length mismatch for " + pid);
+        }
 
-        // Optional: per-step reference top-5 token IDs for exact 4,165-step top-5 logit cosine (Carbon C2'').
+        // Per-step probe top-5 token IDs for exact 4,165-step top-5 logit cosine.
         std::vector<std::vector<int32_t>> ref_top5_ids_all;
         if (p.has("ref_all_steps_top5_ids")) {
             const auto& arr = p.at("ref_all_steps_top5_ids").arr_val;
@@ -852,13 +876,24 @@ int run_eval_teacher_forced(const std::string& model_dir, const std::string& tas
                 ref_top5_ids_all.push_back(std::move(row));
             }
         }
+        std::vector<int32_t> bf16_step0_top64_ids;
+        if (p.has("bf16_step0_top64_ids")) {
+            for (const auto& tid : p.at("bf16_step0_top64_ids").arr_val) {
+                bf16_step0_top64_ids.push_back(static_cast<int32_t>(tid.int_val));
+            }
+        }
         std::vector<std::vector<float>> got_at_ref_top5_all;
         if (!ref_top5_ids_all.empty()) {
-            got_at_ref_top5_all.reserve(ref_gen.size());
+            got_at_ref_top5_all.reserve(target_ids.size());
         }
+        std::vector<float> got_at_bf16_step0_top64;
+        std::vector<int32_t> cand_argmax_ids;
+        cand_argmax_ids.reserve(target_ids.size());
 
         engine.reset_state();
         std::vector<float> logits;
+        double mean_nll = 0.0;
+        double prefill_s = 0.0;
         const auto t0 = std::chrono::steady_clock::now();
 
         struct Mismatch {
@@ -870,15 +905,26 @@ int run_eval_teacher_forced(const std::string& model_dir, const std::string& tas
         };
         std::vector<Mismatch> mismatches;
         int matches = 0;
+        int64_t non_finite_logits = 0;
         TopKRecord step46_top5;
         bool has_step46 = false;
 
-        for (size_t s = 0; s < ref_gen.size(); ++s) {
+        for (size_t s = 0; s < target_ids.size(); ++s) {
             if (s == 0) {
-                engine.forward_tokens(input_ids.data(), static_cast<int>(input_ids.size()), logits, nullptr, nullptr);
+                const auto t_pf0 = std::chrono::steady_clock::now();
+                engine.forward_tokens(input_ids.data(), static_cast<int>(input_ids.size()),
+                                      logits, compute_ppl ? &mean_nll : nullptr, nullptr);
+                prefill_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_pf0).count();
+                if (!bf16_step0_top64_ids.empty()) {
+                    got_at_bf16_step0_top64.reserve(bf16_step0_top64_ids.size());
+                    for (int32_t tid : bf16_step0_top64_ids) got_at_bf16_step0_top64.push_back(logits[tid]);
+                }
             } else {
-                const int32_t prev_ref = ref_gen[s - 1];
-                engine.forward_tokens(&prev_ref, 1, logits, nullptr, nullptr);
+                const int32_t prev_feed = feed_ids[s - 1];
+                engine.forward_tokens(&prev_feed, 1, logits, nullptr, nullptr);
+            }
+            for (float v : logits) {
+                if (!std::isfinite(v)) ++non_finite_logits;
             }
             if (s < ref_top5_ids_all.size()) {
                 std::vector<float> vals;
@@ -887,20 +933,24 @@ int run_eval_teacher_forced(const std::string& model_dir, const std::string& tas
                 got_at_ref_top5_all.push_back(std::move(vals));
             }
             const TopKRecord t5 = extract_topk(logits, 5);
+            cand_argmax_ids.push_back(t5.ids[0]);
             if (pid == "raw_01_micro" && s == 46) {
                 step46_top5 = t5;
                 has_step46 = true;
             }
-            if (t5.ids[0] == ref_gen[s]) {
+            if (t5.ids[0] == target_ids[s]) {
                 ++matches;
             } else {
-                const float l_ref = logits[ref_gen[s]];
+                const float l_ref = logits[target_ids[s]];
                 mismatches.push_back(Mismatch{
-                    static_cast<int>(s), ref_gen[s], t5, l_ref, t5.vals[0] - l_ref
+                    static_cast<int>(s), target_ids[s], t5, l_ref, t5.vals[0] - l_ref
                 });
             }
         }
         const double wall_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+        const double decode_s = std::max(0.0, wall_s - prefill_s);
+        const size_t n_dec_steps = (target_ids.size() > 0) ? (target_ids.size() - 1) : 0;
+        const double decode_tps = (n_dec_steps > 0 && decode_s > 0.0) ? (static_cast<double>(n_dec_steps) / decode_s) : 0.0;
 
         const std::string out_path = out_dir + "/" + pid + "_tf.json";
         std::ofstream ofs(out_path);
@@ -924,10 +974,28 @@ int run_eval_teacher_forced(const std::string& model_dir, const std::string& tas
 
         ofs << "{\n";
         ofs << "  \"id\": \"" << pid << "\",\n";
-        ofs << "  \"total_steps\": " << ref_gen.size() << ",\n";
+        ofs << "  \"total_steps\": " << target_ids.size() << ",\n";
         ofs << "  \"matches\": " << matches << ",\n";
-        ofs << "  \"match_pct\": " << (100.0 * matches / std::max<size_t>(1, ref_gen.size())) << ",\n";
+        ofs << "  \"match_pct\": " << (100.0 * matches / std::max<size_t>(1, target_ids.size())) << ",\n";
+        ofs << "  \"non_finite_logits\": " << non_finite_logits << ",\n";
+        ofs << "  \"prefill_s\": " << prefill_s << ",\n";
+        ofs << "  \"decode_s\": " << decode_s << ",\n";
+        ofs << "  \"decode_tok_per_s\": " << decode_tps << ",\n";
         ofs << "  \"wall_s\": " << wall_s << ",\n";
+        if (compute_ppl) {
+            char b1[32], b2[32];
+            std::snprintf(b1, sizeof(b1), "%.6f", mean_nll);
+            std::snprintf(b2, sizeof(b2), "%.6f", std::exp(mean_nll));
+            ofs << "  \"prompt_mean_nll\": " << b1 << ",\n";
+            ofs << "  \"prompt_ppl\": " << b2 << ",\n";
+        } else {
+            ofs << "  \"prompt_mean_nll\": null,\n";
+            ofs << "  \"prompt_ppl\": null,\n";
+        }
+        ofs << "  \"cand_argmax_ids\": "; write_i32_arr(cand_argmax_ids); ofs << ",\n";
+        if (!got_at_bf16_step0_top64.empty()) {
+            ofs << "  \"got_logits_at_bf16_step0_top64\": "; write_f32_arr(got_at_bf16_step0_top64); ofs << ",\n";
+        }
         if (has_step46) {
             ofs << "  \"step46_top5\": {\"ids\": "; write_i32_arr(step46_top5.ids);
             ofs << ", \"logits\": "; write_f32_arr(step46_top5.vals);
@@ -966,10 +1034,12 @@ int run_eval_teacher_forced(const std::string& model_dir, const std::string& tas
         ofs << "}\n";
         ofs.close();
 
-        std::printf("[%02zu/%02zu] %-26s TF match=%3d/%3zu (%6.2f%%) mismatches=%2zu (%.1fs)\n",
-                    pi + 1, n_prompts, pid.c_str(), matches, ref_gen.size(),
-                    100.0 * matches / std::max<size_t>(1, ref_gen.size()),
-                    mismatches.size(), wall_s);
+        std::printf("[%02zu/%02zu] %-26s TF=%3d/%3zu (%6.2f%%) mm=%2zu nan=%lld ppl=%s pf=%.2fs dec=%.2fs (%.2f t/s)\n",
+                    pi + 1, n_prompts, pid.c_str(), matches, target_ids.size(),
+                    100.0 * matches / std::max<size_t>(1, target_ids.size()),
+                    mismatches.size(), static_cast<long long>(non_finite_logits),
+                    compute_ppl ? std::to_string(std::exp(mean_nll)).c_str() : "null",
+                    prefill_s, decode_s, decode_tps);
         std::fflush(stdout);
     }
 
@@ -979,7 +1049,6 @@ int run_eval_teacher_forced(const std::string& model_dir, const std::string& tas
 // Carbon Condition Diagnostic: direct L=0..51 trace of layer outputs, Mamba-2 FP32 ssm_states,
 // and all 23 MoE router logits/top-6 sets across prefill + teacher-forced decode steps.
 int run_trace_steps(const std::string& model_dir, const std::string& spec_json_path, const std::string& out_dir) {
-    const auto cfg = cascade::load_model_config(model_dir);
     const auto spec = cascade::parse_json_file(spec_json_path);
     const std::string pid = spec.at("id").str_val;
     const int max_seq_len = static_cast<int>(spec.at("max_seq_len").int_val);
@@ -1006,7 +1075,7 @@ int run_trace_steps(const std::string& model_dir, const std::string& spec_json_p
     opts.load_all_layers = true;
 
     cascade::ModelWeights weights;
-    weights.load_safetensors(model_dir, cfg, opts);
+    const auto cfg = load_model_auto(model_dir, weights, opts);
     cascade::CascadeEngine engine;
     engine.init(weights, max_seq_len, /*max_chunk_tokens=*/512);
     engine.reset_state();
@@ -1065,6 +1134,228 @@ int run_trace_steps(const std::string& model_dir, const std::string& spec_json_p
     return 0;
 }
 
+// Phase 3 Step 2 Unit Test: verifies custom sm_86 gemv_iq4_nl_bf16 against:
+//   (a) exact CPU FP64 dequantized matvec, and
+//   (b) GPU dequant_iq4_nl_to_f32 + cublasSgemm + cast_f32_to_bf16,
+// on real packed .c3k expert tensors across layers {1, 20, 51} x experts {0, 42, 127},
+// plus reports raw M=1 sm_86 kernel latency and GDDR6 bandwidth.
+int run_test_iq4_gemv(const std::string& c3k_path) {
+    cascade::LoadOptions opts;
+    opts.load_embeddings = false;
+    opts.load_lm_head = false;
+    opts.load_all_layers = false;
+    opts.only_layers = {1, 20, 51};
+
+    cascade::ModelWeights weights;
+    const auto cfg = load_model_auto(c3k_path, weights, opts, /*verify_c3k_core=*/true);
+    if (!weights.experts_are_iq4()) {
+        throw std::runtime_error("--test-iq4-gemv requires a .c3k container");
+    }
+
+    cublasHandle_t cublas = nullptr;
+    CUBLAS_CHECK(cublasCreate(&cublas));
+    CUBLAS_CHECK(cublasSetMathMode(
+        cublas,
+        static_cast<cublasMath_t>(CUBLAS_PEDANTIC_MATH | CUBLAS_MATH_DISALLOW_REDUCED_PRECISION_REDUCTION)));
+
+    const int H = cfg.hidden_size;             // 2688
+    const int I_exp = cfg.moe_intermediate_size; // 1856
+    uint8_t* d_slab = nullptr;
+    float* d_w_f32 = nullptr;
+    cascade::bf16_t *d_x = nullptr, *d_y_gemv = nullptr, *d_y_ref = nullptr;
+    float *d_x_f32 = nullptr, *d_y_f32 = nullptr;
+    const int max_m = 4;
+    CUDA_CHECK(cudaMalloc(&d_slab, weights.expert_stride_bytes()));
+    CUDA_CHECK(cudaMalloc(&d_w_f32, static_cast<size_t>(I_exp) * H * sizeof(float)));
+    CUDA_CHECK(cudaMalloc(&d_x, static_cast<size_t>(max_m) * H * sizeof(cascade::bf16_t)));
+    CUDA_CHECK(cudaMalloc(&d_y_gemv, static_cast<size_t>(max_m) * H * sizeof(cascade::bf16_t)));
+    CUDA_CHECK(cudaMalloc(&d_y_ref, static_cast<size_t>(max_m) * H * sizeof(cascade::bf16_t)));
+    CUDA_CHECK(cudaMalloc(&d_x_f32, static_cast<size_t>(max_m) * H * sizeof(float)));
+    CUDA_CHECK(cudaMalloc(&d_y_f32, static_cast<size_t>(max_m) * H * sizeof(float)));
+
+    auto make_input = [](int M, int K, uint32_t seed) -> std::vector<float> {
+        std::vector<float> v(static_cast<size_t>(M) * K);
+        uint32_t s = seed;
+        for (size_t i = 0; i < v.size(); ++i) {
+            s = s * 1664525u + 1013904223u;
+            const float u = (static_cast<float>(s >> 8) / static_cast<float>(1 << 24)) * 2.0f - 1.0f;
+            // Round to BF16 exact value so CPU and GPU see identical BF16 input bits
+            const uint32_t bits = [&]() {
+                uint32_t b;
+                std::memcpy(&b, &u, 4);
+                const uint32_t lsb = (b >> 16) & 1u;
+                b += 0x7FFFu + lsb;
+                return b & 0xFFFF0000u;
+            }();
+            float bf = 0.0f;
+            std::memcpy(&bf, &bits, 4);
+            v[i] = bf;
+        }
+        return v;
+    };
+
+    bool all_pass = true;
+    int tests_run = 0;
+
+    for (int lidx : {1, 20, 51}) {
+        for (int e : {0, 42, 127}) {
+            const uint8_t* h_slab = weights.layers[lidx].h_expert_iq4[e];
+            CUDA_CHECK(cudaMemcpy(d_slab, h_slab, weights.expert_stride_bytes(), cudaMemcpyHostToDevice));
+
+            struct Case {
+                const char* tag;
+                const uint8_t* h_qs;
+                const uint16_t* h_sc;
+                const uint8_t* d_qs;
+                const uint16_t* d_sc;
+                int N;
+                int K;
+                int M;
+            };
+            const uint8_t* h_up_qs = h_slab;
+            const uint16_t* h_up_sc = reinterpret_cast<const uint16_t*>(h_slab + weights.expert_up_qs_bytes());
+            const uint8_t* h_dn_qs = h_slab + weights.expert_up_bytes();
+            const uint16_t* h_dn_sc = reinterpret_cast<const uint16_t*>(h_dn_qs + weights.expert_dn_qs_bytes());
+            const uint8_t* d_up_qs = d_slab;
+            const uint16_t* d_up_sc = reinterpret_cast<const uint16_t*>(d_slab + weights.expert_up_qs_bytes());
+            const uint8_t* d_dn_qs = d_slab + weights.expert_up_bytes();
+            const uint16_t* d_dn_sc = reinterpret_cast<const uint16_t*>(d_dn_qs + weights.expert_dn_qs_bytes());
+
+            std::vector<Case> cases = {
+                {"up_M1",   h_up_qs, h_up_sc, d_up_qs, d_up_sc, I_exp, H, 1},
+                {"down_M1", h_dn_qs, h_dn_sc, d_dn_qs, d_dn_sc, H, I_exp, 1},
+            };
+            if (lidx == 20 && e == 42) {
+                cases.push_back({"up_M4",   h_up_qs, h_up_sc, d_up_qs, d_up_sc, I_exp, H, 4});
+                cases.push_back({"down_M4", h_dn_qs, h_dn_sc, d_dn_qs, d_dn_sc, H, I_exp, 4});
+            }
+
+            for (const auto& tc : cases) {
+                const auto h_x = make_input(tc.M, tc.K, static_cast<uint32_t>(lidx * 1009 + e * 37 + tc.N + tc.M));
+                upload_f32_as_bf16(h_x, d_x);
+
+                // Path 1: custom sm_86 gemv_iq4_nl_bf16
+                cascade::kernels::gemv_iq4_nl_bf16(d_x, tc.d_qs, tc.d_sc, d_y_gemv, tc.M, tc.N, tc.K);
+                // Path 2: dequant_iq4_nl_to_f32 + cublasSgemm + cast_f32_to_bf16
+                cascade::kernels::dequant_iq4_nl_to_f32(tc.d_qs, tc.d_sc, d_w_f32, tc.N, tc.K);
+                cascade::kernels::cast_bf16_to_f32(d_x, d_x_f32, static_cast<int64_t>(tc.M) * tc.K);
+                cascade::kernels::linear_f32(cublas, d_x_f32, d_w_f32, d_y_f32, tc.M, tc.N, tc.K);
+                cascade::kernels::cast_f32_to_bf16(d_y_f32, d_y_ref, static_cast<int64_t>(tc.M) * tc.N);
+                CUDA_CHECK(cudaDeviceSynchronize());
+
+                const auto y_gemv = download_bf16_as_f32(d_y_gemv, static_cast<size_t>(tc.M) * tc.N);
+                const auto y_gpu_ref = download_bf16_as_f32(d_y_ref, static_cast<size_t>(tc.M) * tc.N);
+
+                // Path 3: exact CPU FP64 dequantized matvec
+                std::vector<float> w_cpu(static_cast<size_t>(tc.N) * tc.K);
+                cascade::dequantize_matrix_iq4_nl_soa32(tc.h_qs, tc.h_sc, tc.N, tc.K, w_cpu.data());
+                std::vector<float> y_cpu_bf16(static_cast<size_t>(tc.M) * tc.N);
+                for (int m = 0; m < tc.M; ++m) {
+                    for (int r = 0; r < tc.N; ++r) {
+                        double acc = 0.0;
+                        const float* xr = h_x.data() + static_cast<size_t>(m) * tc.K;
+                        const float* wr = w_cpu.data() + static_cast<size_t>(r) * tc.K;
+                        for (int k = 0; k < tc.K; ++k) {
+                            acc += static_cast<double>(xr[k]) * static_cast<double>(wr[k]);
+                        }
+                        const float f32 = static_cast<float>(acc);
+                        uint32_t b = 0;
+                        std::memcpy(&b, &f32, 4);
+                        const uint32_t lsb = (b >> 16) & 1u;
+                        b = (b + 0x7FFFu + lsb) & 0xFFFF0000u;
+                        float bf = 0.0f;
+                        std::memcpy(&bf, &b, 4);
+                        y_cpu_bf16[static_cast<size_t>(m) * tc.N + r] = bf;
+                    }
+                }
+
+                auto compare = [&](const std::vector<float>& a, const std::vector<float>& b,
+                                   double& max_abs, double& rel_l2, double& cos, int& exact_cnt, int& non_fin) {
+                    max_abs = 0.0;
+                    double num = 0.0, den_a = 0.0, den_b = 0.0, dot = 0.0;
+                    exact_cnt = 0;
+                    non_fin = 0;
+                    for (size_t i = 0; i < a.size(); ++i) {
+                        if (!std::isfinite(a[i]) || !std::isfinite(b[i])) ++non_fin;
+                        const double da = a[i], db = b[i];
+                        const double d = std::fabs(da - db);
+                        if (d > max_abs) max_abs = d;
+                        if (a[i] == b[i]) ++exact_cnt;
+                        num += d * d;
+                        den_a += da * da;
+                        den_b += db * db;
+                        dot += da * db;
+                    }
+                    rel_l2 = (den_b > 0.0) ? std::sqrt(num / den_b) : 0.0;
+                    cos = (den_a > 0.0 && den_b > 0.0) ? (dot / std::sqrt(den_a * den_b)) : 1.0;
+                };
+
+                double ma_cpu, rl_cpu, cos_cpu, ma_gpu, rl_gpu, cos_gpu;
+                int ex_cpu, nf_cpu, ex_gpu, nf_gpu;
+                compare(y_gemv, y_cpu_bf16, ma_cpu, rl_cpu, cos_cpu, ex_cpu, nf_cpu);
+                compare(y_gemv, y_gpu_ref, ma_gpu, rl_gpu, cos_gpu, ex_gpu, nf_gpu);
+
+                const bool ok = (nf_cpu == 0 && nf_gpu == 0 && cos_cpu >= 0.9999999 && cos_gpu >= 0.9999999 && rl_cpu < 1e-3 && rl_gpu < 1e-3);
+                if (!ok) all_pass = false;
+                ++tests_run;
+
+                std::printf("  [L%02d E%03d %-7s] vs_CPU64: cos=%.8f rel_l2=%.2e exact=%d/%zu | vs_deqSGEMM: cos=%.8f rel_l2=%.2e exact=%d/%zu | %s\n",
+                            lidx, e, tc.tag,
+                            cos_cpu, rl_cpu, ex_cpu, y_gemv.size(),
+                            cos_gpu, rl_gpu, ex_gpu, y_gemv.size(),
+                            ok ? "PASS" : "FAIL");
+            }
+        }
+    }
+
+    // Raw M=1 sm_86 bandwidth microbenchmark (20 warmup + 200 timed iters, weights resident in VRAM)
+    const uint8_t* h_slab = weights.layers[20].h_expert_iq4[42];
+    CUDA_CHECK(cudaMemcpy(d_slab, h_slab, weights.expert_stride_bytes(), cudaMemcpyHostToDevice));
+    const uint8_t* d_up_qs = d_slab;
+    const uint16_t* d_up_sc = reinterpret_cast<const uint16_t*>(d_slab + weights.expert_up_qs_bytes());
+    const uint8_t* d_dn_qs = d_slab + weights.expert_up_bytes();
+    const uint16_t* d_dn_sc = reinterpret_cast<const uint16_t*>(d_dn_qs + weights.expert_dn_qs_bytes());
+
+    cudaEvent_t ev0, ev1;
+    CUDA_CHECK(cudaEventCreate(&ev0));
+    CUDA_CHECK(cudaEventCreate(&ev1));
+    auto bench_one = [&](const char* label, const uint8_t* qs, const uint16_t* sc, int N, int K, size_t w_bytes) {
+        for (int i = 0; i < 20; ++i) {
+            cascade::kernels::gemv_iq4_nl_bf16(d_x, qs, sc, d_y_gemv, 1, N, K);
+        }
+        CUDA_CHECK(cudaDeviceSynchronize());
+        CUDA_CHECK(cudaEventRecord(ev0));
+        constexpr int kIters = 200;
+        for (int i = 0; i < kIters; ++i) {
+            cascade::kernels::gemv_iq4_nl_bf16(d_x, qs, sc, d_y_gemv, 1, N, K);
+        }
+        CUDA_CHECK(cudaEventRecord(ev1));
+        CUDA_CHECK(cudaEventSynchronize(ev1));
+        float ms = 0.0f;
+        CUDA_CHECK(cudaEventElapsedTime(&ms, ev0, ev1));
+        const double us = (static_cast<double>(ms) * 1000.0) / kIters;
+        const double gb_s = (static_cast<double>(w_bytes + static_cast<size_t>(K + N) * 2ULL) / (us * 1e-6)) / 1e9;
+        std::printf("[iq4-bench] %-10s [1, %d] x [%d, %d]: %.2f us/call (%.1f GB/s effective VRAM/L2)\n",
+                    label, K, N, K, us, gb_s);
+    };
+    bench_one("up_proj", d_up_qs, d_up_sc, I_exp, H, weights.expert_up_bytes());
+    bench_one("down_proj", d_dn_qs, d_dn_sc, H, I_exp, weights.expert_stride_bytes() - weights.expert_up_bytes());
+
+    CUDA_CHECK(cudaEventDestroy(ev0));
+    CUDA_CHECK(cudaEventDestroy(ev1));
+    CUDA_CHECK(cudaFree(d_slab));
+    CUDA_CHECK(cudaFree(d_w_f32));
+    CUDA_CHECK(cudaFree(d_x));
+    CUDA_CHECK(cudaFree(d_y_gemv));
+    CUDA_CHECK(cudaFree(d_y_ref));
+    CUDA_CHECK(cudaFree(d_x_f32));
+    CUDA_CHECK(cudaFree(d_y_f32));
+    CUBLAS_CHECK(cublasDestroy(cublas));
+
+    std::printf("[iq4-gemv] Summary: %d/%d unit checks %s\n", tests_run, tests_run, all_pass ? "PASS" : "FAIL");
+    return all_pass ? 0 : 1;
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -1097,12 +1388,16 @@ int main(int argc, char** argv) {
         if (argc >= 5 && std::strcmp(argv[1], "--eval-teacher-forced") == 0) {
             return run_eval_teacher_forced(argv[2], argv[3], argv[4]);
         }
+        if (argc >= 3 && std::strcmp(argv[1], "--test-iq4-gemv") == 0) {
+            return run_test_iq4_gemv(argv[2]);
+        }
         if (argc >= 5 && std::strcmp(argv[1], "--trace-steps") == 0) {
             return run_trace_steps(argv[2], argv[3], argv[4]);
         }
-        std::printf("cascade_engine (Cascade-Mabel Phase 2 sm_86 correctness skeleton)\n");
+        std::printf("cascade_engine (Cascade-Mabel Phase 3 sm_86 engine)\n");
         std::printf("Usage:\n");
         std::printf("  %s --self-test-empty\n", argv[0]);
+        std::printf("  %s --test-iq4-gemv <model.c3k>\n", argv[0]);
         std::printf("  %s --test-foundation <model_dir> <io_dir> [--all-core]\n", argv[0]);
         std::printf("  %s --test-attention <model_dir> <io_dir>\n", argv[0]);
         std::printf("  %s --test-moe <model_dir> <io_dir>\n", argv[0]);

@@ -1,0 +1,53 @@
+#pragma once
+
+#include "common.h"
+
+#include <cstdint>
+
+namespace cascade {
+namespace kernels {
+
+// Step 3 scaffold probe: verifies CUDA sm_86 kernel launch succeeds.
+int scaffold_ping();
+
+// Linear / GEMM wrappers (kernels/linear.cu)
+void linear_bf16(cublasHandle_t handle, const bf16_t* x, const bf16_t* w, bf16_t* y, int T, int N, int K);
+void linear_bf16_to_f32(cublasHandle_t handle, const bf16_t* x, const bf16_t* w, float* y, int T, int N, int K);
+void linear_f32(cublasHandle_t handle, const float* x, const float* w, float* y, int T, int N, int K);
+
+// Elementwise, Embedding & RMSNorm kernels (kernels/rmsnorm.cu)
+void embedding_lookup_bf16(const bf16_t* table, const int32_t* token_ids, bf16_t* out, int T, int hidden_size);
+void rms_norm_bf16(const bf16_t* x, const float* w, bf16_t* out, int T, int hidden_size, float eps);
+void add_residual_bf16(const bf16_t* a, const bf16_t* b, bf16_t* out, int64_t n);
+void cast_bf16_to_f32(const bf16_t* in, float* out, int64_t n);
+void cast_f32_to_bf16(const float* in, bf16_t* out, int64_t n);
+
+// Attention kernels (kernels/attention.cu)
+void kv_cache_append_bf16(const bf16_t* k_in, const bf16_t* v_in,
+                          bf16_t* k_cache, bf16_t* v_cache,
+                          int T, int past_len, int max_seq_len, int n_kv_heads, int head_dim);
+void gqa_causal_attention_bf16(const bf16_t* q, const bf16_t* k_cache, const bf16_t* v_cache,
+                               bf16_t* out, int T, int past_len, int max_seq_len,
+                               int n_q_heads, int n_kv_heads, int head_dim, float scale);
+
+// MoE kernels (kernels/moe.cu)
+void moe_router_topk_f32(const float* router_logits, const float* corr_bias,
+                         int32_t* topk_indices, float* topk_weights,
+                         int T, int n_experts, int top_k, float scale);
+void relu2_bf16_inplace(bf16_t* x, int64_t n);
+void scale_add_bf16_to_f32(const bf16_t* src, float scale, float* dst, int n);
+
+// Mamba-2 kernels (kernels/mamba2.cu — brought up LAST in Step 4)
+void mamba2_conv1d_silu(const bf16_t* in_proj, const float* conv_w, const float* conv_b,
+                        float* conv_state, float* xbc_out,
+                        int T, int d_in_proj, int d_inner, int conv_dim, int conv_kernel);
+void mamba2_ssm_scan_f32(const float* xbc, const bf16_t* in_proj,
+                         const float* dt_bias, const float* ssm_a, const float* ssm_d,
+                         float* ssm_state, float* y_out,
+                         int T, int d_in_proj, int d_inner, int conv_dim,
+                         int n_heads, int head_dim, int d_state, int n_groups);
+void mamba2_gated_group_rmsnorm(const float* y_in, const bf16_t* in_proj, const float* norm_w,
+                                bf16_t* out, int T, int d_in_proj, int d_inner, int n_groups, float eps);
+
+} // namespace kernels
+} // namespace cascade

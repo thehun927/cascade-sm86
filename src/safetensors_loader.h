@@ -1,0 +1,91 @@
+#pragma once
+
+#include "common.h"
+#include "model_config.h"
+
+#include <cstddef>
+#include <cstdint>
+#include <string>
+#include <unordered_map>
+#include <vector>
+
+namespace cascade {
+
+struct MmapShard {
+    int fd = -1;
+    void* addr = nullptr;
+    size_t file_size = 0;
+};
+
+struct TensorSlice {
+    const void* host_ptr = nullptr;
+    size_t nbytes = 0;
+    std::string dtype; // "BF16" or "F32"
+    std::vector<int64_t> shape;
+};
+
+struct LayerWeights {
+    LayerType type = LayerType::Mamba2;
+    float* d_norm = nullptr; // [2688] FP32 (lossless upcast from BF16)
+
+    // Attention (*)
+    bf16_t* d_q_proj = nullptr; // [4096, 2688]
+    bf16_t* d_k_proj = nullptr; // [256, 2688]
+    bf16_t* d_v_proj = nullptr; // [256, 2688]
+    bf16_t* d_o_proj = nullptr; // [2688, 4096]
+
+    // MoE (E)
+    float* d_gate_weight = nullptr;           // [128, 2688] FP32
+    float* d_e_score_correction_bias = nullptr; // [128] FP32
+    bf16_t* d_shared_up = nullptr;            // [3712, 2688]
+    bf16_t* d_shared_down = nullptr;          // [2688, 3712]
+    std::vector<const uint16_t*> h_expert_up;   // [128], host mmap BF16 [1856, 2688]
+    std::vector<const uint16_t*> h_expert_down; // [128], host mmap BF16 [2688, 1856]
+
+    // Mamba-2 (M)
+    bf16_t* d_ssm_in = nullptr;     // [10304, 2688]
+    float* d_conv1d_w = nullptr;    // [6144, 4] FP32
+    float* d_conv1d_b = nullptr;    // [6144] FP32
+    float* d_dt_bias = nullptr;     // [64] FP32
+    float* d_ssm_a = nullptr;       // [64] FP32 precomputed -expf(float(A_log))
+    float* d_ssm_d = nullptr;       // [64] FP32
+    float* d_ssm_norm = nullptr;    // [4096] FP32
+    bf16_t* d_ssm_out = nullptr;    // [2688, 4096]
+};
+
+struct LoadOptions {
+    bool load_embeddings = true;
+    bool load_lm_head = true;
+    bool load_all_layers = true;
+    std::vector<int> only_layers; // used when load_all_layers == false
+};
+
+class ModelWeights {
+public:
+    ModelWeights() = default;
+    ~ModelWeights();
+
+    ModelWeights(const ModelWeights&) = delete;
+    ModelWeights& operator=(const ModelWeights&) = delete;
+
+    void load_safetensors(const std::string& model_dir, const ModelConfig& cfg, const LoadOptions& opts = {});
+    void release();
+
+    const ModelConfig& config() const { return cfg_; }
+    size_t vram_bytes() const { return vram_bytes_; }
+    size_t num_indexed_tensors() const { return index_.size(); }
+
+    bf16_t* d_embeddings = nullptr; // [131072, 2688]
+    float* d_norm_f = nullptr;      // [2688] FP32
+    bf16_t* d_lm_head = nullptr;    // [131072, 2688]
+    std::vector<LayerWeights> layers;
+
+private:
+    ModelConfig cfg_;
+    std::vector<MmapShard> shards_;
+    std::unordered_map<std::string, TensorSlice> index_;
+    std::vector<void*> gpu_allocs_;
+    size_t vram_bytes_ = 0;
+};
+
+} // namespace cascade

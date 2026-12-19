@@ -25,3 +25,18 @@
 - **Standalone reference math verified (`tools/audit_phase2.py`):** Embeddings, router logits, conv states, and `norm_f` match `micro_oracle.npz` at `0.0` (`cos=1.00000000`); MoE L1/L6 top-6 sets match 100% (`cos >= 0.999968` with FP32 accum, `0.0` with BF16 `index_add_`); unified FP32 sequential Mamba-2 scan matches L0/L2 prefill + decode1 outputs and `decode1` SSM state at `cos >= 0.999993`.
 - **Result:** PASS. Audit complete; pausing here for Mabel's review before starting Step 3 (skeleton scaffold & kernel code).
 - **Next action:** Wait for review/go-ahead on `docs/phase2_audit.md` (specifically confirming HF safetensors loader decision and the read-only `tests/phase2_layer_inputs.npz` fixture plan for Attention Layer 5), then proceed to Step 3 (CMake/CUDA `sm_86` scaffold).
+
+### [2026-12-19T06:06:33-05:00] Step 3 — Skeleton Scaffold & Empty Green Build (COMPLETE)
+- Audit review received and committed (`docs/PHASE2_AUDIT_REVIEW.md`, APPROVED).
+- **Deliberate MoE accumulation dtype choice (per review note #1):** We choose **FP32 accumulation across the 6 active routed experts** (`routed_f32 += w_k * float(y_e)`, then cast to BF16 and add `shared_out` BF16 -> BF16 block residual), kept **100% consistent between prefill and decode**. Rationale: order-independent across expert iteration order, avoids intermediate 7-bit mantissa cancellation, matches Phase 3's planned kernel semantics, and already verified at `cos >= 0.999968` on `layer_06_moe` and `cos >= 0.999996` on `layer_01_moe`.
+- **Scaffold created:**
+  - `CMakeLists.txt` (C++17 / CUDA 17, `CMAKE_CUDA_ARCHITECTURES 86` only, links `CUDA::cudart` and `CUDA::cublas`)
+  - `tools/build_phase2.sh` (exports `/opt/cuda/bin` on `PATH`, Ninja build, `ldd` CUDA 13 linkage check)
+  - `src/`: `common.h`, `json_min.h/.cpp`, `model_config.h/.cpp`, `safetensors_loader.h/.cpp`, `runtime_state.h/.cpp`, `engine.h/.cpp`, `main.cpp`
+  - `kernels/`: `kernels.h`, `linear.cu`, `rmsnorm.cu`, `attention.cu`, `moe.cu`, `mamba2.cu`
+- **Build & empty smoke verification (`bash tools/build_phase2.sh && ./build/cascade_engine --self-test-empty`):**
+  - Clean green build (0 warnings, 0 errors), CUDA `13.5.79` (`nvcc`), GCC `16.2.1`, Ninja `1.13.2`, `--generate-code=arch=compute_86,code=[compute_86,sm_86]`.
+  - Clean CUDA 13 linkage: `libcudart.so.13`, `libcublas.so.13`, `libcublasLt.so.13`.
+  - GPU check (`nvidia-smi` clean: `445 MiB` used / `7410 MiB` free; `mabel-voice` and `ComfyUI` not running): detected `NVIDIA GeForce RTX 3070 (sm_86, 7.67 GiB VRAM)`, `7249.6 MiB` free via `cudaMemGetInfo`, `CUDA runtime=13050, cuBLAS=131100`, `scaffold_ping() = 86 -> PASS`.
+- **Result:** PASS. Empty scaffold compiles and runs cleanly on `sm_86`.
+- **Next action:** Step 4a — Implement JSON parser, `ModelConfig`, HF Safetensors BF16 loader, Embedding, RMSNorm, `linear_bf16`, and LM Head; verify against frozen `tests/golden_ref/micro_oracle.npz` (`embeddings`, `norm_f`, `last_logits`). Also generate the read-only anchored Layer-04 input fixture (`tests/phase2_layer_inputs.npz`, frozen `tests/golden_ref/` untouched) for Step 4b Attention-first bring-up.

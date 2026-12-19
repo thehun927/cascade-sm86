@@ -145,3 +145,30 @@
     - On `chat_01_instruct_short`, official PyTorch CUDA got `PPL = 114.2475` (`+2.104%` delta vs CPU) while our engine got `113.0182` (`+1.006%` delta — 2× closer to CPU than PyTorch CUDA).
 - **Result:** Harness verified clean; zero engine bugs found across all 52 layers.
 - **Next action:** Step 5b — Launch full 20-prompt Gate 2 evaluation (`tests/run_gate2.py` -> `tests/phase2_gate2_results.json`, `docs/phase2_gate2.md`) in a verified clean GPU window and report the honest Gate 2 verdict.
+
+### [2026-12-19T07:13:57-05:00] Step 5b — Full 20-Prompt Gate 2 Run (COMPLETE — GATE 2 FAIL, LINE STOPPED)
+- **Command:** `.venv/bin/python tests/run_gate2.py` (binary `build/cascade_engine`, BF16 safetensors end-to-end, `sm_86`, `max_seq_len=10240`, `max_chunk=512`; wall time `1896.3s` = `31m 36s`).
+- **GPU window verified clean before and after:**
+  - Start: `RTX 3070, 8192 MiB, 247 MiB used, 7608 MiB free, 0% util` (`kwin_wayland` 38 MiB only; `mabel-voice` and `ComfyUI` stopped).
+  - End: `RTX 3070, 8192 MiB, 211 MiB used, 7644 MiB free, 0% util` (`kwin_wayland` 36 MiB only).
+  - Engine VRAM footprint (`max_seq_len=10240`): core `4,219.0 MiB` + state `108.2 MiB` + workspace `106.9 MiB`, `2,853.4 MiB` free out of `7,853.6 MiB` (`0` OOMs, `0` crashes, `20/20` prompts completed, `15/20` stopped on `EOS=11`, `0/20` on `EOS=2`, `5/20` hit `max_new_tokens` — identical stop distribution to Phase 0 reference).
+- **Artifacts:** `tests/phase2_gate2_results.json`, `docs/phase2_gate2.md`.
+- **Gate 2 Verdict: FAIL (STOPPING THE LINE per AGENTS.md Rule 6 & Work Order):**
+  - **Criterion 1 — Greedy token match >= 99% over 512-token generations:** **FAIL**
+    - All 20 golden prompts: **`40.46%` LCP** (`1,685 / 4,165` ref tokens; `42.09%` positional match; `9/20` exact full-sequence matches).
+    - 8 flagship `max_new_tokens=512` prompts: **`35.05%` LCP** (`1,137 / 3,244` ref tokens; `36.16%` positional match).
+    - **9/20 prompts matched 100.00% bit-for-bit:** `state_01_registers` (`437/437`, `ppl_d=0.0245%`), `code_03_git_diff` (`134/134`), `code_02_cuda_sm86` (`71/71`), `long_02_needle_8k` (`59/59` after 9,888-token chunked prefill!), `chat_05_tool_call` (`52/52`), `state_03_kv_mutations` (`38/38`), `chat_04_json_structured` (`33/33`), `long_01_needle_2k` (`31/31` after 2,466-token prefill!), `chat_03_multiturn_instruct` (`28/28`) — plus `state_02_arithmetic_think` matched **`458/512` (`89.45%`)** consecutive tokens.
+    - **Divergence evidence:** Every divergence inside the recorded 16-step top-5 window sits on a `0.25`-logit (2 BF16 ULP) tie in the Phase 0 reference (`term_03_git_recovery` step 0 `margin=0.25`, `chat_02_think_logic` step 5 `margin=0.25`, `term_01_systemd_debug` step 7 `margin=0.25`), and `raw_02_code_cont` diverges at the exact same step 75 (`2820` vs `1044`) where Phase 1's stock `llama.cpp BF16.gguf` and `IQ4_NL-ssmBF16.gguf` also diverged (`75/304`).
+  - **Criterion 2 — Top-5 logit cosine >= 0.999 on short prompts:** **PASS**
+    - 18 short prompts (`prompt_tokens <= 512`): step-0 min **`0.999331`**, mean **`0.999898`**; matched multi-step min **`0.999262`**.
+    - Long-context prompts (`long_01`, `long_02`): step-0 top-5 cosine **`0.999968`** / **`0.999968`**.
+  - **Criterion 3 — Perplexity delta <= 1.0% vs reference:** **MIXED — Corpus PASS (`0.1282%`), Max Single-Prompt FAIL (`6.8048%`)**
+    - Token-weighted corpus PPL across all 18 prompts: **`35.070062` vs `35.025155` (`0.1282%` delta — PASS)**.
+    - Single-prompt PPL delta: mean `2.0840%`, max **`6.8048%`** (`code_04_think_algo`, `T=50`: `74.4150` vs `69.6738`), followed by `term_02_bash_pipeline` (`4.56%`, `T=53`) and `chat_03_multiturn_instruct` (`4.29%`, `T=87`).
+- **Diagnostic context & open review items (line stopped; no workarounds attempted):**
+  1. All per-layer bring-up checks (`4a`–`4f`) passed with near-exact parity (`0.0` on embeddings/norm_f/5 of 6 MoE checks, `cos = 1.00000000` on all 12 attention K/V caches & Mamba-2 prefill SSM state, and `52/52` layers of `raw_01_micro` closer to CPU BF16 than official `transformers==5.27.1` PyTorch CUDA).
+  2. Two open questions for Mabel + Carbon escalation review:
+     - **(a) `code_04_think_algo` (`6.80%` single-prompt PPL delta):** Should we run the official PyTorch CUDA control on `code_04_think_algo` (and the 18 PPL prompts) to confirm whether single-prompt short-sequence PPL swings of `~2–7%` are pure BF16 MoE router tie sensitivity (matching PyTorch CUDA) or if any hidden discrepancy exists?
+     - **(b) Autoregressive BF16 tie divergence vs Gate 2's 99% 512-token greedy bar:** Given that `52/52` layers are already closer to CPU BF16 than official PyTorch CUDA and every early divergence hits a `0.25`-logit tie (matching stock `llama.cpp BF16.gguf` on `raw_02` step 75), should we test (i) teacher-forced next-token greedy match across all 4,165 tokens, (ii) PyTorch CUDA control on the 8 × 512-token prompts, and/or (iii) matching PyTorch's BF16 `mamba2_selective_state_update` decode path (`dB`/`dBx`/`S@C` in BF16 vs our FP32 decode path), or obtain an explicit Gate 2 ruling from Mabel/Attila?
+- **Result:** **GATE 2 FAIL — LINE STOPPED.** Zero optimization or Phase 3 work started. Waiting for Mabel + Carbon review.
+- **Next action:** Wait for Mabel + Carbon review and explicit direction.

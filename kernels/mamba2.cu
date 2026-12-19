@@ -54,7 +54,9 @@ __global__ void mamba2_conv1d_silu_k4_kernel(const bf16_t* __restrict__ in_proj,
         s3 = x_new;
 
         const float acc = bias + s0 * w0 + s1 * w1 + s2 * w2 + s3 * w3;
-        xbc_out[static_cast<int64_t>(t) * conv_dim + c] = silu_f32(acc);
+        // Match HF causal_conv1d_fn / causal_conv1d_update BF16 boundaries (conv1d -> BF16 -> SiLU -> BF16).
+        const float conv_bf16 = __bfloat162float(__float2bfloat16(acc));
+        xbc_out[static_cast<int64_t>(t) * conv_dim + c] = __bfloat162float(__float2bfloat16(silu_f32(conv_bf16)));
     }
 
     conv_state[c * 4 + 0] = s0;
@@ -100,7 +102,9 @@ __global__ void mamba2_ssm_scan_f32_d128_kernel(const float* __restrict__ xbc,
 
     for (int t = 0; t < T; ++t) {
         const float dt_raw = __bfloat162float(in_proj[static_cast<int64_t>(t) * d_in_proj + dt_col]);
-        const float dt = softplus_f32(dt_raw + dt_b);
+        // Match HF mamba2_chunk_scan / mamba2_selective_state_update BF16 dt+bias -> softplus -> BF16.
+        const float dt_sum = __bfloat162float(__float2bfloat16(dt_raw + dt_b));
+        const float dt = __bfloat162float(__float2bfloat16(softplus_f32(dt_sum)));
         const float dA = expf(dt * A_h);
 
         const float* xbc_t = xbc + static_cast<int64_t>(t) * conv_dim;

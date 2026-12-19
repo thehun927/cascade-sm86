@@ -309,9 +309,87 @@ def run_mamba(bin_path: Path, model_dir: Path) -> bool:
     return ok
 
 
+def run_full52(bin_path: Path, model_dir: Path) -> bool:
+    print("=== Step 4f: Full 52-Layer End-to-End Forward Pass (all 41 non-aliased micro-oracle tensors) ===")
+    frozen = np.load("tests/golden_ref/micro_oracle.npz")
+    fixture = np.load("tests/phase2_layer_inputs.npz")
+    meta = json.loads(Path("tests/golden_ref/micro_oracle_meta.json").read_text())
+    ref_raw01 = json.loads(Path("tests/golden_ref/raw_01_micro.json").read_text())
+
+    io_dir = Path("/tmp/opencode/phase2_4f")
+    io_dir.mkdir(parents=True, exist_ok=True)
+    np.array(meta["input_ids"], dtype=np.int32).tofile(io_dir / "prefill_input_ids.bin")
+
+    subprocess.run([str(bin_path), "--test-full52", str(model_dir), str(io_dir)], check=True)
+
+    ok = True
+    checked = 0
+    for k in sorted(frozen.files):
+        if k == "prefill__layer_00_mamba_ssm_state":
+            # Known aliased tensor in frozen NPZ; verify true prefill state against anchored fixture instead.
+            ref = fixture["prefill__layer_00_mamba_ssm_state_true"]
+            got = np.fromfile(io_dir / "prefill__layer_00_mamba_ssm_state_true.bin", dtype=np.float32).reshape(ref.shape)
+            ok &= check_tensor("prefill__l0_ssm_state_true (fixture)", got, ref, min_cos=0.9999, max_rel_l2=5e-3)
+            continue
+
+        ref = frozen[k]
+        if k.endswith("_topk_indices"):
+            got_idx = np.fromfile(io_dir / f"{k}.bin", dtype=np.int32).reshape(ref.shape)
+            set_ok = all(set(got_idx[t].tolist()) == set(ref[t].tolist()) for t in range(ref.shape[0]))
+            print(f"  [{'PASS' if set_ok else 'FAIL'}] {k:36s} topk_set_match={set_ok}")
+            ok &= set_ok
+            checked += 1
+        elif k.endswith("_topk_weights"):
+            idx_k = k.replace("_topk_weights", "_topk_indices")
+            got_idx = np.fromfile(io_dir / f"{idx_k}.bin", dtype=np.int32).reshape(ref.shape)
+            ref_idx = frozen[idx_k]
+            got_w = np.fromfile(io_dir / f"{k}.bin", dtype=np.float32).reshape(ref.shape)
+            max_wd = 0.0
+            for t in range(ref.shape[0]):
+                gm = {int(got_idx[t, j]): float(got_w[t, j]) for j in range(6)}
+                rm = {int(ref_idx[t, j]): float(ref[t, j]) for j in range(6)}
+                for e, rv in rm.items():
+                    max_wd = max(max_wd, abs(gm.get(e, -1.0) - rv))
+            w_ok = max_wd <= (1e-2 if "layer_51" not in k else 5e-2)
+            print(f"  [{'PASS' if w_ok else 'FAIL'}] {k:36s} max_weight_diff={max_wd:.4e}")
+            ok &= w_ok
+            checked += 1
+        else:
+            got = np.fromfile(io_dir / f"{k}.bin", dtype=np.float32).reshape(ref.shape)
+            is_deep = any(s in k for s in ("layer_51", "norm_f", "last_logits"))
+            min_c = 0.995 if is_deep else 0.9999
+            max_r = 0.10 if is_deep else 2e-2
+            ok &= check_tensor(k, got, ref, min_cos=min_c, max_rel_l2=max_r)
+            checked += 1
+            if k.endswith("__last_logits"):
+                t5_cos, got_top5, ref_top5 = topk_cosine(got, ref, k=5)
+                arg_ok = got_top5[0] == ref_top5[0]
+                print(f"       {k} top5_cos={t5_cos:.8f} argmax={got_top5[0]} (ref={ref_top5[0]}) top5={got_top5} (ref={ref_top5})")
+                ok &= arg_ok and (t5_cos >= 0.999)
+
+    stats = np.fromfile(io_dir / "summary_stats.bin", dtype=np.float64)
+    tok0, tok1, pf_nll, pf_ppl = int(stats[0]), int(stats[1]), float(stats[2]), float(stats[3])
+    ref_ppl = float(ref_raw01["prompt_ppl"])
+    ppl_delta_pct = abs(pf_ppl - ref_ppl) / ref_ppl * 100.0
+    ppl_ok = ppl_delta_pct <= 1.0
+    tok_ok = (tok0 == meta["prefill_next_token_id"]) and (tok1 == meta["decode1_next_token_id"])
+    print(
+        f"  [{'PASS' if tok_ok else 'FAIL'}] End-to-end greedy tokens: tok0={tok0} (ref={meta['prefill_next_token_id']}), "
+        f"tok1={tok1} (ref={meta['decode1_next_token_id']})"
+    )
+    print(
+        f"  [{'PASS' if ppl_ok else 'FAIL'}] End-to-end prompt_ppl: {pf_ppl:.6f} vs ref {ref_ppl:.6f} "
+        f"(delta={ppl_delta_pct:.4f}%)"
+    )
+    ok &= tok_ok and ppl_ok
+    print(f"Checked {checked}/41 non-aliased frozen micro-oracle tensors + true prefill SSM state.")
+    print(f"Step 4f verdict: {'PASS' if ok else 'FAIL'}")
+    return ok
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="Phase 2 Step 4 bring-up tests")
-    parser.add_argument("--stage", choices=["4a", "4b", "4c", "4d", "4e"], required=True)
+    parser.add_argument("--stage", choices=["4a", "4b", "4c", "4d", "4e", "4f"], required=True)
     parser.add_argument("--bin", type=Path, default=Path("build/cascade_engine"))
     parser.add_argument("--model-dir", type=Path, default=Path("models/Nemotron-Labs-Cascade-3-30B-A3B"))
     parser.add_argument("--all-core", action="store_true")
@@ -327,6 +405,8 @@ def main() -> int:
         return 0 if run_non_mamba(args.bin, args.model_dir) else 1
     if args.stage == "4e":
         return 0 if run_mamba(args.bin, args.model_dir) else 1
+    if args.stage == "4f":
+        return 0 if run_full52(args.bin, args.model_dir) else 1
     return 1
 
 

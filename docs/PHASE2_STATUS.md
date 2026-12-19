@@ -115,3 +115,18 @@
   - Residuals match our Step 2 math audit to 8 decimal places (no divergence beyond documented BF16 `dt`/`dBx` rounding).
 - **Result:** PASS. All three layer families (`*`, `E`, `M`) verified individually against the oracle.
 - **Next action:** Step 4f — Assemble full 52-layer forward pass (`CascadeEngine::forward_tokens`, including chunked prefill support + greedy generation loop) and verify all 41 non-aliased tensors of frozen `tests/golden_ref/micro_oracle.npz` end-to-end on `raw_01_micro` (prefill + cached decode1).
+
+### [2026-12-19T06:26:49-05:00] Step 4f — Full 52-Layer End-to-End Forward Pass (COMPLETE — PASS)
+- Wired complete 52-layer chunked forward pass (`CascadeEngine::forward_tokens`, exact FP64 prompt NLL/PPL over shift positions, optional layer hooks) and verified end-to-end against all 41 non-aliased frozen tensors of `tests/golden_ref/micro_oracle.npz` + true prefill SSM state (`tests/phase2_layer_inputs.npz`).
+- **Key Mamba-2 BF16 boundary refinement during Step 4f bring-up (directly honoring Review Note #2):**
+  - On the initial 52-layer run with pure FP32 `conv1d`/`SiLU`/`dt` in `kernels/mamba2.cu`, Layer 0 Mamba's `rel_l2 = 3.27e-3` on `raw_01_micro` token 1 shifted Layer 1 MoE router score by `4.92e-4`, flipping a `2.78e-4` tie between expert 14 (rank 6: `57.528610`) and expert 12 (rank 7: `57.528332`), which pushed 6-token `prompt_ppl` to `105.99` and flipped decode1's 0.25-logit tie (`1046` vs `2613`).
+  - Ablation proved matching `modeling_nemotron_h.py`'s exact BF16 boundaries (`conv1d -> BF16 -> SiLU -> BF16` and `dt = softplus(dt_raw + dt_bias)` in BF16, while keeping the SSM state recurrence and `NemotronHRMSNormGated` multiply in FP32) cut Layer 0 prefill error **30×** (`rel_l2: 2.94e-3 -> 1.08e-4`, `cos = 0.99999999`) and prefill SSM state error **800×** (`rel_l2: 1.91e-3 -> 2.37e-6`, `cos = 1.00000000`)!
+  - Full 52-layer layer-by-layer trace confirmed smooth error propagation across all 52 layers (`0..51`) with zero bugs (prefill `cos >= 0.99970` through Layer 51; decode1 `cos >= 0.99661` through Layer 51).
+- **Verified results (`tests/test_phase2_bringup.py --stage 4f`, 41/41 frozen micro-oracle tensors + true prefill SSM state PASS; full 52-layer VRAM: core `4,219.05 MiB` + state `49.66 MiB` + workspace `44.68 MiB`, `2,904.9 MiB` VRAM free):**
+  - All 6 MoE routing sets across prefill & decode1 (Layers 1, 6, 51): **100% exact top-6 set match**.
+  - `prefill__last_logits`: **`top5_cos = 0.99999815`**, exact argmax **`6993`** (`" Paris"`).
+  - `decode1__last_logits`: **`top5_cos = 0.99997976`**, exact argmax **`2613`** (`".\""`).
+  - `prompt_ppl`: **`74.875367` vs ref `75.457766` (delta = `0.7718%`, under 1.0%)**.
+  - Re-ran Step 4e (`--stage 4e`): **10/10 PASS**, `T = 210` multi-chunk Layer 0 tightened to `out cos = 0.99999991`, `ssm cos = 1.00000000` (`rel_l2 = 2.91e-5`).
+- **Result:** PASS. Step 4 bring-up complete across all layer families and full 52-layer forward pass.
+- **Next action:** Step 5 — Build Gate 2 evaluation CLI (`--eval-golden`) and automated Gate 2 scoring harness (`tests/run_gate2.py`), run all 20 frozen prompts (`tests/golden_prompts.json` vs `tests/golden_ref/`), and record verified Gate 2 results (greedy token match, top-5 logit cosine, perplexity delta) in `docs/PHASE2_STATUS.md` and `docs/phase2_gate2.md`.

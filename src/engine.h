@@ -7,6 +7,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <vector>
 
 namespace cascade {
@@ -15,6 +16,13 @@ struct MoeDebugOut {
     std::vector<float> router_logits;  // [T, 128]
     std::vector<int32_t> topk_indices; // [T, 6]
     std::vector<float> topk_weights;   // [T, 6]
+};
+
+struct ForwardHooks {
+    std::function<void(const bf16_t* d_emb, int T)> on_embeddings;
+    std::function<void(int layer_idx, const bf16_t* d_out, int T, const MoeDebugOut* moe_dbg)> on_layer_out;
+    std::function<void(const bf16_t* d_norm_f, int T)> on_norm_f;
+    bool capture_moe_debug_for_layer[52] = {};
 };
 
 class CascadeEngine {
@@ -36,8 +44,17 @@ public:
     void forward_mamba_layer(int layer_idx, const bf16_t* d_x_in, int T, bf16_t* d_x_out);
     void forward_lm_head(const bf16_t* d_x_in, int T, bool last_only, bf16_t* d_norm_out, float* d_logits_out);
 
+    // Full 52-layer forward pass (supports arbitrary T via chunking).
+    // Always writes last-token FP32 logits [vocab_size] to h_last_logits_out.
+    // If out_mean_nll != nullptr and T > 1, computes exact mean cross-entropy NLL over shift_logits[:-1] vs token_ids[1:].
+    void forward_tokens(const int32_t* h_token_ids, int T,
+                        std::vector<float>& h_last_logits_out,
+                        double* out_mean_nll = nullptr,
+                        const ForwardHooks* hooks = nullptr);
+
     RuntimeState& state() { return state_; }
     const RuntimeState& state() const { return state_; }
+    const ModelWeights& weights() const { return *weights_; }
     size_t workspace_vram_bytes() const { return workspace_bytes_; }
 
 private:
@@ -48,8 +65,11 @@ private:
 
     // Shared scratch buffers allocated once in init()
     int32_t* d_token_ids_ = nullptr; // [max_chunk_tokens]
+    bf16_t* d_hidden_a_ = nullptr;   // [max_chunk_tokens, 2688]
+    bf16_t* d_hidden_b_ = nullptr;   // [max_chunk_tokens, 2688]
     bf16_t* d_norm_buf_ = nullptr;   // [max_chunk_tokens, 2688]
     bf16_t* d_mixer_out_ = nullptr;  // [max_chunk_tokens, 2688]
+    float* d_logits_slice_ = nullptr;// [32, 131072] FP32 (16 MiB)
 
     // Attention scratch buffers
     bf16_t* d_q_ = nullptr;          // [max_chunk_tokens, 4096]

@@ -4,6 +4,7 @@
 #include "model_config.h"
 #include "safetensors_loader.h"
 
+#include <cmath>
 #include <cstdio>
 #include <cstring>
 #include <iostream>
@@ -460,6 +461,121 @@ int run_test_mamba(const std::string& model_dir, const std::string& io_dir) {
     return 0;
 }
 
+// Step 4f: Full 52-layer end-to-end forward pass on raw_01_micro (prefill + cached decode1)
+// Captures all 41 non-aliased tensors of micro_oracle.npz + prompt NLL/PPL.
+int run_test_full52(const std::string& model_dir, const std::string& io_dir) {
+    const auto cfg = cascade::load_model_config(model_dir);
+    cascade::LoadOptions opts;
+    opts.load_embeddings = true;
+    opts.load_lm_head = true;
+    opts.load_all_layers = true;
+
+    cascade::ModelWeights weights;
+    weights.load_safetensors(model_dir, cfg, opts);
+    cascade::CascadeEngine engine;
+    engine.init(weights, /*max_seq_len=*/256, /*max_chunk_tokens=*/64);
+
+    size_t free_b = 0, total_b = 0;
+    CUDA_CHECK(cudaMemGetInfo(&free_b, &total_b));
+    std::printf("[4f] Full 52-layer model ready: core=%.2f MiB, state=%.2f MiB, workspace=%.2f MiB, VRAM free=%.1f / %.1f MiB\n",
+                static_cast<double>(weights.vram_bytes()) / (1024.0 * 1024.0),
+                static_cast<double>(engine.state().vram_bytes()) / (1024.0 * 1024.0),
+                static_cast<double>(engine.workspace_vram_bytes()) / (1024.0 * 1024.0),
+                static_cast<double>(free_b) / (1024.0 * 1024.0),
+                static_cast<double>(total_b) / (1024.0 * 1024.0));
+
+    const std::vector<int> hooked_layers = {0, 1, 2, 5, 6, 51};
+    const bool dump_all_layers = (std::getenv("CASCADE_DUMP_ALL52") != nullptr);
+    auto is_hooked = [&](int l) {
+        if (dump_all_layers) return true;
+        for (int h : hooked_layers) if (h == l) return true;
+        return false;
+    };
+    auto layer_name = [&](int l) -> std::string {
+        char buf[32];
+        const char* s = (cfg.layer_types[l] == cascade::LayerType::Mamba2) ? "mamba"
+                      : (cfg.layer_types[l] == cascade::LayerType::Attention) ? "attention" : "moe";
+        std::snprintf(buf, sizeof(buf), "layer_%02d_%s", l, s);
+        return std::string(buf);
+    };
+
+    const size_t conv_elems = static_cast<size_t>(cfg.mamba_conv_dim) * cfg.conv_kernel;
+    const size_t ssm_elems = static_cast<size_t>(cfg.mamba_num_heads) * cfg.mamba_head_dim * cfg.ssm_state_size;
+
+    engine.reset_state();
+    std::string cur_tag;
+    cascade::ForwardHooks hooks;
+    hooks.capture_moe_debug_for_layer[1] = true;
+    hooks.capture_moe_debug_for_layer[6] = true;
+    hooks.capture_moe_debug_for_layer[51] = true;
+    hooks.on_embeddings = [&](const cascade::bf16_t* d_emb, int T) {
+        auto v = download_bf16_as_f32(d_emb, static_cast<size_t>(T) * cfg.hidden_size);
+        cascade::write_raw_file(io_dir + "/" + cur_tag + "__embeddings.bin", v.data(), v.size());
+    };
+    hooks.on_layer_out = [&](int lidx, const cascade::bf16_t* d_out, int T, const cascade::MoeDebugOut* dbg) {
+        if (!is_hooked(lidx)) return;
+        const std::string lname = layer_name(lidx);
+        auto v = download_bf16_as_f32(d_out, static_cast<size_t>(T) * cfg.hidden_size);
+        cascade::write_raw_file(io_dir + "/" + cur_tag + "__" + lname + ".bin", v.data(), v.size());
+        if (dbg != nullptr) {
+            cascade::write_raw_file(io_dir + "/" + cur_tag + "__" + lname + "_router_logits.bin", dbg->router_logits.data(), dbg->router_logits.size());
+            cascade::write_raw_file(io_dir + "/" + cur_tag + "__" + lname + "_topk_indices.bin", dbg->topk_indices.data(), dbg->topk_indices.size());
+            cascade::write_raw_file(io_dir + "/" + cur_tag + "__" + lname + "_topk_weights.bin", dbg->topk_weights.data(), dbg->topk_weights.size());
+        }
+    };
+    hooks.on_norm_f = [&](const cascade::bf16_t* d_nf, int T) {
+        auto v = download_bf16_as_f32(d_nf, static_cast<size_t>(T) * cfg.hidden_size);
+        cascade::write_raw_file(io_dir + "/" + cur_tag + "__norm_f.bin", v.data(), v.size());
+    };
+
+    // Prefill
+    cur_tag = "prefill";
+    const auto pf_ids = cascade::read_raw_file<int32_t>(io_dir + "/prefill_input_ids.bin");
+    std::vector<float> pf_logits;
+    double pf_nll = 0.0;
+    engine.forward_tokens(pf_ids.data(), static_cast<int>(pf_ids.size()), pf_logits, &pf_nll, &hooks);
+    cascade::write_raw_file(io_dir + "/prefill__last_logits.bin", pf_logits.data(), pf_logits.size());
+    {
+        std::vector<float> h_conv(conv_elems), h_ssm(ssm_elems);
+        CUDA_CHECK(cudaMemcpy(h_conv.data(), engine.state().d_conv_state[0], conv_elems * sizeof(float), cudaMemcpyDeviceToHost));
+        CUDA_CHECK(cudaMemcpy(h_ssm.data(), engine.state().d_ssm_state[0], ssm_elems * sizeof(float), cudaMemcpyDeviceToHost));
+        cascade::write_raw_file(io_dir + "/prefill__layer_00_mamba_conv_state.bin", h_conv.data(), h_conv.size());
+        cascade::write_raw_file(io_dir + "/prefill__layer_00_mamba_ssm_state_true.bin", h_ssm.data(), h_ssm.size());
+
+        const int l5_slot = cfg.layer_type_slot[5];
+        auto k5 = download_kv_slice(engine.state().d_k_cache[l5_slot], cfg.num_key_value_heads, static_cast<int>(pf_ids.size()), engine.state().max_seq_len(), cfg.head_dim);
+        auto v5 = download_kv_slice(engine.state().d_v_cache[l5_slot], cfg.num_key_value_heads, static_cast<int>(pf_ids.size()), engine.state().max_seq_len(), cfg.head_dim);
+        cascade::write_raw_file(io_dir + "/prefill__layer_05_attn_k_cache.bin", k5.data(), k5.size());
+        cascade::write_raw_file(io_dir + "/prefill__layer_05_attn_v_cache.bin", v5.data(), v5.size());
+    }
+
+    int32_t tok0 = 0;
+    for (int i = 1; i < cfg.vocab_size; ++i) if (pf_logits[i] > pf_logits[tok0]) tok0 = i;
+    std::printf("[4f] Prefill done: next_tok=%d, prompt_mean_nll=%.6f, prompt_ppl=%.6f\n",
+                tok0, pf_nll, std::exp(pf_nll));
+
+    // Cached Decode1 (feeding our own greedy argmax tok0!)
+    cur_tag = "decode1";
+    std::vector<float> d1_logits;
+    engine.forward_tokens(&tok0, 1, d1_logits, nullptr, &hooks);
+    cascade::write_raw_file(io_dir + "/decode1__last_logits.bin", d1_logits.data(), d1_logits.size());
+    {
+        std::vector<float> h_conv(conv_elems), h_ssm(ssm_elems);
+        CUDA_CHECK(cudaMemcpy(h_conv.data(), engine.state().d_conv_state[0], conv_elems * sizeof(float), cudaMemcpyDeviceToHost));
+        CUDA_CHECK(cudaMemcpy(h_ssm.data(), engine.state().d_ssm_state[0], ssm_elems * sizeof(float), cudaMemcpyDeviceToHost));
+        cascade::write_raw_file(io_dir + "/decode1__layer_00_mamba_conv_state.bin", h_conv.data(), h_conv.size());
+        cascade::write_raw_file(io_dir + "/decode1__layer_00_mamba_ssm_state.bin", h_ssm.data(), h_ssm.size());
+    }
+    int32_t tok1 = 0;
+    for (int i = 1; i < cfg.vocab_size; ++i) if (d1_logits[i] > d1_logits[tok1]) tok1 = i;
+    std::printf("[4f] Decode1 done: next_tok=%d\n", tok1);
+
+    // Save scalar stats for Python check
+    double stats[4] = {static_cast<double>(tok0), static_cast<double>(tok1), pf_nll, std::exp(pf_nll)};
+    cascade::write_raw_file(io_dir + "/summary_stats.bin", stats, 4);
+    return 0;
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -483,6 +599,9 @@ int main(int argc, char** argv) {
         if (argc >= 4 && std::strcmp(argv[1], "--test-mamba") == 0) {
             return run_test_mamba(argv[2], argv[3]);
         }
+        if (argc >= 4 && std::strcmp(argv[1], "--test-full52") == 0) {
+            return run_test_full52(argv[2], argv[3]);
+        }
         std::printf("cascade_engine (Cascade-Mabel Phase 2 sm_86 correctness skeleton)\n");
         std::printf("Usage:\n");
         std::printf("  %s --self-test-empty\n", argv[0]);
@@ -491,6 +610,7 @@ int main(int argc, char** argv) {
         std::printf("  %s --test-moe <model_dir> <io_dir>\n", argv[0]);
         std::printf("  %s --test-non-mamba <model_dir> <io_dir>\n", argv[0]);
         std::printf("  %s --test-mamba <model_dir> <io_dir>\n", argv[0]);
+        std::printf("  %s --test-full52 <model_dir> <io_dir>\n", argv[0]);
         return 0;
     } catch (const std::exception& e) {
         std::fprintf(stderr, "FATAL: %s\n", e.what());

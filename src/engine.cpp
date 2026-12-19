@@ -1,8 +1,10 @@
 #include "engine.h"
 #include "kernels.h"
 
+#include <algorithm>
 #include <cmath>
 #include <stdexcept>
+#include <utility>
 
 namespace cascade {
 
@@ -33,8 +35,11 @@ void CascadeEngine::init(const ModelWeights& weights, int max_seq_len, int max_c
     };
 
     alloc(&d_token_ids_, static_cast<size_t>(max_chunk_tokens_));
+    alloc(&d_hidden_a_, static_cast<size_t>(max_chunk_tokens_) * H);
+    alloc(&d_hidden_b_, static_cast<size_t>(max_chunk_tokens_) * H);
     alloc(&d_norm_buf_, static_cast<size_t>(max_chunk_tokens_) * H);
     alloc(&d_mixer_out_, static_cast<size_t>(max_chunk_tokens_) * H);
+    alloc(&d_logits_slice_, static_cast<size_t>(32) * cfg.vocab_size);
     alloc(&d_q_, static_cast<size_t>(max_chunk_tokens_) * q_dim);
     alloc(&d_k_, static_cast<size_t>(max_chunk_tokens_) * kv_dim);
     alloc(&d_v_, static_cast<size_t>(max_chunk_tokens_) * kv_dim);
@@ -72,8 +77,11 @@ void CascadeEngine::release() {
         if (p) { cudaFree(p); p = nullptr; }
     };
     free_ptr(d_token_ids_);
+    free_ptr(d_hidden_a_);
+    free_ptr(d_hidden_b_);
     free_ptr(d_norm_buf_);
     free_ptr(d_mixer_out_);
+    free_ptr(d_logits_slice_);
     free_ptr(d_q_);
     free_ptr(d_k_);
     free_ptr(d_v_);
@@ -305,6 +313,107 @@ void CascadeEngine::forward_lm_head(const bf16_t* d_x_in, int T, bool last_only,
         } else {
             kernels::linear_bf16_to_f32(cublas_, norm_dst, weights_->d_lm_head, d_logits_out, T, cfg.vocab_size, cfg.hidden_size);
         }
+    }
+}
+
+void CascadeEngine::forward_tokens(const int32_t* h_token_ids, int T,
+                                   std::vector<float>& h_last_logits_out,
+                                   double* out_mean_nll,
+                                   const ForwardHooks* hooks) {
+    if (T <= 0) {
+        throw std::runtime_error("forward_tokens: T must be positive");
+    }
+    const auto& cfg = weights_->config();
+    const int H = cfg.hidden_size;
+    const int V = cfg.vocab_size;
+
+    double nll_sum = 0.0;
+    int nll_count = 0;
+    std::vector<float> h_slice;
+    if (out_mean_nll != nullptr && T > 1) {
+        h_slice.resize(static_cast<size_t>(32) * V);
+    }
+
+    for (int offset = 0; offset < T; offset += max_chunk_tokens_) {
+        const int cT = std::min(max_chunk_tokens_, T - offset);
+        const bool is_last_chunk = (offset + cT == T);
+
+        bf16_t* d_cur = d_hidden_a_;
+        bf16_t* d_nxt = d_hidden_b_;
+
+        forward_embeddings(h_token_ids + offset, cT, d_cur);
+        if (hooks && hooks->on_embeddings) {
+            hooks->on_embeddings(d_cur, cT);
+        }
+
+        for (int lidx = 0; lidx < cfg.num_hidden_layers; ++lidx) {
+            const LayerType lt = cfg.layer_types[lidx];
+            if (lt == LayerType::Mamba2) {
+                forward_mamba_layer(lidx, d_cur, cT, d_nxt);
+                if (hooks && hooks->on_layer_out) {
+                    hooks->on_layer_out(lidx, d_nxt, cT, nullptr);
+                }
+            } else if (lt == LayerType::Attention) {
+                forward_attention_layer(lidx, d_cur, cT, d_nxt);
+                if (hooks && hooks->on_layer_out) {
+                    hooks->on_layer_out(lidx, d_nxt, cT, nullptr);
+                }
+            } else {
+                MoeDebugOut dbg;
+                const bool want_dbg = (hooks && hooks->on_layer_out && hooks->capture_moe_debug_for_layer[lidx]);
+                forward_moe_layer(lidx, d_cur, cT, d_nxt, want_dbg ? &dbg : nullptr);
+                if (hooks && hooks->on_layer_out) {
+                    hooks->on_layer_out(lidx, d_nxt, cT, want_dbg ? &dbg : nullptr);
+                }
+            }
+            std::swap(d_cur, d_nxt);
+        }
+
+        // Final RMSNorm over chunk tokens
+        kernels::rms_norm_bf16(d_cur, weights_->d_norm_f, d_norm_buf_, cT, H, cfg.rms_norm_eps);
+        if (hooks && hooks->on_norm_f) {
+            hooks->on_norm_f(d_norm_buf_, cT);
+        }
+
+        // Compute prompt NLL over shift positions [offset .. min(offset+cT, T-1)) in 32-token slices
+        if (out_mean_nll != nullptr && T > 1) {
+            const int n_nll_in_chunk = is_last_chunk ? (cT - 1) : cT;
+            for (int s0 = 0; s0 < n_nll_in_chunk; s0 += 32) {
+                const int sT = std::min(32, n_nll_in_chunk - s0);
+                const bf16_t* x_sub = d_norm_buf_ + static_cast<int64_t>(s0) * H;
+                kernels::linear_bf16_to_f32(cublas_, x_sub, weights_->d_lm_head, d_logits_slice_, sT, V, H);
+                CUDA_CHECK(cudaMemcpy(h_slice.data(), d_logits_slice_,
+                                      static_cast<size_t>(sT) * V * sizeof(float), cudaMemcpyDeviceToHost));
+                for (int r = 0; r < sT; ++r) {
+                    const float* row = h_slice.data() + static_cast<size_t>(r) * V;
+                    const int target = h_token_ids[offset + s0 + r + 1];
+                    float max_v = row[0];
+                    for (int v = 1; v < V; ++v) {
+                        if (row[v] > max_v) max_v = row[v];
+                    }
+                    double sum_exp = 0.0;
+                    for (int v = 0; v < V; ++v) {
+                        sum_exp += std::exp(static_cast<double>(row[v] - max_v));
+                    }
+                    const double log_z = static_cast<double>(max_v) + std::log(sum_exp);
+                    nll_sum += log_z - static_cast<double>(row[target]);
+                    ++nll_count;
+                }
+            }
+        }
+
+        // Last token logits
+        if (is_last_chunk) {
+            const bf16_t* last_row = d_norm_buf_ + static_cast<int64_t>(cT - 1) * H;
+            kernels::linear_bf16_to_f32(cublas_, last_row, weights_->d_lm_head, d_logits_slice_, 1, V, H);
+            h_last_logits_out.resize(V);
+            CUDA_CHECK(cudaMemcpy(h_last_logits_out.data(), d_logits_slice_,
+                                  static_cast<size_t>(V) * sizeof(float), cudaMemcpyDeviceToHost));
+        }
+    }
+
+    if (out_mean_nll != nullptr) {
+        *out_mean_nll = (nll_count > 0) ? (nll_sum / static_cast<double>(nll_count)) : 0.0;
     }
 }
 

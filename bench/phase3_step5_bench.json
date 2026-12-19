@@ -1,0 +1,977 @@
+{
+  "updated_at": "2026-12-19T20:06:02.327385+00:00",
+  "runs": {
+    "4k_gpu_only": {
+      "ctx": 4096,
+      "prompt_tokens": 3835,
+      "gen_tokens": 256,
+      "decode_steps": 255,
+      "cache_slots": 735,
+      "cache_mib": 3934.12,
+      "cpu_share": 0,
+      "cpu_threads": 8,
+      "use_cuda_graphs": true,
+      "pin_emb": true,
+      "seed_cache": false,
+      "seeded_slots": 0,
+      "load_s": 21.1753,
+      "prefill_s": 5.44578,
+      "prefill_tps": 704.215,
+      "decode_s": 5.56015,
+      "decode_tps": 45.862,
+      "ms_per_tok": 21.8045,
+      "core_mib": 2410.38,
+      "state_mib": 72.1562,
+      "ws_mib": 277.412,
+      "free_vram_mib": 498.438,
+      "pinned_ram_gib": 16.0448,
+      "hit_rate_pct": 54.9133,
+      "lookups": 35190,
+      "hits": 19324,
+      "gpu_misses": 15866,
+      "cpu_misses": 0,
+      "evictions": 1081,
+      "pcie_mb_per_tok": 349.21,
+      "profile_ms_per_tok": {
+        "embed": 0,
+        "mamba": 0,
+        "attn": 0,
+        "moe_router": 0,
+        "moe_shared": 0,
+        "moe_routed_gpu": 0,
+        "moe_cpu_wait": 0,
+        "moe_combine": 0,
+        "lm_head": 0,
+        "total_wall": 21.8045
+      },
+      "label": "4k_gpu_only",
+      "cmd": "./build/cascade_engine --bench models/cascade3_iq4nl_qcore.c3k /tmp/opencode/phase3_bench_prompts/prompt_4k.bin --ctx 4096 --gen 256 --chunk 1024 --cpu-share 0.00 --out /tmp/opencode/phase3_step5_raw/4k_gpu_only.json",
+      "wall_s": 33.77,
+      "baseline_gpu_mib": 346,
+      "peak_gpu_total_mib": 7356,
+      "peak_proc_vram_mib": 6972,
+      "peak_ram_gib": 18.44,
+      "gpu_before": {
+        "timestamp": "2026-12-19T19:23:55.040323+00:00",
+        "gpu": "NVIDIA GeForce RTX 3070",
+        "vram_total_mib": 8192,
+        "vram_used_mib": 346,
+        "vram_free_mib": 7509,
+        "gpu_util_pct": 0,
+        "compute_apps": [
+          {
+            "pid": 3326,
+            "process": "/usr/bin/kwin_wayland",
+            "vram_mib": 47
+          }
+        ]
+      },
+      "gpu_after": {
+        "timestamp": "2026-12-19T19:24:28.837491+00:00",
+        "gpu": "NVIDIA GeForce RTX 3070",
+        "vram_total_mib": 8192,
+        "vram_used_mib": 346,
+        "vram_free_mib": 7509,
+        "gpu_util_pct": 0,
+        "compute_apps": [
+          {
+            "pid": 3326,
+            "process": "/usr/bin/kwin_wayland",
+            "vram_mib": 47
+          }
+        ]
+      }
+    },
+    "4k_cpu75": {
+      "ctx": 4096,
+      "prompt_tokens": 3835,
+      "gen_tokens": 256,
+      "decode_steps": 255,
+      "cache_slots": 741,
+      "cache_mib": 3966.23,
+      "cpu_share": 0.75,
+      "cpu_threads": 8,
+      "use_cuda_graphs": true,
+      "pin_emb": true,
+      "seed_cache": false,
+      "seeded_slots": 0,
+      "load_s": 21.4711,
+      "prefill_s": 5.4478,
+      "prefill_tps": 703.954,
+      "decode_s": 3.42293,
+      "decode_tps": 74.4976,
+      "ms_per_tok": 13.4233,
+      "core_mib": 2410.38,
+      "state_mib": 72.1562,
+      "ws_mib": 245.297,
+      "free_vram_mib": 500.438,
+      "pinned_ram_gib": 16.0448,
+      "hit_rate_pct": 61.5516,
+      "lookups": 35190,
+      "hits": 21660,
+      "gpu_misses": 3383,
+      "cpu_misses": 10147,
+      "evictions": 2642,
+      "pcie_mb_per_tok": 74.7973,
+      "profile_ms_per_tok": {
+        "embed": 0,
+        "mamba": 0,
+        "attn": 0,
+        "moe_router": 0,
+        "moe_shared": 0,
+        "moe_routed_gpu": 0,
+        "moe_cpu_wait": 0,
+        "moe_combine": 0,
+        "lm_head": 0,
+        "total_wall": 13.4232
+      },
+      "label": "4k_cpu75",
+      "cmd": "./build/cascade_engine --bench models/cascade3_iq4nl_qcore.c3k /tmp/opencode/phase3_bench_prompts/prompt_4k.bin --ctx 4096 --gen 256 --chunk 1024 --cpu-share 0.75 --out /tmp/opencode/phase3_step5_raw/4k_cpu75.json",
+      "wall_s": 31.97,
+      "baseline_gpu_mib": 346,
+      "peak_gpu_total_mib": 7354,
+      "peak_proc_vram_mib": 6970,
+      "peak_ram_gib": 17.54,
+      "gpu_before": {
+        "timestamp": "2026-12-19T19:24:28.858708+00:00",
+        "gpu": "NVIDIA GeForce RTX 3070",
+        "vram_total_mib": 8192,
+        "vram_used_mib": 346,
+        "vram_free_mib": 7509,
+        "gpu_util_pct": 0,
+        "compute_apps": [
+          {
+            "pid": 3326,
+            "process": "/usr/bin/kwin_wayland",
+            "vram_mib": 47
+          }
+        ]
+      },
+      "gpu_after": {
+        "timestamp": "2026-12-19T19:25:00.852107+00:00",
+        "gpu": "NVIDIA GeForce RTX 3070",
+        "vram_total_mib": 8192,
+        "vram_used_mib": 346,
+        "vram_free_mib": 7509,
+        "gpu_util_pct": 0,
+        "compute_apps": [
+          {
+            "pid": 3326,
+            "process": "/usr/bin/kwin_wayland",
+            "vram_mib": 47
+          }
+        ]
+      }
+    },
+    "4k_cpu85": {
+      "ctx": 4096,
+      "prompt_tokens": 3835,
+      "gen_tokens": 256,
+      "decode_steps": 255,
+      "cache_slots": 741,
+      "cache_mib": 3966.23,
+      "cpu_share": 0.85,
+      "cpu_threads": 8,
+      "use_cuda_graphs": true,
+      "pin_emb": true,
+      "seed_cache": false,
+      "seeded_slots": 0,
+      "load_s": 21.1944,
+      "prefill_s": 5.45267,
+      "prefill_tps": 703.325,
+      "decode_s": 3.41078,
+      "decode_tps": 74.763,
+      "ms_per_tok": 13.3756,
+      "core_mib": 2410.38,
+      "state_mib": 72.1562,
+      "ws_mib": 245.297,
+      "free_vram_mib": 500.438,
+      "pinned_ram_gib": 16.0448,
+      "hit_rate_pct": 61.6226,
+      "lookups": 35190,
+      "hits": 21685,
+      "gpu_misses": 2026,
+      "cpu_misses": 11479,
+      "evictions": 1285,
+      "pcie_mb_per_tok": 44.9579,
+      "profile_ms_per_tok": {
+        "embed": 0,
+        "mamba": 0,
+        "attn": 0,
+        "moe_router": 0,
+        "moe_shared": 0,
+        "moe_routed_gpu": 0,
+        "moe_cpu_wait": 0,
+        "moe_combine": 0,
+        "lm_head": 0,
+        "total_wall": 13.3755
+      },
+      "label": "4k_cpu85",
+      "cmd": "./build/cascade_engine --bench models/cascade3_iq4nl_qcore.c3k /tmp/opencode/phase3_bench_prompts/prompt_4k.bin --ctx 4096 --gen 256 --chunk 1024 --cpu-share 0.85 --out /tmp/opencode/phase3_step5_raw/4k_cpu85.json",
+      "wall_s": 31.6,
+      "baseline_gpu_mib": 346,
+      "peak_gpu_total_mib": 7354,
+      "peak_proc_vram_mib": 6970,
+      "peak_ram_gib": 18.13,
+      "gpu_before": {
+        "timestamp": "2026-12-19T19:25:00.873322+00:00",
+        "gpu": "NVIDIA GeForce RTX 3070",
+        "vram_total_mib": 8192,
+        "vram_used_mib": 346,
+        "vram_free_mib": 7509,
+        "gpu_util_pct": 0,
+        "compute_apps": [
+          {
+            "pid": 3326,
+            "process": "/usr/bin/kwin_wayland",
+            "vram_mib": 47
+          }
+        ]
+      },
+      "gpu_after": {
+        "timestamp": "2026-12-19T19:25:32.493824+00:00",
+        "gpu": "NVIDIA GeForce RTX 3070",
+        "vram_total_mib": 8192,
+        "vram_used_mib": 346,
+        "vram_free_mib": 7509,
+        "gpu_util_pct": 0,
+        "compute_apps": [
+          {
+            "pid": 3326,
+            "process": "/usr/bin/kwin_wayland",
+            "vram_mib": 47
+          }
+        ]
+      }
+    },
+    "4k_cpu85_profile": {
+      "ctx": 4096,
+      "prompt_tokens": 3835,
+      "gen_tokens": 256,
+      "decode_steps": 255,
+      "cache_slots": 741,
+      "cache_mib": 3966.23,
+      "cpu_share": 0.85,
+      "cpu_threads": 8,
+      "use_cuda_graphs": true,
+      "pin_emb": true,
+      "seed_cache": false,
+      "seeded_slots": 0,
+      "load_s": 21.3926,
+      "prefill_s": 5.45144,
+      "prefill_tps": 703.483,
+      "decode_s": 3.5908,
+      "decode_tps": 71.0148,
+      "ms_per_tok": 14.0816,
+      "core_mib": 2410.38,
+      "state_mib": 72.1562,
+      "ws_mib": 245.297,
+      "free_vram_mib": 500.438,
+      "pinned_ram_gib": 16.0448,
+      "hit_rate_pct": 61.6226,
+      "lookups": 35190,
+      "hits": 21685,
+      "gpu_misses": 2026,
+      "cpu_misses": 11479,
+      "evictions": 1285,
+      "pcie_mb_per_tok": 44.9579,
+      "profile_ms_per_tok": {
+        "embed": 0.007295,
+        "mamba": 5.06663,
+        "attn": 0.730462,
+        "moe_router": 0.490268,
+        "moe_shared": 1.31732,
+        "moe_routed_gpu": 3.00461,
+        "moe_cpu_wait": 3.40177,
+        "moe_combine": 0.133941,
+        "lm_head": 1.05122,
+        "total_wall": 14.0815
+      },
+      "label": "4k_cpu85_profile",
+      "cmd": "./build/cascade_engine --bench models/cascade3_iq4nl_qcore.c3k /tmp/opencode/phase3_bench_prompts/prompt_4k.bin --ctx 4096 --gen 256 --chunk 1024 --cpu-share 0.85 --profile --out /tmp/opencode/phase3_step5_raw/4k_cpu85_profile.json",
+      "wall_s": 31.94,
+      "baseline_gpu_mib": 346,
+      "peak_gpu_total_mib": 7354,
+      "peak_proc_vram_mib": 6970,
+      "peak_ram_gib": 17.52,
+      "gpu_before": {
+        "timestamp": "2026-12-19T19:25:32.515311+00:00",
+        "gpu": "NVIDIA GeForce RTX 3070",
+        "vram_total_mib": 8192,
+        "vram_used_mib": 346,
+        "vram_free_mib": 7509,
+        "gpu_util_pct": 0,
+        "compute_apps": [
+          {
+            "pid": 3326,
+            "process": "/usr/bin/kwin_wayland",
+            "vram_mib": 47
+          }
+        ]
+      },
+      "gpu_after": {
+        "timestamp": "2026-12-19T19:26:04.474922+00:00",
+        "gpu": "NVIDIA GeForce RTX 3070",
+        "vram_total_mib": 8192,
+        "vram_used_mib": 346,
+        "vram_free_mib": 7509,
+        "gpu_util_pct": 0,
+        "compute_apps": [
+          {
+            "pid": 3326,
+            "process": "/usr/bin/kwin_wayland",
+            "vram_mib": 47
+          }
+        ]
+      }
+    },
+    "32k_gpu_only": {
+      "ctx": 32768,
+      "prompt_tokens": 32251,
+      "gen_tokens": 256,
+      "decode_steps": 255,
+      "cache_slots": 704,
+      "cache_mib": 3768.19,
+      "cpu_share": 0,
+      "cpu_threads": 8,
+      "use_cuda_graphs": true,
+      "pin_emb": true,
+      "seed_cache": false,
+      "seeded_slots": 0,
+      "load_s": 21.1836,
+      "prefill_s": 60.5437,
+      "prefill_tps": 532.69,
+      "decode_s": 6.24997,
+      "decode_tps": 40.8002,
+      "ms_per_tok": 24.5097,
+      "core_mib": 2410.38,
+      "state_mib": 240.156,
+      "ws_mib": 277.412,
+      "free_vram_mib": 496.438,
+      "pinned_ram_gib": 16.0448,
+      "hit_rate_pct": 49.1446,
+      "lookups": 35190,
+      "hits": 17294,
+      "gpu_misses": 17896,
+      "cpu_misses": 0,
+      "evictions": 1479,
+      "pcie_mb_per_tok": 393.891,
+      "profile_ms_per_tok": {
+        "embed": 0,
+        "mamba": 0,
+        "attn": 0,
+        "moe_router": 0,
+        "moe_shared": 0,
+        "moe_routed_gpu": 0,
+        "moe_cpu_wait": 0,
+        "moe_combine": 0,
+        "lm_head": 0,
+        "total_wall": 24.5096
+      },
+      "label": "32k_gpu_only",
+      "cmd": "./build/cascade_engine --bench models/cascade3_iq4nl_qcore.c3k /tmp/opencode/phase3_bench_prompts/prompt_32k.bin --ctx 32768 --gen 256 --chunk 1024 --cpu-share 0.00 --out /tmp/opencode/phase3_step5_raw/32k_gpu_only.json",
+      "wall_s": 89.44,
+      "baseline_gpu_mib": 346,
+      "peak_gpu_total_mib": 7358,
+      "peak_proc_vram_mib": 6974,
+      "peak_ram_gib": 18.44,
+      "gpu_before": {
+        "timestamp": "2026-12-19T19:26:29.812068+00:00",
+        "gpu": "NVIDIA GeForce RTX 3070",
+        "vram_total_mib": 8192,
+        "vram_used_mib": 346,
+        "vram_free_mib": 7509,
+        "gpu_util_pct": 0,
+        "compute_apps": [
+          {
+            "pid": 3326,
+            "process": "/usr/bin/kwin_wayland",
+            "vram_mib": 47
+          }
+        ]
+      },
+      "gpu_after": {
+        "timestamp": "2026-12-19T19:27:59.276269+00:00",
+        "gpu": "NVIDIA GeForce RTX 3070",
+        "vram_total_mib": 8192,
+        "vram_used_mib": 346,
+        "vram_free_mib": 7509,
+        "gpu_util_pct": 0,
+        "compute_apps": [
+          {
+            "pid": 3326,
+            "process": "/usr/bin/kwin_wayland",
+            "vram_mib": 47
+          }
+        ]
+      }
+    },
+    "32k_cpu75": {
+      "ctx": 32768,
+      "prompt_tokens": 32251,
+      "gen_tokens": 256,
+      "decode_steps": 255,
+      "cache_slots": 710,
+      "cache_mib": 3800.3,
+      "cpu_share": 0.75,
+      "cpu_threads": 8,
+      "use_cuda_graphs": true,
+      "pin_emb": true,
+      "seed_cache": false,
+      "seeded_slots": 0,
+      "load_s": 21.1485,
+      "prefill_s": 60.7706,
+      "prefill_tps": 530.701,
+      "decode_s": 3.88436,
+      "decode_tps": 65.6479,
+      "ms_per_tok": 15.2328,
+      "core_mib": 2410.38,
+      "state_mib": 240.156,
+      "ws_mib": 245.297,
+      "free_vram_mib": 498.438,
+      "pinned_ram_gib": 16.0448,
+      "hit_rate_pct": 51.7533,
+      "lookups": 35190,
+      "hits": 18212,
+      "gpu_misses": 4245,
+      "cpu_misses": 12733,
+      "evictions": 3535,
+      "pcie_mb_per_tok": 93.8244,
+      "profile_ms_per_tok": {
+        "embed": 0,
+        "mamba": 0,
+        "attn": 0,
+        "moe_router": 0,
+        "moe_shared": 0,
+        "moe_routed_gpu": 0,
+        "moe_cpu_wait": 0,
+        "moe_combine": 0,
+        "lm_head": 0,
+        "total_wall": 15.2327
+      },
+      "label": "32k_cpu75",
+      "cmd": "./build/cascade_engine --bench models/cascade3_iq4nl_qcore.c3k /tmp/opencode/phase3_bench_prompts/prompt_32k.bin --ctx 32768 --gen 256 --chunk 1024 --cpu-share 0.75 --out /tmp/opencode/phase3_step5_raw/32k_cpu75.json",
+      "wall_s": 87.29,
+      "baseline_gpu_mib": 346,
+      "peak_gpu_total_mib": 7356,
+      "peak_proc_vram_mib": 6972,
+      "peak_ram_gib": 18.44,
+      "gpu_before": {
+        "timestamp": "2026-12-19T19:27:59.298529+00:00",
+        "gpu": "NVIDIA GeForce RTX 3070",
+        "vram_total_mib": 8192,
+        "vram_used_mib": 346,
+        "vram_free_mib": 7509,
+        "gpu_util_pct": 5,
+        "compute_apps": [
+          {
+            "pid": 3326,
+            "process": "/usr/bin/kwin_wayland",
+            "vram_mib": 47
+          }
+        ]
+      },
+      "gpu_after": {
+        "timestamp": "2026-12-19T19:29:26.606998+00:00",
+        "gpu": "NVIDIA GeForce RTX 3070",
+        "vram_total_mib": 8192,
+        "vram_used_mib": 346,
+        "vram_free_mib": 7509,
+        "gpu_util_pct": 0,
+        "compute_apps": [
+          {
+            "pid": 3326,
+            "process": "/usr/bin/kwin_wayland",
+            "vram_mib": 47
+          }
+        ]
+      }
+    },
+    "32k_cpu85": {
+      "ctx": 32768,
+      "prompt_tokens": 32251,
+      "gen_tokens": 256,
+      "decode_steps": 255,
+      "cache_slots": 710,
+      "cache_mib": 3800.3,
+      "cpu_share": 0.85,
+      "cpu_threads": 8,
+      "use_cuda_graphs": true,
+      "pin_emb": true,
+      "seed_cache": false,
+      "seeded_slots": 0,
+      "load_s": 21.1587,
+      "prefill_s": 61.1224,
+      "prefill_tps": 527.647,
+      "decode_s": 3.90024,
+      "decode_tps": 65.3806,
+      "ms_per_tok": 15.2951,
+      "core_mib": 2410.38,
+      "state_mib": 240.156,
+      "ws_mib": 245.297,
+      "free_vram_mib": 498.438,
+      "pinned_ram_gib": 16.0448,
+      "hit_rate_pct": 50.7928,
+      "lookups": 35190,
+      "hits": 17874,
+      "gpu_misses": 2598,
+      "cpu_misses": 14718,
+      "evictions": 1888,
+      "pcie_mb_per_tok": 57.6159,
+      "profile_ms_per_tok": {
+        "embed": 0,
+        "mamba": 0,
+        "attn": 0,
+        "moe_router": 0,
+        "moe_shared": 0,
+        "moe_routed_gpu": 0,
+        "moe_cpu_wait": 0,
+        "moe_combine": 0,
+        "lm_head": 0,
+        "total_wall": 15.295
+      },
+      "label": "32k_cpu85",
+      "cmd": "./build/cascade_engine --bench models/cascade3_iq4nl_qcore.c3k /tmp/opencode/phase3_bench_prompts/prompt_32k.bin --ctx 32768 --gen 256 --chunk 1024 --cpu-share 0.85 --out /tmp/opencode/phase3_step5_raw/32k_cpu85.json",
+      "wall_s": 87.65,
+      "baseline_gpu_mib": 346,
+      "peak_gpu_total_mib": 7356,
+      "peak_proc_vram_mib": 6972,
+      "peak_ram_gib": 18.44,
+      "gpu_before": {
+        "timestamp": "2026-12-19T19:29:26.629284+00:00",
+        "gpu": "NVIDIA GeForce RTX 3070",
+        "vram_total_mib": 8192,
+        "vram_used_mib": 346,
+        "vram_free_mib": 7509,
+        "gpu_util_pct": 0,
+        "compute_apps": [
+          {
+            "pid": 3326,
+            "process": "/usr/bin/kwin_wayland",
+            "vram_mib": 47
+          }
+        ]
+      },
+      "gpu_after": {
+        "timestamp": "2026-12-19T19:30:54.298141+00:00",
+        "gpu": "NVIDIA GeForce RTX 3070",
+        "vram_total_mib": 8192,
+        "vram_used_mib": 347,
+        "vram_free_mib": 7508,
+        "gpu_util_pct": 0,
+        "compute_apps": [
+          {
+            "pid": 3326,
+            "process": "/usr/bin/kwin_wayland",
+            "vram_mib": 48
+          }
+        ]
+      }
+    },
+    "32k_cpu85_profile": {
+      "ctx": 32768,
+      "prompt_tokens": 32251,
+      "gen_tokens": 256,
+      "decode_steps": 255,
+      "cache_slots": 709,
+      "cache_mib": 3794.95,
+      "cpu_share": 0.85,
+      "cpu_threads": 8,
+      "use_cuda_graphs": true,
+      "pin_emb": true,
+      "seed_cache": false,
+      "seeded_slots": 0,
+      "load_s": 21.1025,
+      "prefill_s": 60.8868,
+      "prefill_tps": 529.688,
+      "decode_s": 4.07118,
+      "decode_tps": 62.6355,
+      "ms_per_tok": 15.9654,
+      "core_mib": 2410.38,
+      "state_mib": 240.156,
+      "ws_mib": 245.297,
+      "free_vram_mib": 503.688,
+      "pinned_ram_gib": 16.0448,
+      "hit_rate_pct": 50.8042,
+      "lookups": 35190,
+      "hits": 17878,
+      "gpu_misses": 2597,
+      "cpu_misses": 14715,
+      "evictions": 1888,
+      "pcie_mb_per_tok": 57.5938,
+      "profile_ms_per_tok": {
+        "embed": 0.00711379,
+        "mamba": 5.07891,
+        "attn": 1.82788,
+        "moe_router": 0.489684,
+        "moe_shared": 1.3231,
+        "moe_routed_gpu": 3.05606,
+        "moe_cpu_wait": 4.49958,
+        "moe_combine": 0.156336,
+        "lm_head": 1.05722,
+        "total_wall": 15.9653
+      },
+      "label": "32k_cpu85_profile",
+      "cmd": "./build/cascade_engine --bench models/cascade3_iq4nl_qcore.c3k /tmp/opencode/phase3_bench_prompts/prompt_32k.bin --ctx 32768 --gen 256 --chunk 1024 --cpu-share 0.85 --profile --out /tmp/opencode/phase3_step5_raw/32k_cpu85_profile.json",
+      "wall_s": 87.53,
+      "baseline_gpu_mib": 347,
+      "peak_gpu_total_mib": 7350,
+      "peak_proc_vram_mib": 6966,
+      "peak_ram_gib": 18.44,
+      "gpu_before": {
+        "timestamp": "2026-12-19T19:30:54.319424+00:00",
+        "gpu": "NVIDIA GeForce RTX 3070",
+        "vram_total_mib": 8192,
+        "vram_used_mib": 347,
+        "vram_free_mib": 7508,
+        "gpu_util_pct": 0,
+        "compute_apps": [
+          {
+            "pid": 3326,
+            "process": "/usr/bin/kwin_wayland",
+            "vram_mib": 48
+          }
+        ]
+      },
+      "gpu_after": {
+        "timestamp": "2026-12-19T19:32:21.867571+00:00",
+        "gpu": "NVIDIA GeForce RTX 3070",
+        "vram_total_mib": 8192,
+        "vram_used_mib": 347,
+        "vram_free_mib": 7508,
+        "gpu_util_pct": 0,
+        "compute_apps": [
+          {
+            "pid": 3326,
+            "process": "/usr/bin/kwin_wayland",
+            "vram_mib": 48
+          }
+        ]
+      }
+    },
+    "128k_gpu_only": {
+      "ctx": 131072,
+      "prompt_tokens": 130554,
+      "gen_tokens": 256,
+      "decode_steps": 255,
+      "cache_slots": 596,
+      "cache_mib": 3190.11,
+      "cpu_share": 0,
+      "cpu_threads": 8,
+      "use_cuda_graphs": true,
+      "pin_emb": true,
+      "seed_cache": false,
+      "seeded_slots": 0,
+      "load_s": 21.2611,
+      "prefill_s": 472.295,
+      "prefill_tps": 276.425,
+      "decode_s": 6.80438,
+      "decode_tps": 37.4759,
+      "ms_per_tok": 26.6838,
+      "core_mib": 2410.38,
+      "state_mib": 816.156,
+      "ws_mib": 277.412,
+      "free_vram_mib": 497.688,
+      "pinned_ram_gib": 16.0448,
+      "hit_rate_pct": 54.5013,
+      "lookups": 35190,
+      "hits": 19179,
+      "gpu_misses": 16011,
+      "cpu_misses": 0,
+      "evictions": 953,
+      "pcie_mb_per_tok": 352.402,
+      "profile_ms_per_tok": {
+        "embed": 0,
+        "mamba": 0,
+        "attn": 0,
+        "moe_router": 0,
+        "moe_shared": 0,
+        "moe_routed_gpu": 0,
+        "moe_cpu_wait": 0,
+        "moe_combine": 0,
+        "lm_head": 0,
+        "total_wall": 26.6838
+      },
+      "label": "128k_gpu_only",
+      "cmd": "./build/cascade_engine --bench models/cascade3_iq4nl_qcore.c3k /tmp/opencode/phase3_bench_prompts/prompt_128k.bin --ctx 131072 --gen 256 --chunk 1024 --cpu-share 0.00 --out /tmp/opencode/phase3_step5_raw/128k_gpu_only.json",
+      "wall_s": 501.82,
+      "baseline_gpu_mib": 347,
+      "peak_gpu_total_mib": 7524,
+      "peak_proc_vram_mib": 6972,
+      "peak_ram_gib": 18.44,
+      "gpu_before": {
+        "timestamp": "2026-12-19T19:32:41.128100+00:00",
+        "gpu": "NVIDIA GeForce RTX 3070",
+        "vram_total_mib": 8192,
+        "vram_used_mib": 347,
+        "vram_free_mib": 7508,
+        "gpu_util_pct": 0,
+        "compute_apps": [
+          {
+            "pid": 3326,
+            "process": "/usr/bin/kwin_wayland",
+            "vram_mib": 48
+          }
+        ]
+      },
+      "gpu_after": {
+        "timestamp": "2026-12-19T19:41:02.974696+00:00",
+        "gpu": "NVIDIA GeForce RTX 3070",
+        "vram_total_mib": 8192,
+        "vram_used_mib": 343,
+        "vram_free_mib": 7511,
+        "gpu_util_pct": 1,
+        "compute_apps": [
+          {
+            "pid": 3326,
+            "process": "/usr/bin/kwin_wayland",
+            "vram_mib": 46
+          }
+        ]
+      }
+    },
+    "128k_cpu75": {
+      "ctx": 131072,
+      "prompt_tokens": 130554,
+      "gen_tokens": 256,
+      "decode_steps": 255,
+      "cache_slots": 602,
+      "cache_mib": 3222.23,
+      "cpu_share": 0.75,
+      "cpu_threads": 8,
+      "use_cuda_graphs": true,
+      "pin_emb": true,
+      "seed_cache": false,
+      "seeded_slots": 0,
+      "load_s": 21.1178,
+      "prefill_s": 471.85,
+      "prefill_tps": 276.685,
+      "decode_s": 4.69672,
+      "decode_tps": 54.2932,
+      "ms_per_tok": 18.4185,
+      "core_mib": 2410.38,
+      "state_mib": 816.156,
+      "ws_mib": 245.297,
+      "free_vram_mib": 502.75,
+      "pinned_ram_gib": 16.0448,
+      "hit_rate_pct": 58.2864,
+      "lookups": 35190,
+      "hits": 20511,
+      "gpu_misses": 3670,
+      "cpu_misses": 11009,
+      "evictions": 3068,
+      "pcie_mb_per_tok": 81.1324,
+      "profile_ms_per_tok": {
+        "embed": 0,
+        "mamba": 0,
+        "attn": 0,
+        "moe_router": 0,
+        "moe_shared": 0,
+        "moe_routed_gpu": 0,
+        "moe_cpu_wait": 0,
+        "moe_combine": 0,
+        "lm_head": 0,
+        "total_wall": 18.4184
+      },
+      "label": "128k_cpu75",
+      "cmd": "./build/cascade_engine --bench models/cascade3_iq4nl_qcore.c3k /tmp/opencode/phase3_bench_prompts/prompt_128k.bin --ctx 131072 --gen 256 --chunk 1024 --cpu-share 0.75 --out /tmp/opencode/phase3_step5_raw/128k_cpu75.json",
+      "wall_s": 499.13,
+      "baseline_gpu_mib": 343,
+      "peak_gpu_total_mib": 7351,
+      "peak_proc_vram_mib": 6970,
+      "peak_ram_gib": 18.44,
+      "gpu_before": {
+        "timestamp": "2026-12-19T19:41:02.996787+00:00",
+        "gpu": "NVIDIA GeForce RTX 3070",
+        "vram_total_mib": 8192,
+        "vram_used_mib": 343,
+        "vram_free_mib": 7511,
+        "gpu_util_pct": 1,
+        "compute_apps": [
+          {
+            "pid": 3326,
+            "process": "/usr/bin/kwin_wayland",
+            "vram_mib": 46
+          }
+        ]
+      },
+      "gpu_after": {
+        "timestamp": "2026-12-19T19:49:22.151043+00:00",
+        "gpu": "NVIDIA GeForce RTX 3070",
+        "vram_total_mib": 8192,
+        "vram_used_mib": 343,
+        "vram_free_mib": 7511,
+        "gpu_util_pct": 0,
+        "compute_apps": [
+          {
+            "pid": 3326,
+            "process": "/usr/bin/kwin_wayland",
+            "vram_mib": 46
+          }
+        ]
+      }
+    },
+    "128k_cpu85": {
+      "ctx": 131072,
+      "prompt_tokens": 130554,
+      "gen_tokens": 256,
+      "decode_steps": 255,
+      "cache_slots": 602,
+      "cache_mib": 3222.23,
+      "cpu_share": 0.85,
+      "cpu_threads": 8,
+      "use_cuda_graphs": true,
+      "pin_emb": true,
+      "seed_cache": false,
+      "seeded_slots": 0,
+      "load_s": 21.1001,
+      "prefill_s": 472.588,
+      "prefill_tps": 276.253,
+      "decode_s": 4.76121,
+      "decode_tps": 53.5579,
+      "ms_per_tok": 18.6714,
+      "core_mib": 2410.38,
+      "state_mib": 816.156,
+      "ws_mib": 245.297,
+      "free_vram_mib": 502.75,
+      "pinned_ram_gib": 16.0448,
+      "hit_rate_pct": 54.9503,
+      "lookups": 35190,
+      "hits": 19337,
+      "gpu_misses": 2378,
+      "cpu_misses": 13475,
+      "evictions": 1776,
+      "pcie_mb_per_tok": 52.7475,
+      "profile_ms_per_tok": {
+        "embed": 0,
+        "mamba": 0,
+        "attn": 0,
+        "moe_router": 0,
+        "moe_shared": 0,
+        "moe_routed_gpu": 0,
+        "moe_cpu_wait": 0,
+        "moe_combine": 0,
+        "lm_head": 0,
+        "total_wall": 18.6713
+      },
+      "label": "128k_cpu85",
+      "cmd": "./build/cascade_engine --bench models/cascade3_iq4nl_qcore.c3k /tmp/opencode/phase3_bench_prompts/prompt_128k.bin --ctx 131072 --gen 256 --chunk 1024 --cpu-share 0.85 --out /tmp/opencode/phase3_step5_raw/128k_cpu85.json",
+      "wall_s": 499.97,
+      "baseline_gpu_mib": 343,
+      "peak_gpu_total_mib": 7351,
+      "peak_proc_vram_mib": 6970,
+      "peak_ram_gib": 18.45,
+      "gpu_before": {
+        "timestamp": "2026-12-19T19:49:22.172733+00:00",
+        "gpu": "NVIDIA GeForce RTX 3070",
+        "vram_total_mib": 8192,
+        "vram_used_mib": 343,
+        "vram_free_mib": 7511,
+        "gpu_util_pct": 0,
+        "compute_apps": [
+          {
+            "pid": 3326,
+            "process": "/usr/bin/kwin_wayland",
+            "vram_mib": 46
+          }
+        ]
+      },
+      "gpu_after": {
+        "timestamp": "2026-12-19T19:57:42.167870+00:00",
+        "gpu": "NVIDIA GeForce RTX 3070",
+        "vram_total_mib": 8192,
+        "vram_used_mib": 343,
+        "vram_free_mib": 7511,
+        "gpu_util_pct": 0,
+        "compute_apps": [
+          {
+            "pid": 3326,
+            "process": "/usr/bin/kwin_wayland",
+            "vram_mib": 46
+          }
+        ]
+      }
+    },
+    "128k_cpu85_profile": {
+      "ctx": 131072,
+      "prompt_tokens": 130554,
+      "gen_tokens": 256,
+      "decode_steps": 255,
+      "cache_slots": 602,
+      "cache_mib": 3222.23,
+      "cpu_share": 0.85,
+      "cpu_threads": 8,
+      "use_cuda_graphs": true,
+      "pin_emb": true,
+      "seed_cache": false,
+      "seeded_slots": 0,
+      "load_s": 21.0195,
+      "prefill_s": 472.682,
+      "prefill_tps": 276.198,
+      "decode_s": 4.93668,
+      "decode_tps": 51.6541,
+      "ms_per_tok": 19.3595,
+      "core_mib": 2410.38,
+      "state_mib": 816.156,
+      "ws_mib": 245.297,
+      "free_vram_mib": 502.75,
+      "pinned_ram_gib": 16.0448,
+      "hit_rate_pct": 54.9503,
+      "lookups": 35190,
+      "hits": 19337,
+      "gpu_misses": 2378,
+      "cpu_misses": 13475,
+      "evictions": 1776,
+      "pcie_mb_per_tok": 52.7475,
+      "profile_ms_per_tok": {
+        "embed": 0.00701591,
+        "mamba": 5.00169,
+        "attn": 5.57895,
+        "moe_router": 0.493317,
+        "moe_shared": 1.33,
+        "moe_routed_gpu": 3.01369,
+        "moe_cpu_wait": 4.13186,
+        "moe_combine": 0.148827,
+        "lm_head": 1.0393,
+        "total_wall": 19.3595
+      },
+      "label": "128k_cpu85_profile",
+      "cmd": "./build/cascade_engine --bench models/cascade3_iq4nl_qcore.c3k /tmp/opencode/phase3_bench_prompts/prompt_128k.bin --ctx 131072 --gen 256 --chunk 1024 --cpu-share 0.85 --profile --out /tmp/opencode/phase3_step5_raw/128k_cpu85_profile.json",
+      "wall_s": 500.12,
+      "baseline_gpu_mib": 343,
+      "peak_gpu_total_mib": 7351,
+      "peak_proc_vram_mib": 6970,
+      "peak_ram_gib": 18.44,
+      "gpu_before": {
+        "timestamp": "2026-12-19T19:57:42.189857+00:00",
+        "gpu": "NVIDIA GeForce RTX 3070",
+        "vram_total_mib": 8192,
+        "vram_used_mib": 343,
+        "vram_free_mib": 7511,
+        "gpu_util_pct": 0,
+        "compute_apps": [
+          {
+            "pid": 3326,
+            "process": "/usr/bin/kwin_wayland",
+            "vram_mib": 46
+          }
+        ]
+      },
+      "gpu_after": {
+        "timestamp": "2026-12-19T20:06:02.327358+00:00",
+        "gpu": "NVIDIA GeForce RTX 3070",
+        "vram_total_mib": 8192,
+        "vram_used_mib": 343,
+        "vram_free_mib": 7511,
+        "gpu_util_pct": 0,
+        "compute_apps": [
+          {
+            "pid": 3326,
+            "process": "/usr/bin/kwin_wayland",
+            "vram_mib": 46
+          }
+        ]
+      }
+    }
+  }
+}

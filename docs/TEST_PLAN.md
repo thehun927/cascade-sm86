@@ -47,7 +47,7 @@ Estimates below are arithmetic from the config, to be replaced by measured value
 | **VRAM total** | **≈ 6.2–7.0 GB of 8 GB** | | Leaves desktop headroom; tests run with mabel-voice stopped (GPU contention rule) |
 | **RAM total** | ~16 GB experts + core staging, well inside 61 GiB | | NVMe holds the container; RAM is the working set (NInfer rule: NVMe only, serialized) |
 
-**Context targets:** default 32k, supported 128k, stretch 1M (INT8 KV + vision-free text only). Marketing context is not a gate; measured context is.
+**Context targets (amended 2026-12-19, Attila's directive — 128k+ is a first-class requirement, not a stretch):** default **128k**, supported 256k, stretch 1M (INT8 KV + vision-free text only). Gate 0 already verified VRAM closure at 128k (6.246 GiB, only ~35 MB above the 32k figure — the hybrid topology makes long context nearly free until KV dominates). For the 1M tier, evaluate asymmetric k8v4-style KV (K INT8 / V INT4, per Basalt-Ada) which cuts KV to ~2.3 KB/token. Marketing context is not a gate; measured context is.
 
 ## 4. Engine spec (v1)
 
@@ -74,7 +74,7 @@ Each phase ends at a gate. A failed gate stops the plan; it does not get argued 
 
 ### Phase 1 — Stock baseline on KING (the number we have to beat)
 - Convert Cascade-3 to GGUF with llama.cpp's `convert_hf_to_gguf.py` (`nemotron_h_moe`), watching for the §2 differences (EOS, scaling factor, pattern). Produce Q4_K_M and IQ4_XS builds.
-- Run stock llama.cpp CUDA on KING: measure decode tok/s, prefill tok/s, VRAM/RAM, at ctx 4k / 32k / 128k, best offload settings found by sweep.
+- Run stock llama.cpp CUDA on KING: measure decode tok/s, prefill tok/s, VRAM/RAM, at ctx 4k / 32k / 128k / 256k, best offload settings found by sweep. The 128k row is the headline comparison, per the amended context targets.
 - **Gate 1:** llama.cpp either (a) runs correctly → its numbers and outputs become the baseline + correctness oracle, or (b) fails/mis-converts → that failure is itself the finding, and Phase 2's correctness bar is the Phase 0 golden set alone. Either way the result is recorded before engine work starts.
 
 ### Phase 2 — Correctness skeleton
@@ -90,7 +90,7 @@ Each phase ends at a gate. A failed gate stops the plan; it does not get argued 
 ### Phase 4 — Usability & evaluation
 - HTTP server on 18081 (loopback), chat template + reasoning parser verified against the model card's examples.
 - Spot evals (our own runs, labelled as such): a handful of SWE/terminal tasks in the style of the vendor table (DeepSWE / Terminal-Bench formats) vs the vendor-claimed 55.4 / 85.3 — not a replication claim, a smoke check that the quantised engine didn't break the model.
-- Long-context probe: needle retrieval at 32k and 128k.
+- Long-context probe: needle retrieval at 32k, 128k, and 256k. Needle failure at 128k is a Phase 4 defect, not a footnote — 128k is the default tier.
 - **Gate 4:** evals within a few points of the Phase 1 baseline build's own scores on the same tasks (engine vs engine, not engine vs NVIDIA's H100 numbers).
 
 ## 6. Known risks, stated up front

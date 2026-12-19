@@ -1,4 +1,4 @@
-# cascade-sm86
+# Cascade-Mabel
 
 A custom CUDA inference engine for **NVIDIA Nemotron-Labs-Cascade-3-30B-A3B**,
 built for exactly one machine: KING.

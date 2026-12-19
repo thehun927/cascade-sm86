@@ -1,0 +1,309 @@
+{
+  "schema_version": 1,
+  "purpose": "Frozen Phase 2 BF16 sm_86 engine baseline for Phase 3 IQ4 quantization regression testing (Carbon camouflage rule).",
+  "frozen_at": "2026-12-19T15:32:24.553595+00:00",
+  "git_branch": "phase2-correctness-skeleton",
+  "engine_commit": "7a7ff159f2d231a78b733cdf3b2b97fab49caf3d",
+  "binary_path": "build/cascade_engine",
+  "binary_sha256": "77bb94d8f7bd883dc225cbb8349e01ec47f51f033fa6f17dec25770386771646",
+  "source_sha256": {
+    "CMakeLists.txt": "a623f824200a7e72130bf94f8b38e9517e98975c71e33624e25a0d82d7ec0dcf",
+    "kernels/attention.cu": "573f0ac67bfd8bb7c79258ae660571729cb3caa78f7044dc03cf51d0a43262f5",
+    "kernels/kernels.h": "fce685eb4e4036e23f13a4129331d2860d1b22ea7c723cfd4b2ff0eaae4b38e4",
+    "kernels/linear.cu": "60fb8bcbd959da03697e6ed84116a3a01a855d128504147701a67771e45fe0c9",
+    "kernels/mamba2.cu": "daccc87ee8c55bcf82009119d5fe3a8f84022fa531896a6188edde7b397dd61d",
+    "kernels/moe.cu": "b5d964ec8dbf74ea36d095a4c6c20f75b472fb99a2d1c530a61f1cef1a43823b",
+    "kernels/rmsnorm.cu": "a4debd4bf8f2ec4f9483554a2889a644c4ddfa22c8c2afc229484008a73ac856",
+    "src/common.h": "1d532f909f5d35150dd3ffe974257ae6138c1b754aac60c4f25c7adfe66c87ad",
+    "src/engine.cpp": "bc8ef787097a6ddb7c2fa4765b77a01c336a9153b90037eb194f5e913889432d",
+    "src/engine.h": "a7a5c463e0b0a85ff9bda0339821662c2a1877f04b1be5adecfdf3a06d9e6e51",
+    "src/json_min.cpp": "1627ec80bcbba4fa1f53bd386c6baf0b5b83e26be92bca45d4adfb73c0c0a0f0",
+    "src/json_min.h": "71caffb065f5aee2bc7a0a90b96b1732ac522b7fd2f1b38507767e65f7ada491",
+    "src/main.cpp": "a5e0432f5f8c45a13a072b07d7b2ebddd545fc595de26705d14715a8cd1a706c",
+    "src/model_config.cpp": "d6de84581f7d7e1eacdf24e90c67405ecb66b1735bcc91cb11bb8e957995f9a4",
+    "src/model_config.h": "db00a8caa5ca06722f8c00ccbd19e2ebe295252b871eb2f3c6884406527cb6d1",
+    "src/runtime_state.cpp": "0217dc3b0d9823afb3c5bdc3f31a592b098042cf9f3f182b0d0b17d342a4501b",
+    "src/runtime_state.h": "3025a1d1a8da851c1d87d31a065181455c8ab5d5186e198b39e4fd300a4aaf07",
+    "src/safetensors_loader.cpp": "435b50cbd788f272030c4094e83420de60489583dce906f5e5ad911f581a8882",
+    "src/safetensors_loader.h": "b0fe1b0d3bbfacebae01eeb41f659d49ee56d5f47055160f4ac85b9e8d67324e"
+  },
+  "model": {
+    "model_id": "nvidia/Nemotron-Labs-Cascade-3-30B-A3B",
+    "model_revision": "69f8b672dd1512d2c3025183798d2276ef400c52",
+    "weight_source": "models/Nemotron-Labs-Cascade-3-30B-A3B (HF safetensors, 13 shards, 6,243 tensors, BF16 + F32 router bias)"
+  },
+  "build_and_precision": {
+    "cuda_arch": "sm_86",
+    "cuda_toolkit": "13.5.79",
+    "compiler": "g++ 16.2.1",
+    "cublas_math_mode": "CUBLAS_PEDANTIC_MATH | CUBLAS_MATH_DISALLOW_REDUCED_PRECISION_REDUCTION (CUBLAS_COMPUTE_32F_PEDANTIC)",
+    "residual_stream": "BF16",
+    "rmsnorm": "FP32 variance and weight multiply -> BF16",
+    "attention": "NoPE GQA (32Q/2KV, head_dim=128), BF16 KV cache, FP32 online softmax",
+    "moe": "FP32 router linear + sigmoid + F32 e_score_correction_bias top-6, unbiased norm (sum+1e-20), scale 2.5, HF-exact BF16 index_add_ ascending expert-ID 0..127, shared relu2 scale 1.0",
+    "mamba2": "BF16 conv1d+SiLU and dt softplus boundaries, FP32 selective scan and FP32 SSM state [64,64,128], FP32 gated group RMSNorm (norm_before_gate=False)",
+    "lm_head": "BF16 weights -> FP32 logits"
+  },
+  "generation_settings": {
+    "decoding": "strict greedy argmax",
+    "max_seq_len": 10240,
+    "max_chunk_tokens": 512,
+    "eos_token_ids": [
+      11,
+      2
+    ],
+    "primary_eos_token_id": 11,
+    "prompts_file": "tests/golden_prompts.json"
+  },
+  "gpu_state": {
+    "gate2_ar_run_start": {
+      "gpu": "NVIDIA GeForce RTX 3070, 8192 MiB, 247 MiB, 7608 MiB, 0 %",
+      "compute_apps": [
+        "3326, /usr/bin/kwin_wayland, 38 MiB"
+      ]
+    },
+    "gate2_ar_run_end": {
+      "gpu": "NVIDIA GeForce RTX 3070, 8192 MiB, 211 MiB, 7644 MiB, 0 %",
+      "compute_apps": [
+        "3326, /usr/bin/kwin_wayland, 36 MiB"
+      ]
+    },
+    "tf_4165_run": {
+      "gpu": "NVIDIA GeForce RTX 3070, 8192 MiB, 211 MiB, 7644 MiB, 0 %",
+      "compute_apps": [
+        "3326, /usr/bin/kwin_wayland, 36 MiB"
+      ]
+    },
+    "freeze_time": {
+      "gpu": "NVIDIA GeForce RTX 3070, 8192 MiB, 211 MiB, 7644 MiB, 0 %",
+      "compute_apps": [
+        "3326, /usr/bin/kwin_wayland, 36 MiB"
+      ]
+    }
+  },
+  "verified_gate2_amended_metrics": {
+    "gate2_ruling": "PASS (amended criteria C1''/C2''/C3'', Attila-approved 2026-12-19)",
+    "c1_tf_match_vs_cpu": "4108/4165 (98.6315%)",
+    "c1_direct_tf_agree_vs_pt_cuda_rpr_off": "4096/4165 (98.3433%)",
+    "c1_unexplained_high_gap_mismatches": 0,
+    "c2_step0_top5_cos_min": 0.99933139,
+    "c2_tf_4165_top5_cos_mean": 0.99990243,
+    "c2_tf_4165_top5_cos_p01": 0.9992632,
+    "c3_corpus_bf16_ppl": 35.070062,
+    "c3_corpus_ppl_delta_vs_cpu_pct": 0.128214,
+    "c3_corpus_ppl_delta_vs_pt_cuda_rpr_off_pct": 0.0997
+  },
+  "baseline_summary": {
+    "num_prompts": 20,
+    "total_ar_generated_tokens": 4072,
+    "ar_stop_eos_11": 15,
+    "ar_stop_eos_2": 0,
+    "ar_stop_max_new_tokens": 5,
+    "ppl_prompt_count": 18,
+    "corpus_bf16_ppl": 35.070062,
+    "total_tf_steps": 4165,
+    "total_baseline_bytes": 1304306
+  },
+  "files": [
+    {
+      "id": "raw_01_micro",
+      "path": "tests/bf16_baseline/raw_01_micro.json",
+      "bytes": 35478,
+      "sha256": "ff1e4d02df58d9524a8b31ab3bee8d690ea4db3cbad09c1150b4e23d4c9f2f34",
+      "ar_generated_tokens": 83,
+      "prompt_ppl": 76.408076,
+      "tf_steps": 115,
+      "tf_matches_vs_cpu": 112
+    },
+    {
+      "id": "raw_02_code_cont",
+      "path": "tests/bf16_baseline/raw_02_code_cont.json",
+      "bytes": 79704,
+      "sha256": "febeb87bbb4839284238cffc03a401dff2ae1d25a25c70aeac6bf2d8b03d61e1",
+      "ar_generated_tokens": 279,
+      "prompt_ppl": 2.421218,
+      "tf_steps": 304,
+      "tf_matches_vs_cpu": 303
+    },
+    {
+      "id": "raw_03_mamba_multichunk",
+      "path": "tests/bf16_baseline/raw_03_mamba_multichunk.json",
+      "bytes": 138690,
+      "sha256": "ae7277494f885c5f20540f6121ff764f599ea8513f8d1b7a8fe9501b667e95ae",
+      "ar_generated_tokens": 512,
+      "prompt_ppl": 24.036168,
+      "tf_steps": 512,
+      "tf_matches_vs_cpu": 499
+    },
+    {
+      "id": "chat_01_instruct_short",
+      "path": "tests/bf16_baseline/chat_01_instruct_short.json",
+      "bytes": 24680,
+      "sha256": "959a1d4f225598a53947b68042d6ba2f96333003b2761d9f0a23abf38f146b02",
+      "ar_generated_tokens": 65,
+      "prompt_ppl": 113.018194,
+      "tf_steps": 63,
+      "tf_matches_vs_cpu": 59
+    },
+    {
+      "id": "chat_02_think_logic",
+      "path": "tests/bf16_baseline/chat_02_think_logic.json",
+      "bytes": 134868,
+      "sha256": "6e749415a10d3cc7a5020e49e515e6a6c1e1402d49ba193094a57bc9ef4ab130",
+      "ar_generated_tokens": 512,
+      "prompt_ppl": 25.859111,
+      "tf_steps": 512,
+      "tf_matches_vs_cpu": 501
+    },
+    {
+      "id": "chat_03_multiturn_instruct",
+      "path": "tests/bf16_baseline/chat_03_multiturn_instruct.json",
+      "bytes": 14582,
+      "sha256": "7c6589a3822e13ebc09b61f27b122d3e7bb4b45aa6e470ea9515346d94c6de23",
+      "ar_generated_tokens": 28,
+      "prompt_ppl": 32.19622,
+      "tf_steps": 28,
+      "tf_matches_vs_cpu": 28
+    },
+    {
+      "id": "chat_04_json_structured",
+      "path": "tests/bf16_baseline/chat_04_json_structured.json",
+      "bytes": 15858,
+      "sha256": "9437b3b14a18ac1a2939d2eeeffcbdd67d0f6c22e66a5cccdf5dae3fdc2754b0",
+      "ar_generated_tokens": 33,
+      "prompt_ppl": 45.214028,
+      "tf_steps": 33,
+      "tf_matches_vs_cpu": 33
+    },
+    {
+      "id": "chat_05_tool_call",
+      "path": "tests/bf16_baseline/chat_05_tool_call.json",
+      "bytes": 23489,
+      "sha256": "007d9c28908cb9c31abf4321bc52b5af716570b6197acaf93cdcd41550eadeeb",
+      "ar_generated_tokens": 52,
+      "prompt_ppl": 100.000356,
+      "tf_steps": 52,
+      "tf_matches_vs_cpu": 52
+    },
+    {
+      "id": "code_01_python_bugfix",
+      "path": "tests/bf16_baseline/code_01_python_bugfix.json",
+      "bytes": 79063,
+      "sha256": "8d4fcbb578c9b181bae64d012038b46187a93b2d887436a086a9a44c5182325a",
+      "ar_generated_tokens": 292,
+      "prompt_ppl": 20.10878,
+      "tf_steps": 289,
+      "tf_matches_vs_cpu": 285
+    },
+    {
+      "id": "code_02_cuda_sm86",
+      "path": "tests/bf16_baseline/code_02_cuda_sm86.json",
+      "bytes": 24755,
+      "sha256": "d531566f6842acf8dfffe5066c1b05a2c180df46bd35740713992f7493ae8080",
+      "ar_generated_tokens": 71,
+      "prompt_ppl": 59.265437,
+      "tf_steps": 71,
+      "tf_matches_vs_cpu": 71
+    },
+    {
+      "id": "code_03_git_diff",
+      "path": "tests/bf16_baseline/code_03_git_diff.json",
+      "bytes": 40107,
+      "sha256": "ce3a59b6988606ebee0580a4865652c8556d1ac88a3a23483a9e35d1fa4fc972",
+      "ar_generated_tokens": 134,
+      "prompt_ppl": 9.777011,
+      "tf_steps": 134,
+      "tf_matches_vs_cpu": 134
+    },
+    {
+      "id": "code_04_think_algo",
+      "path": "tests/bf16_baseline/code_04_think_algo.json",
+      "bytes": 133665,
+      "sha256": "663777316f2049c26d9a6b668dd07f33d4e0f20351ac55091c91dda50b6d23e4",
+      "ar_generated_tokens": 512,
+      "prompt_ppl": 74.414962,
+      "tf_steps": 512,
+      "tf_matches_vs_cpu": 504
+    },
+    {
+      "id": "term_01_systemd_debug",
+      "path": "tests/bf16_baseline/term_01_systemd_debug.json",
+      "bytes": 49199,
+      "sha256": "9cd90a34de8260369ec386354f12523b9938e216761b5ececdecffd7021b7eb2",
+      "ar_generated_tokens": 123,
+      "prompt_ppl": 69.089703,
+      "tf_steps": 166,
+      "tf_matches_vs_cpu": 161
+    },
+    {
+      "id": "term_02_bash_pipeline",
+      "path": "tests/bf16_baseline/term_02_bash_pipeline.json",
+      "bytes": 17930,
+      "sha256": "9c08c90d1cd60c2119e2d778aa1052aa3bd48cebe493528b456cc3b9890029f2",
+      "ar_generated_tokens": 43,
+      "prompt_ppl": 70.044478,
+      "tf_steps": 41,
+      "tf_matches_vs_cpu": 40
+    },
+    {
+      "id": "term_03_git_recovery",
+      "path": "tests/bf16_baseline/term_03_git_recovery.json",
+      "bytes": 71785,
+      "sha256": "c36d9a80aa2e497ac2ca183b01eb6692df5e8a934a948d0dfc79f2c0bf4aed33",
+      "ar_generated_tokens": 256,
+      "prompt_ppl": 52.3719,
+      "tf_steps": 256,
+      "tf_matches_vs_cpu": 250
+    },
+    {
+      "id": "state_01_registers",
+      "path": "tests/bf16_baseline/state_01_registers.json",
+      "bytes": 111388,
+      "sha256": "12be76f1a672f392420d09270e3e7bc17312ca49d1b6e8d52477fa147f6bac1f",
+      "ar_generated_tokens": 437,
+      "prompt_ppl": 5.963811,
+      "tf_steps": 437,
+      "tf_matches_vs_cpu": 437
+    },
+    {
+      "id": "state_02_arithmetic_think",
+      "path": "tests/bf16_baseline/state_02_arithmetic_think.json",
+      "bytes": 129255,
+      "sha256": "35877ebee6171b399ce69c58fd3e1598308157eae3af2bca8def8bf4af975d36",
+      "ar_generated_tokens": 512,
+      "prompt_ppl": 53.318097,
+      "tf_steps": 512,
+      "tf_matches_vs_cpu": 511
+    },
+    {
+      "id": "state_03_kv_mutations",
+      "path": "tests/bf16_baseline/state_03_kv_mutations.json",
+      "bytes": 16993,
+      "sha256": "b2b1468e50430424a381877a219bd5e8705aca492512bd024cfc3c77c072cbe9",
+      "ar_generated_tokens": 38,
+      "prompt_ppl": 31.066638,
+      "tf_steps": 38,
+      "tf_matches_vs_cpu": 38
+    },
+    {
+      "id": "long_01_needle_2k",
+      "path": "tests/bf16_baseline/long_01_needle_2k.json",
+      "bytes": 39943,
+      "sha256": "1ce580b0c178d127426f722043e1c0c82bb0d7b6740ac6fce5dfec2ea33d2383",
+      "ar_generated_tokens": 31,
+      "prompt_ppl": null,
+      "tf_steps": 31,
+      "tf_matches_vs_cpu": 31
+    },
+    {
+      "id": "long_02_needle_8k",
+      "path": "tests/bf16_baseline/long_02_needle_8k.json",
+      "bytes": 122874,
+      "sha256": "89f8a0bfd0e3014d5f82d61337a8a7d6628c4e5c33207dbecdf4a775e7f04c12",
+      "ar_generated_tokens": 59,
+      "prompt_ppl": null,
+      "tf_steps": 59,
+      "tf_matches_vs_cpu": 59
+    }
+  ]
+}

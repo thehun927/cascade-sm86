@@ -1,0 +1,639 @@
+{
+  "generated_at": "2026-12-19T09:05:46.488084+00:00",
+  "model_dir": "models/Nemotron-Labs-Cascade-3-30B-A3B",
+  "gate0_verdict": "PASS",
+  "checks": {
+    "index_total_params_matches_shards": true,
+    "index_total_size_matches_shards": true,
+    "layer_pattern_matches_config": true,
+    "layer_counts_match_spec": true,
+    "no_unknown_tensors": true,
+    "no_mtp_tensors": true,
+    "config_deltas_verified": true,
+    "core_fits_8gb_vram_with_headroom": true,
+    "32k_with_hot_cache_fits_gate3_cap": true,
+    "128k_with_hot_cache_fits_gate3_cap": true,
+    "experts_a1_fits_61gib_ram": true
+  },
+  "config_audit": {
+    "architectures": [
+      "NemotronHForCausalLM"
+    ],
+    "model_type": "nemotron_h",
+    "hybrid_override_pattern": "MEMEM*EMEMEM*EMEMEM*EMEMEM*EMEMEM*EMEMEMEM*EMEMEMEME",
+    "derived_pattern": "MEMEM*EMEMEM*EMEMEM*EMEMEM*EMEMEM*EMEMEMEM*EMEMEMEME",
+    "layer_counts": {
+      "mamba": 23,
+      "moe": 23,
+      "attention": 6,
+      "total": 52
+    },
+    "hidden_size": 2688,
+    "moe_intermediate_size": 1856,
+    "moe_shared_expert_intermediate_size": 3712,
+    "n_routed_experts": 128,
+    "num_experts_per_tok": 6,
+    "routed_scaling_factor": 2.5,
+    "norm_topk_prob": true,
+    "mlp_hidden_act": "relu2",
+    "vocab_size": 131072,
+    "tie_word_embeddings": false,
+    "max_position_embeddings": 1048576,
+    "bos_token_id": 1,
+    "eos_token_id_config": 11,
+    "eos_token_id_generation_config": [
+      2,
+      11
+    ],
+    "pad_token_id": 0,
+    "config_dtype_field": "float32",
+    "config_torch_dtype_field": "bfloat16",
+    "attention_positional_encoding": "NoPE (no RoPE applied despite leftover rope_theta/partial_rotary_factor fields in config.json)",
+    "mtp_tensors_found": []
+  },
+  "checkpoint_totals": {
+    "num_shards": 13,
+    "num_tensors": 6243,
+    "total_elements": 31577940288,
+    "buffer_elements_e_score_correction_bias": 2944,
+    "total_params": 31577937344,
+    "total_tensor_bytes": 63155886464,
+    "total_file_bytes": 63156689416,
+    "index_metadata": {
+      "total_parameters": 31577937344,
+      "total_size": 63155886464
+    },
+    "non_bf16_tensor_count": 23,
+    "non_bf16_dtypes": {
+      "F32": 23
+    },
+    "gate_weight_dtypes": {
+      "BF16": 23
+    }
+  },
+  "buckets": {
+    "core": {
+      "tensors": 355,
+      "params": 2203132224,
+      "bytes": 4406270336,
+      "dtypes": {
+        "BF16": 332,
+        "F32": 23
+      }
+    },
+    "routed_experts": {
+      "tensors": 5888,
+      "params": 29374808064,
+      "bytes": 58749616128,
+      "dtypes": {
+        "BF16": 5888
+      }
+    },
+    "other": {
+      "tensors": 0,
+      "params": 0,
+      "bytes": 0,
+      "dtypes": {}
+    }
+  },
+  "component_groups": {
+    "attention": {
+      "tensors": 24,
+      "params": 140378112,
+      "bytes": 280756224,
+      "dtypes": {
+        "BF16": 24
+      },
+      "shapes": {
+        "[256, 2688]": 12,
+        "[2688, 4096]": 6,
+        "[4096, 2688]": 6
+      }
+    },
+    "embeddings": {
+      "tensors": 1,
+      "params": 352321536,
+      "bytes": 704643072,
+      "dtypes": {
+        "BF16": 1
+      },
+      "shapes": {
+        "[131072, 2688]": 1
+      }
+    },
+    "final_norm": {
+      "tensors": 1,
+      "params": 2688,
+      "bytes": 5376,
+      "dtypes": {
+        "BF16": 1
+      },
+      "shapes": {
+        "[2688]": 1
+      }
+    },
+    "layer_norms_*": {
+      "tensors": 6,
+      "params": 16128,
+      "bytes": 32256,
+      "dtypes": {
+        "BF16": 6
+      },
+      "shapes": {
+        "[2688]": 6
+      }
+    },
+    "layer_norms_E": {
+      "tensors": 23,
+      "params": 61824,
+      "bytes": 123648,
+      "dtypes": {
+        "BF16": 23
+      },
+      "shapes": {
+        "[2688]": 23
+      }
+    },
+    "layer_norms_M": {
+      "tensors": 23,
+      "params": 61824,
+      "bytes": 123648,
+      "dtypes": {
+        "BF16": 23
+      },
+      "shapes": {
+        "[2688]": 23
+      }
+    },
+    "lm_head": {
+      "tensors": 1,
+      "params": 352321536,
+      "bytes": 704643072,
+      "dtypes": {
+        "BF16": 1
+      },
+      "shapes": {
+        "[131072, 2688]": 1
+      }
+    },
+    "mamba_mixers": {
+      "tensors": 184,
+      "params": 891070784,
+      "bytes": 1782141568,
+      "dtypes": {
+        "BF16": 184
+      },
+      "shapes": {
+        "[64]": 69,
+        "[6144]": 23,
+        "[6144, 1, 4]": 23,
+        "[10304, 2688]": 23,
+        "[4096]": 23,
+        "[2688, 4096]": 23
+      }
+    },
+    "moe_routers": {
+      "tensors": 46,
+      "params": 7916416,
+      "bytes": 15838720,
+      "dtypes": {
+        "F32": 23,
+        "BF16": 23
+      },
+      "shapes": {
+        "[128]": 23,
+        "[128, 2688]": 23
+      }
+    },
+    "routed_experts": {
+      "tensors": 5888,
+      "params": 29374808064,
+      "bytes": 58749616128,
+      "dtypes": {
+        "BF16": 5888
+      },
+      "shapes": {
+        "[2688, 1856]": 2944,
+        "[1856, 2688]": 2944
+      }
+    },
+    "shared_experts": {
+      "tensors": 46,
+      "params": 458981376,
+      "bytes": 917962752,
+      "dtypes": {
+        "BF16": 46
+      },
+      "shapes": {
+        "[2688, 3712]": 23,
+        "[3712, 2688]": 23
+      }
+    }
+  },
+  "non_bf16_tensors": [
+    {
+      "name": "backbone.layers.1.mixer.gate.e_score_correction_bias",
+      "dtype": "F32",
+      "shape": [
+        128
+      ],
+      "bytes": 512
+    },
+    {
+      "name": "backbone.layers.10.mixer.gate.e_score_correction_bias",
+      "dtype": "F32",
+      "shape": [
+        128
+      ],
+      "bytes": 512
+    },
+    {
+      "name": "backbone.layers.13.mixer.gate.e_score_correction_bias",
+      "dtype": "F32",
+      "shape": [
+        128
+      ],
+      "bytes": 512
+    },
+    {
+      "name": "backbone.layers.15.mixer.gate.e_score_correction_bias",
+      "dtype": "F32",
+      "shape": [
+        128
+      ],
+      "bytes": 512
+    },
+    {
+      "name": "backbone.layers.17.mixer.gate.e_score_correction_bias",
+      "dtype": "F32",
+      "shape": [
+        128
+      ],
+      "bytes": 512
+    },
+    {
+      "name": "backbone.layers.20.mixer.gate.e_score_correction_bias",
+      "dtype": "F32",
+      "shape": [
+        128
+      ],
+      "bytes": 512
+    },
+    {
+      "name": "backbone.layers.22.mixer.gate.e_score_correction_bias",
+      "dtype": "F32",
+      "shape": [
+        128
+      ],
+      "bytes": 512
+    },
+    {
+      "name": "backbone.layers.24.mixer.gate.e_score_correction_bias",
+      "dtype": "F32",
+      "shape": [
+        128
+      ],
+      "bytes": 512
+    },
+    {
+      "name": "backbone.layers.27.mixer.gate.e_score_correction_bias",
+      "dtype": "F32",
+      "shape": [
+        128
+      ],
+      "bytes": 512
+    },
+    {
+      "name": "backbone.layers.29.mixer.gate.e_score_correction_bias",
+      "dtype": "F32",
+      "shape": [
+        128
+      ],
+      "bytes": 512
+    },
+    {
+      "name": "backbone.layers.3.mixer.gate.e_score_correction_bias",
+      "dtype": "F32",
+      "shape": [
+        128
+      ],
+      "bytes": 512
+    },
+    {
+      "name": "backbone.layers.31.mixer.gate.e_score_correction_bias",
+      "dtype": "F32",
+      "shape": [
+        128
+      ],
+      "bytes": 512
+    },
+    {
+      "name": "backbone.layers.34.mixer.gate.e_score_correction_bias",
+      "dtype": "F32",
+      "shape": [
+        128
+      ],
+      "bytes": 512
+    },
+    {
+      "name": "backbone.layers.36.mixer.gate.e_score_correction_bias",
+      "dtype": "F32",
+      "shape": [
+        128
+      ],
+      "bytes": 512
+    },
+    {
+      "name": "backbone.layers.38.mixer.gate.e_score_correction_bias",
+      "dtype": "F32",
+      "shape": [
+        128
+      ],
+      "bytes": 512
+    },
+    {
+      "name": "backbone.layers.40.mixer.gate.e_score_correction_bias",
+      "dtype": "F32",
+      "shape": [
+        128
+      ],
+      "bytes": 512
+    },
+    {
+      "name": "backbone.layers.43.mixer.gate.e_score_correction_bias",
+      "dtype": "F32",
+      "shape": [
+        128
+      ],
+      "bytes": 512
+    },
+    {
+      "name": "backbone.layers.45.mixer.gate.e_score_correction_bias",
+      "dtype": "F32",
+      "shape": [
+        128
+      ],
+      "bytes": 512
+    },
+    {
+      "name": "backbone.layers.47.mixer.gate.e_score_correction_bias",
+      "dtype": "F32",
+      "shape": [
+        128
+      ],
+      "bytes": 512
+    },
+    {
+      "name": "backbone.layers.49.mixer.gate.e_score_correction_bias",
+      "dtype": "F32",
+      "shape": [
+        128
+      ],
+      "bytes": 512
+    },
+    {
+      "name": "backbone.layers.51.mixer.gate.e_score_correction_bias",
+      "dtype": "F32",
+      "shape": [
+        128
+      ],
+      "bytes": 512
+    },
+    {
+      "name": "backbone.layers.6.mixer.gate.e_score_correction_bias",
+      "dtype": "F32",
+      "shape": [
+        128
+      ],
+      "bytes": 512
+    },
+    {
+      "name": "backbone.layers.8.mixer.gate.e_score_correction_bias",
+      "dtype": "F32",
+      "shape": [
+        128
+      ],
+      "bytes": 512
+    }
+  ],
+  "quant_alignment_audit": {
+    "hidden_size": 2688,
+    "hidden_size_mod_32": 0,
+    "hidden_size_mod_64": 0,
+    "hidden_size_mod_256": 128,
+    "moe_intermediate_size": 1856,
+    "moe_intermediate_size_mod_32": 0,
+    "moe_intermediate_size_mod_64": 0,
+    "moe_intermediate_size_mod_256": 64,
+    "expert_shapes": {
+      "2688x1856": 2944,
+      "1856x2688": 2944
+    },
+    "formats": {
+      "IQ4_NL_32": {
+        "block_size": 32,
+        "block_bytes": 18,
+        "bpw": 4.5,
+        "note": "32-wide non-linear 4-bit (A1 base case, exact fit for K=2688 & K=1856)",
+        "total_bytes": 16523329536,
+        "total_gib": 15.3885498046875,
+        "total_gb": 16.523329536,
+        "effective_bpw": 4.5
+      },
+      "Q4_0_32": {
+        "block_size": 32,
+        "block_bytes": 18,
+        "bpw": 4.5,
+        "note": "32-wide linear 4-bit (same byte footprint as IQ4_NL)",
+        "total_bytes": 16523329536,
+        "total_gib": 15.3885498046875,
+        "total_gb": 16.523329536,
+        "effective_bpw": 4.5
+      },
+      "Q5_0_32": {
+        "block_size": 32,
+        "block_bytes": 22,
+        "bpw": 5.5,
+        "note": "32-wide 5-bit fallback reference",
+        "total_bytes": 20195180544,
+        "total_gib": 18.8082275390625,
+        "total_gb": 20.195180544,
+        "effective_bpw": 5.5
+      },
+      "IQ4_XS_256_padded": {
+        "block_size": 256,
+        "block_bytes": 136,
+        "bpw": 4.25,
+        "note": "256-wide superblock with K padded up to multiple of 256 (2688->2816, 1856->2048)",
+        "total_bytes": 16784097280,
+        "total_gib": 15.63140869140625,
+        "total_gb": 16.78409728,
+        "effective_bpw": 4.571018062397373
+      },
+      "Q4_K_256_padded": {
+        "block_size": 256,
+        "block_bytes": 144,
+        "bpw": 4.5,
+        "note": "256-wide Q4_K with K padded up to multiple of 256",
+        "total_bytes": 17771397120,
+        "total_gib": 16.5509033203125,
+        "total_gb": 17.77139712,
+        "effective_bpw": 4.8399014778325125
+      }
+    },
+    "a1_base_case": {
+      "format": "IQ4_NL_32",
+      "up_proj_bytes_per_expert": 2806272,
+      "down_proj_bytes_per_expert": 2806272,
+      "total_bytes_per_expert": 5612544,
+      "active_experts_per_token": 138,
+      "pcie_bytes_per_token_0pct_cache": 774531072,
+      "pcie_bytes_per_token_50pct_cache": 387265536,
+      "pcie_bytes_per_token_70pct_cache": 232359321,
+      "hot_cache_experts_in_1_25_gib": 239,
+      "hot_cache_pct_of_2944_experts": 8.11820652173913
+    }
+  },
+  "memory_closure": {
+    "core_native_bytes": 4406270336,
+    "router_fp32_extra_bytes": 15826944,
+    "core_vram_bytes": 4422097280,
+    "ssm_state_bytes_fp32": 48234496,
+    "conv_state_bytes_bf16": 1130496,
+    "conv_state_bytes_fp32": 2260992,
+    "mamba_state_total_bytes": 50495488,
+    "kv_bytes_per_tok_bf16": 6144,
+    "kv_bytes_per_tok_int8_raw": 3072,
+    "kv_bytes_per_tok_int8_with_scales": 3120,
+    "kv_budget": {
+      "4k": {
+        "tokens": 4096,
+        "bf16_bytes": 25165824,
+        "int8_raw_bytes": 12582912,
+        "int8_with_scales_bytes": 12779520
+      },
+      "32k": {
+        "tokens": 32768,
+        "bf16_bytes": 201326592,
+        "int8_raw_bytes": 100663296,
+        "int8_with_scales_bytes": 102236160
+      },
+      "128k": {
+        "tokens": 131072,
+        "bf16_bytes": 805306368,
+        "int8_raw_bytes": 402653184,
+        "int8_with_scales_bytes": 408944640
+      },
+      "1M": {
+        "tokens": 1048576,
+        "bf16_bytes": 6442450944,
+        "int8_raw_bytes": 3221225472,
+        "int8_with_scales_bytes": 3271557120
+      }
+    },
+    "workspace_est_bytes": 751619276,
+    "hot_cache_default_bytes": 1342177280,
+    "vram_32k_base_bytes": 5326448204,
+    "vram_32k_with_cache_bytes": 6668625484,
+    "vram_128k_with_cache_bytes": 6706898508,
+    "vram_1m_no_cache_bytes": 8495769164,
+    "vram_hw_bytes": 8589934592,
+    "vram_gate3_cap_bytes": 8053063680,
+    "experts_ram_a1_bytes": 16523329536,
+    "ram_working_set_a1_bytes": 17597071360,
+    "ram_hw_bytes": 65498251264
+  },
+  "shards": [
+    {
+      "shard": "model-00001-of-00013.safetensors",
+      "file_bytes": 4991204576,
+      "header_bytes": 55520,
+      "data_bytes": 4991149056,
+      "num_tensors": 434
+    },
+    {
+      "shard": "model-00002-of-00013.safetensors",
+      "file_bytes": 4992601048,
+      "header_bytes": 64472,
+      "data_bytes": 4992536576,
+      "num_tensors": 505
+    },
+    {
+      "shard": "model-00003-of-00013.safetensors",
+      "file_bytes": 4992601392,
+      "header_bytes": 64816,
+      "data_bytes": 4992536576,
+      "num_tensors": 505
+    },
+    {
+      "shard": "model-00004-of-00013.safetensors",
+      "file_bytes": 4995692832,
+      "header_bytes": 65056,
+      "data_bytes": 4995627776,
+      "num_tensors": 505
+    },
+    {
+      "shard": "model-00005-of-00013.safetensors",
+      "file_bytes": 4980545560,
+      "header_bytes": 64792,
+      "data_bytes": 4980480768,
+      "num_tensors": 503
+    },
+    {
+      "shard": "model-00006-of-00013.safetensors",
+      "file_bytes": 4999409840,
+      "header_bytes": 65072,
+      "data_bytes": 4999344768,
+      "num_tensors": 504
+    },
+    {
+      "shard": "model-00007-of-00013.safetensors",
+      "file_bytes": 4992601520,
+      "header_bytes": 64944,
+      "data_bytes": 4992536576,
+      "num_tensors": 505
+    },
+    {
+      "shard": "model-00008-of-00013.safetensors",
+      "file_bytes": 4992601552,
+      "header_bytes": 64976,
+      "data_bytes": 4992536576,
+      "num_tensors": 505
+    },
+    {
+      "shard": "model-00009-of-00013.safetensors",
+      "file_bytes": 4995692832,
+      "header_bytes": 65056,
+      "data_bytes": 4995627776,
+      "num_tensors": 505
+    },
+    {
+      "shard": "model-00010-of-00013.safetensors",
+      "file_bytes": 4992601552,
+      "header_bytes": 64976,
+      "data_bytes": 4992536576,
+      "num_tensors": 505
+    },
+    {
+      "shard": "model-00011-of-00013.safetensors",
+      "file_bytes": 4995692832,
+      "header_bytes": 65056,
+      "data_bytes": 4995627776,
+      "num_tensors": 505
+    },
+    {
+      "shard": "model-00012-of-00013.safetensors",
+      "file_bytes": 4995692848,
+      "header_bytes": 65072,
+      "data_bytes": 4995627776,
+      "num_tensors": 505
+    },
+    {
+      "shard": "model-00013-of-00013.safetensors",
+      "file_bytes": 3239751032,
+      "header_bytes": 33144,
+      "data_bytes": 3239717888,
+      "num_tensors": 257
+    }
+  ]
+}

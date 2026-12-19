@@ -1,0 +1,7 @@
+*.gguf
+*.safetensors
+models/
+build/
+.venv/
+__pycache__/
+*.pyc

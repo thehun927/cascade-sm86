@@ -76,9 +76,49 @@ def run_foundation(bin_path: Path, model_dir: Path, all_core: bool) -> bool:
     return ok
 
 
+def run_attention(bin_path: Path, model_dir: Path) -> bool:
+    print("=== Step 4b: NoPE GQA Attention Layers {5, 12, 19, 26, 33, 42} ===")
+    frozen = np.load("tests/golden_ref/micro_oracle.npz")
+    fixture = np.load("tests/phase2_layer_inputs.npz")
+    attn_layers = [5, 12, 19, 26, 33, 42]
+
+    io_dir = Path("/tmp/opencode/phase2_4b")
+    io_dir.mkdir(parents=True, exist_ok=True)
+
+    for lidx in attn_layers:
+        in_idx = lidx - 1
+        for tag in ("prefill", "decode1"):
+            in_key = f"{tag}__layer_{in_idx:02d}_mamba"
+            fixture[in_key].astype(np.float32).tofile(io_dir / f"{tag}_layer{lidx}_in.bin")
+
+    subprocess.run([str(bin_path), "--test-attention", str(model_dir), str(io_dir)], check=True)
+
+    ok = True
+    for lidx in attn_layers:
+        for tag in ("prefill", "decode1"):
+            out_key = f"{tag}__layer_{lidx:02d}_attention"
+            # Layer 5 compares directly against FROZEN micro_oracle.npz!
+            ref_src = frozen if out_key in frozen.files else fixture
+            ref_out = ref_src[out_key]
+            got_out = np.fromfile(io_dir / f"{tag}_layer{lidx}_out.bin", dtype=np.float32).reshape(ref_out.shape)
+            tag_src = "FROZEN" if ref_src is frozen else "fixture"
+            ok &= check_tensor(f"{out_key} ({tag_src})", got_out, ref_out, min_cos=0.9999, max_rel_l2=1e-2)
+
+            for kv in ("k_cache", "v_cache"):
+                kv_key = f"{tag}__layer_{lidx:02d}_attn_{kv}"
+                kv_src = frozen if kv_key in frozen.files else fixture
+                ref_kv = kv_src[kv_key]
+                got_kv = np.fromfile(io_dir / f"{tag}_layer{lidx}_{kv}.bin", dtype=np.float32).reshape(ref_kv.shape)
+                tag_kv = "FROZEN" if kv_src is frozen else "fixture"
+                ok &= check_tensor(f"{kv_key} ({tag_kv})", got_kv, ref_kv, min_cos=0.9999, max_rel_l2=1e-2)
+
+    print(f"Step 4b verdict: {'PASS' if ok else 'FAIL'}")
+    return ok
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="Phase 2 Step 4 bring-up tests")
-    parser.add_argument("--stage", choices=["4a"], required=True)
+    parser.add_argument("--stage", choices=["4a", "4b"], required=True)
     parser.add_argument("--bin", type=Path, default=Path("build/cascade_engine"))
     parser.add_argument("--model-dir", type=Path, default=Path("models/Nemotron-Labs-Cascade-3-30B-A3B"))
     parser.add_argument("--all-core", action="store_true")
@@ -86,6 +126,8 @@ def main() -> int:
 
     if args.stage == "4a":
         return 0 if run_foundation(args.bin, args.model_dir, args.all_core) else 1
+    if args.stage == "4b":
+        return 0 if run_attention(args.bin, args.model_dir) else 1
     return 1
 
 

@@ -56,3 +56,16 @@
   - Confirmed un-aliased `prefill__layer_00_mamba_ssm_state_true` differs from `decode1__layer_00_mamba_ssm_state` by `max_abs = 243.4910`.
 - **Result:** PASS.
 - **Next action:** Step 4b — Bring up NoPE GQA Attention layers (`kernels/attention.cu`, `forward_attention_layer`), verify Layer 5 prefill + decode1 + KV cache against frozen `tests/golden_ref/micro_oracle.npz` and verify all 6 attention layers `{5, 12, 19, 26, 33, 42}`.
+
+### [2026-12-19T06:14:07-05:00] Step 4b — NoPE GQA Attention Layers {5, 12, 19, 26, 33, 42} (COMPLETE — PASS)
+- Implemented `kernels/attention.cu` (`kv_cache_append_bf16`, exact FP32 online-softmax causal `gqa_causal_attention_bf16` for 32 Q / 2 KV heads, `head_dim = 128`, NoPE, scale `1/sqrt(128)`) and `CascadeEngine::forward_attention_layer` (`src/engine.cpp`).
+- **Key numerical finding & fix during bring-up:** On the initial run, `decode1__layer_19_attention` failed our `1e-2` `rel_l2` check (`rel_l2 = 1.526e-2`, `cos = 0.999886`). Root-cause diagnosis against PyTorch CPU & CUDA proved that cuBLAS's default BF16 Split-K reduction (`allow_bf16_reduced_precision_reduction`) rounds partial K-slices to BF16 before summing (`~2.5e-3` extra error per GEMM), shifting head-25 attention scores (~`158.4`) by `0.177` (a ~5% softmax split shift). Setting `CUBLAS_PEDANTIC_MATH | CUBLAS_MATH_DISALLOW_REDUCED_PRECISION_REDUCTION` + `CUBLAS_COMPUTE_32F_PEDANTIC` eliminated the Split-K BF16 reduction error across all GEMMs (`k_cache`/`v_cache` dropped to **`0.0000e+00`** / `cos = 1.00000000`).
+- **Verified results (`tests/test_phase2_bringup.py --stage 4b`, 36/36 tensors PASS; GPU clean `445 MiB` used / `7410 MiB` free):**
+  - Frozen `micro_oracle.npz` Layer 5:
+    - `prefill__layer_05_attention`: `max_abs = 3.9062e-03`, `rel_l2 = 1.6213e-04`, **`cos = 0.99999999`**
+    - `prefill__layer_05_attn_k_cache`: `max_abs = 2.3842e-07`, `rel_l2 = 4.8477e-09`, **`cos = 1.00000000`**
+    - `prefill__layer_05_attn_v_cache`: `max_abs = 0.0000e+00`, `rel_l2 = 0.0000e+00`, **`cos = 1.00000000`**
+    - `decode1__layer_05_attention`: `max_abs = 9.7656e-04`, `rel_l2 = 1.3718e-03`, **`cos = 0.99999906`**
+  - All 6 attention layers `{5, 12, 19, 26, 33, 42}` (prefill + cached decode1 + K/V caches): **36/36 PASS**, all 12 K/V caches **`cos = 1.00000000`**, all 12 layer outputs `cos >= 0.99999744` (`decode1__layer_19_attention` = `rel_l2 = 2.26e-3`, matching PyTorch CPU eager vs SDPA `2.25e-3`).
+- **Result:** PASS.
+- **Next action:** Step 4c — Bring up MoE layers (`kernels/moe.cu`, `forward_moe_layer` with FP32 routed-expert accumulation, consistent across prefill and decode) and verify Layer 1, Layer 6, and Layer 51 (router logits, top-6 sets/weights, post-residual outputs) directly against frozen `tests/golden_ref/micro_oracle.npz`.

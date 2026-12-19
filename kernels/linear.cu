@@ -34,7 +34,7 @@ void linear_bf16(cublasHandle_t handle, const bf16_t* x, const bf16_t* w, bf16_t
         x, CUDA_R_16BF, K,
         &beta,
         y, CUDA_R_16BF, N,
-        CUBLAS_COMPUTE_32F,
+        CUBLAS_COMPUTE_32F_PEDANTIC,
         CUBLAS_GEMM_DEFAULT));
 }
 
@@ -51,7 +51,7 @@ void linear_bf16_to_f32(cublasHandle_t handle, const bf16_t* x, const bf16_t* w,
         x, CUDA_R_16BF, K,
         &beta,
         y, CUDA_R_32F, N,
-        CUBLAS_COMPUTE_32F,
+        CUBLAS_COMPUTE_32F_PEDANTIC,
         CUBLAS_GEMM_DEFAULT));
 }
 

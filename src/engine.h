@@ -50,6 +50,13 @@ private:
     int32_t* d_token_ids_ = nullptr; // [max_chunk_tokens]
     bf16_t* d_norm_buf_ = nullptr;   // [max_chunk_tokens, 2688]
     bf16_t* d_mixer_out_ = nullptr;  // [max_chunk_tokens, 2688]
+
+    // Attention scratch buffers
+    bf16_t* d_q_ = nullptr;          // [max_chunk_tokens, 4096]
+    bf16_t* d_k_ = nullptr;          // [max_chunk_tokens, 256]
+    bf16_t* d_v_ = nullptr;          // [max_chunk_tokens, 256]
+    bf16_t* d_attn_out_ = nullptr;   // [max_chunk_tokens, 4096]
+
     size_t workspace_bytes_ = 0;
 };
 

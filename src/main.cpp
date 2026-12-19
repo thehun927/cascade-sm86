@@ -137,6 +137,85 @@ int run_test_foundation(const std::string& model_dir, const std::string& io_dir,
     return 0;
 }
 
+// Helper: extract contiguous [2, seq_len, 128] slice from [2, max_seq_len, 128] KV cache
+std::vector<float> download_kv_slice(const cascade::bf16_t* d_cache, int n_kv_heads, int seq_len, int max_seq_len, int head_dim) {
+    auto full = download_bf16_as_f32(d_cache, static_cast<size_t>(n_kv_heads) * max_seq_len * head_dim);
+    std::vector<float> out(static_cast<size_t>(n_kv_heads) * seq_len * head_dim);
+    for (int h = 0; h < n_kv_heads; ++h) {
+        const float* src = full.data() + static_cast<size_t>(h) * max_seq_len * head_dim;
+        float* dst = out.data() + static_cast<size_t>(h) * seq_len * head_dim;
+        std::memcpy(dst, src, static_cast<size_t>(seq_len) * head_dim * sizeof(float));
+    }
+    return out;
+}
+
+// Step 4b: verify all 6 NoPE GQA Attention layers (prefill + cached decode1 + KV caches)
+int run_test_attention(const std::string& model_dir, const std::string& io_dir) {
+    const auto cfg = cascade::load_model_config(model_dir);
+    std::vector<int> attn_layers;
+    for (int i = 0; i < cfg.num_hidden_layers; ++i) {
+        if (cfg.layer_types[i] == cascade::LayerType::Attention) attn_layers.push_back(i);
+    }
+
+    cascade::LoadOptions opts;
+    opts.load_embeddings = false;
+    opts.load_lm_head = false;
+    opts.load_all_layers = false;
+    opts.only_layers = attn_layers;
+
+    cascade::ModelWeights weights;
+    weights.load_safetensors(model_dir, cfg, opts);
+    cascade::CascadeEngine engine;
+    engine.init(weights, /*max_seq_len=*/64, /*max_chunk_tokens=*/64);
+
+    for (int lidx : attn_layers) {
+        engine.reset_state();
+        const int slot = cfg.layer_type_slot[lidx];
+        const std::string ltag = "layer" + std::to_string(lidx);
+
+        // Prefill
+        const auto h_pf_in = cascade::read_raw_file<float>(io_dir + "/prefill_" + ltag + "_in.bin");
+        const int T_pf = static_cast<int>(h_pf_in.size()) / cfg.hidden_size;
+        cascade::bf16_t* d_in = nullptr;
+        cascade::bf16_t* d_out = nullptr;
+        CUDA_CHECK(cudaMalloc(&d_in, h_pf_in.size() * sizeof(cascade::bf16_t)));
+        CUDA_CHECK(cudaMalloc(&d_out, h_pf_in.size() * sizeof(cascade::bf16_t)));
+        upload_f32_as_bf16(h_pf_in, d_in);
+        engine.forward_attention_layer(lidx, d_in, T_pf, d_out);
+        CUDA_CHECK(cudaDeviceSynchronize());
+        auto h_pf_out = download_bf16_as_f32(d_out, h_pf_in.size());
+        cascade::write_raw_file(io_dir + "/prefill_" + ltag + "_out.bin", h_pf_out.data(), h_pf_out.size());
+
+        auto k_pf = download_kv_slice(engine.state().d_k_cache[slot], cfg.num_key_value_heads, T_pf, engine.state().max_seq_len(), cfg.head_dim);
+        auto v_pf = download_kv_slice(engine.state().d_v_cache[slot], cfg.num_key_value_heads, T_pf, engine.state().max_seq_len(), cfg.head_dim);
+        cascade::write_raw_file(io_dir + "/prefill_" + ltag + "_k_cache.bin", k_pf.data(), k_pf.size());
+        cascade::write_raw_file(io_dir + "/prefill_" + ltag + "_v_cache.bin", v_pf.data(), v_pf.size());
+        CUDA_CHECK(cudaFree(d_in));
+        CUDA_CHECK(cudaFree(d_out));
+
+        // Decode1 (cached)
+        const auto h_d1_in = cascade::read_raw_file<float>(io_dir + "/decode1_" + ltag + "_in.bin");
+        const int T_d1 = static_cast<int>(h_d1_in.size()) / cfg.hidden_size;
+        CUDA_CHECK(cudaMalloc(&d_in, h_d1_in.size() * sizeof(cascade::bf16_t)));
+        CUDA_CHECK(cudaMalloc(&d_out, h_d1_in.size() * sizeof(cascade::bf16_t)));
+        upload_f32_as_bf16(h_d1_in, d_in);
+        engine.forward_attention_layer(lidx, d_in, T_d1, d_out);
+        CUDA_CHECK(cudaDeviceSynchronize());
+        auto h_d1_out = download_bf16_as_f32(d_out, h_d1_in.size());
+        cascade::write_raw_file(io_dir + "/decode1_" + ltag + "_out.bin", h_d1_out.data(), h_d1_out.size());
+
+        auto k_d1 = download_kv_slice(engine.state().d_k_cache[slot], cfg.num_key_value_heads, T_pf + T_d1, engine.state().max_seq_len(), cfg.head_dim);
+        auto v_d1 = download_kv_slice(engine.state().d_v_cache[slot], cfg.num_key_value_heads, T_pf + T_d1, engine.state().max_seq_len(), cfg.head_dim);
+        cascade::write_raw_file(io_dir + "/decode1_" + ltag + "_k_cache.bin", k_d1.data(), k_d1.size());
+        cascade::write_raw_file(io_dir + "/decode1_" + ltag + "_v_cache.bin", v_d1.data(), v_d1.size());
+        CUDA_CHECK(cudaFree(d_in));
+        CUDA_CHECK(cudaFree(d_out));
+    }
+
+    std::printf("[4b] Attention outputs for all %zu layers written to %s\n", attn_layers.size(), io_dir.c_str());
+    return 0;
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -148,10 +227,14 @@ int main(int argc, char** argv) {
             const bool load_all = (argc >= 5 && std::strcmp(argv[4], "--all-core") == 0);
             return run_test_foundation(argv[2], argv[3], load_all);
         }
+        if (argc >= 4 && std::strcmp(argv[1], "--test-attention") == 0) {
+            return run_test_attention(argv[2], argv[3]);
+        }
         std::printf("cascade_engine (Cascade-Mabel Phase 2 sm_86 correctness skeleton)\n");
         std::printf("Usage:\n");
         std::printf("  %s --self-test-empty\n", argv[0]);
         std::printf("  %s --test-foundation <model_dir> <io_dir> [--all-core]\n", argv[0]);
+        std::printf("  %s --test-attention <model_dir> <io_dir>\n", argv[0]);
         return 0;
     } catch (const std::exception& e) {
         std::fprintf(stderr, "FATAL: %s\n", e.what());

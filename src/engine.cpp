@@ -600,39 +600,24 @@ void CascadeEngine::forward_moe_layer(int layer_idx, const bf16_t* d_x_in, int T
             }
         }
 
-        // Prime first uncached expert into pf_buf[0]
-        bool buf_in_flight[2] = {false, false};
-        int buf_owner[2] = {-1, -1};
-        auto prefetch_idx = [&](int idx, int bslot) {
-            if (idx >= n_act || cached_ptr[idx] != nullptr) return;
-            if (buf_in_flight[bslot]) {
-                CUDA_CHECK(cudaStreamWaitEvent(copy_stream_, ev_pf_buf_done_[bslot], 0));
-            }
-            CUDA_CHECK(cudaMemcpyAsync(pf_buf[bslot], lw.h_expert_iq4[active_es[idx]], stride,
-                                       cudaMemcpyHostToDevice, copy_stream_));
-            CUDA_CHECK(cudaEventRecord(ev_pf_buf_ready_[bslot], copy_stream_));
-            buf_in_flight[bslot] = true;
-            buf_owner[bslot] = idx;
-        };
+        // Build exact list of uncached active indices so ping-pong buffer slots [0, 1] can NEVER be clobbered
+        // even when arbitrary cache hits are interleaved in active_es!
+        std::vector<int> uncached_pos;
+        uncached_pos.reserve(static_cast<size_t>(n_act));
+        for (int i = 0; i < n_act; ++i) {
+            if (cached_ptr[i] == nullptr) uncached_pos.push_back(i);
+        }
+        const int n_uncached = static_cast<int>(uncached_pos.size());
 
-        int next_pf = 0;
-        while (next_pf < n_act && cached_ptr[next_pf] != nullptr) ++next_pf;
-        int pf_slot_toggle = 0;
-        if (next_pf < n_act) {
-            prefetch_idx(next_pf, pf_slot_toggle);
-            pf_slot_toggle ^= 1;
-            ++next_pf;
+        // Prime first uncached expert into pf_buf[0]
+        if (n_uncached > 0) {
+            const int e0 = active_es[uncached_pos[0]];
+            CUDA_CHECK(cudaMemcpyAsync(pf_buf[0], lw.h_expert_iq4[e0], stride, cudaMemcpyHostToDevice, copy_stream_));
+            CUDA_CHECK(cudaEventRecord(ev_pf_buf_ready_[0], copy_stream_));
         }
 
+        int u_idx = 0;
         for (int i = 0; i < n_act; ++i) {
-            // Prefetch next uncached expert into the OTHER ping-pong buffer while we compute expert i
-            while (next_pf < n_act && cached_ptr[next_pf] != nullptr) ++next_pf;
-            if (next_pf < n_act && (buf_owner[pf_slot_toggle] != next_pf)) {
-                prefetch_idx(next_pf, pf_slot_toggle);
-                pf_slot_toggle ^= 1;
-                ++next_pf;
-            }
-
             const int e = active_es[i];
             const int M = static_cast<int>(bucket_tok[e].size());
             CUDA_CHECK(cudaMemcpyAsync(d_exp_tok_idx_, bucket_tok[e].data(), static_cast<size_t>(M) * sizeof(int32_t), cudaMemcpyHostToDevice, compute_stream_));
@@ -642,9 +627,19 @@ void CascadeEngine::forward_moe_layer(int layer_idx, const bf16_t* d_x_in, int T
             const uint8_t* d_slab = cached_ptr[i];
             int used_bslot = -1;
             if (d_slab == nullptr) {
-                used_bslot = (buf_owner[0] == i) ? 0 : 1;
+                used_bslot = u_idx & 1;
+                const int nxt_bslot = used_bslot ^ 1;
+                if (u_idx + 1 < n_uncached) {
+                    if (u_idx >= 1) {
+                        CUDA_CHECK(cudaStreamWaitEvent(copy_stream_, ev_pf_buf_done_[nxt_bslot], 0));
+                    }
+                    const int e_nxt = active_es[uncached_pos[u_idx + 1]];
+                    CUDA_CHECK(cudaMemcpyAsync(pf_buf[nxt_bslot], lw.h_expert_iq4[e_nxt], stride, cudaMemcpyHostToDevice, copy_stream_));
+                    CUDA_CHECK(cudaEventRecord(ev_pf_buf_ready_[nxt_bslot], copy_stream_));
+                }
                 CUDA_CHECK(cudaStreamWaitEvent(compute_stream_, ev_pf_buf_ready_[used_bslot], 0));
                 d_slab = pf_buf[used_bslot];
+                ++u_idx;
             }
 
             const uint8_t* d_up_qs = d_slab;

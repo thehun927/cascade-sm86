@@ -112,18 +112,25 @@ __global__ void gqa_causal_prefill_grouped_bf16_kernel(const bf16_t* __restrict_
             const float partial = fmaf(q0, k0, fmaf(q1, k1, fmaf(q2, k2, q3 * k3)));
             const float score = warp_allreduce_sum(partial);
 
-            const float m_new = fmaxf(m, score);
-            const float alpha = (l > 0.0f) ? expf(m - m_new) : 0.0f;
-            const float p = expf(score - m_new);
-            l = l * alpha + p;
-
             float v0, v1, v2, v3;
             unpack_u2_bf16(s_v[s][lane], v0, v1, v2, v3);
-            acc0 = fmaf(acc0, alpha, p * v0);
-            acc1 = fmaf(acc1, alpha, p * v1);
-            acc2 = fmaf(acc2, alpha, p * v2);
-            acc3 = fmaf(acc3, alpha, p * v3);
-            m = m_new;
+
+            if (score > m) {
+                const float alpha = (l > 0.0f) ? __expf(m - score) : 0.0f;
+                l = l * alpha + 1.0f;
+                acc0 = fmaf(acc0, alpha, v0);
+                acc1 = fmaf(acc1, alpha, v1);
+                acc2 = fmaf(acc2, alpha, v2);
+                acc3 = fmaf(acc3, alpha, v3);
+                m = score;
+            } else {
+                const float p = __expf(score - m);
+                l += p;
+                acc0 = fmaf(p, v0, acc0);
+                acc1 = fmaf(p, v1, acc1);
+                acc2 = fmaf(p, v2, acc2);
+                acc3 = fmaf(p, v3, acc3);
+            }
         }
         __syncthreads();
     }
@@ -199,18 +206,25 @@ __global__ void gqa_flash_decode_splitk_kernel(const bf16_t* __restrict__ q,
             const float partial = fmaf(q0, k0, fmaf(q1, k1, fmaf(q2, k2, q3 * k3)));
             const float score = warp_allreduce_sum(partial);
 
-            const float m_new = fmaxf(m, score);
-            const float alpha = (l > 0.0f) ? expf(m - m_new) : 0.0f;
-            const float p = expf(score - m_new);
-            l = l * alpha + p;
-
             float v0, v1, v2, v3;
             unpack_u2_bf16(s_v[s][lane], v0, v1, v2, v3);
-            acc0 = fmaf(acc0, alpha, p * v0);
-            acc1 = fmaf(acc1, alpha, p * v1);
-            acc2 = fmaf(acc2, alpha, p * v2);
-            acc3 = fmaf(acc3, alpha, p * v3);
-            m = m_new;
+
+            if (score > m) {
+                const float alpha = (l > 0.0f) ? __expf(m - score) : 0.0f;
+                l = l * alpha + 1.0f;
+                acc0 = fmaf(acc0, alpha, v0);
+                acc1 = fmaf(acc1, alpha, v1);
+                acc2 = fmaf(acc2, alpha, v2);
+                acc3 = fmaf(acc3, alpha, v3);
+                m = score;
+            } else {
+                const float p = __expf(score - m);
+                l += p;
+                acc0 = fmaf(p, v0, acc0);
+                acc1 = fmaf(p, v1, acc1);
+                acc2 = fmaf(p, v2, acc2);
+                acc3 = fmaf(p, v3, acc3);
+            }
         }
         __syncthreads();
     }

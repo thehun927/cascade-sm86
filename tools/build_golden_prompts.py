@@ -429,6 +429,34 @@ def main() -> None:
         },
     ]
 
+    # Finalized per Amendment A2 after measuring CPU/mmap BF16 latency on KING:
+    # warm decode = 3.58-4.21 tok/s (0.21-0.23 s/tok), warm prefill @ 2.5k = 83.7 tok/s.
+    # - 512 tok on 8 flagship prompts across all categories (direct Gate 2 512-token bar)
+    # - 256 tok on 10 concise/structured prompts (most terminate earlier on EOS=11)
+    # - 128 tok on 2 long-context needle retrieval prompts (short exact answers)
+    max_new_by_id = {
+        "raw_01_micro": 256,
+        "raw_02_code_cont": 512,
+        "raw_03_mamba_multichunk": 512,
+        "chat_01_instruct_short": 256,
+        "chat_02_think_logic": 512,
+        "chat_03_multiturn_instruct": 256,
+        "chat_04_json_structured": 256,
+        "chat_05_tool_call": 256,
+        "code_01_python_bugfix": 512,
+        "code_02_cuda_sm86": 256,
+        "code_03_git_diff": 256,
+        "code_04_think_algo": 512,
+        "term_01_systemd_debug": 512,
+        "term_02_bash_pipeline": 256,
+        "term_03_git_recovery": 256,
+        "state_01_registers": 512,
+        "state_02_arithmetic_think": 512,
+        "state_03_kv_mutations": 256,
+        "long_01_needle_2k": 128,
+        "long_02_needle_8k": 128,
+    }
+
     prompts = []
     for spec in raw_specs:
         entry = dict(spec)
@@ -456,7 +484,7 @@ def main() -> None:
         entry["rendered_prompt"] = rendered
         entry["input_ids"] = input_ids
         entry["prompt_tokens"] = len(input_ids)
-        entry["max_new_tokens"] = None  # Finalized per Amendment A2 after 16-token smoke test
+        entry["max_new_tokens"] = max_new_by_id[spec["id"]]
         prompts.append(entry)
 
     out_path = Path("tests/golden_prompts.json")
@@ -469,17 +497,23 @@ def main() -> None:
         "primary_eos_token_id": 11,
         "bos_token_id": 1,
         "pad_token_id": 0,
+        "amendment_a2_rationale": (
+            "Measured CPU/mmap BF16 smoke benchmark on KING (Ryzen 7 7800X3D, threads=8): "
+            "warm decode 3.58-4.21 tok/s (0.21-0.23 s/tok median), warm 2.5k prefill 83.7 tok/s. "
+            "Assigned max_new_tokens=512 to 8 flagship prompts across all categories (direct Gate 2 512-token coverage), "
+            "256 to 10 concise/structured prompts (most terminate earlier on EOS=11), and 128 to 2 long-context needle prompts "
+            "(estimated full-suite wall clock ~12-18 min, worst-case cap ~29 min)."
+        ),
         "notes": (
             "Frozen 20-prompt golden suite for Phase 0/1/2 correctness validation. "
-            "Exact input_ids are frozen so tokenizer differences cannot confound kernel validation. "
-            "Per Amendment A2, max_new_tokens values are assigned after the 16-token CPU/mmap smoke test."
+            "Exact input_ids and max_new_tokens are frozen so tokenizer differences cannot confound kernel validation."
         ),
         "prompts": prompts,
     }
     out_path.write_text(json.dumps(payload, indent=2) + "\n")
-    print(f"Wrote {out_path} with {len(prompts)} prompts:")
+    print(f"Wrote {out_path} with {len(prompts)} prompts (total max_new_tokens cap={sum(p['max_new_tokens'] for p in prompts)}):")
     for p in prompts:
-        print(f"  {p['id']:28s} cat={p['category']:12s} mode={p['mode']:4s} prompt_tok={p['prompt_tokens']:5d}")
+        print(f"  {p['id']:28s} cat={p['category']:12s} mode={p['mode']:4s} prompt_tok={p['prompt_tokens']:5d} max_new={p['max_new_tokens']:3d}")
 
 
 if __name__ == "__main__":

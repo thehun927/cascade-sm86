@@ -9,7 +9,8 @@
   "primary_eos_token_id": 11,
   "bos_token_id": 1,
   "pad_token_id": 0,
-  "notes": "Frozen 20-prompt golden suite for Phase 0/1/2 correctness validation. Exact input_ids are frozen so tokenizer differences cannot confound kernel validation. Per Amendment A2, max_new_tokens values are assigned after the 16-token CPU/mmap smoke test.",
+  "amendment_a2_rationale": "Measured CPU/mmap BF16 smoke benchmark on KING (Ryzen 7 7800X3D, threads=8): warm decode 3.58-4.21 tok/s (0.21-0.23 s/tok median), warm 2.5k prefill 83.7 tok/s. Assigned max_new_tokens=512 to 8 flagship prompts across all categories (direct Gate 2 512-token coverage), 256 to 10 concise/structured prompts (most terminate earlier on EOS=11), and 128 to 2 long-context needle prompts (estimated full-suite wall clock ~12-18 min, worst-case cap ~29 min).",
+  "notes": "Frozen 20-prompt golden suite for Phase 0/1/2 correctness validation. Exact input_ids and max_new_tokens are frozen so tokenizer differences cannot confound kernel validation.",
   "prompts": [
     {
       "id": "raw_01_micro",
@@ -29,7 +30,7 @@
         1395
       ],
       "prompt_tokens": 6,
-      "max_new_tokens": null
+      "max_new_tokens": 256
     },
     {
       "id": "raw_02_code_cont",
@@ -79,7 +80,7 @@
         1877
       ],
       "prompt_tokens": 37,
-      "max_new_tokens": null
+      "max_new_tokens": 512
     },
     {
       "id": "raw_03_mamba_multichunk",
@@ -302,7 +303,7 @@
         1395
       ],
       "prompt_tokens": 210,
-      "max_new_tokens": null
+      "max_new_tokens": 512
     },
     {
       "id": "chat_01_instruct_short",
@@ -364,7 +365,7 @@
         13
       ],
       "prompt_tokens": 40,
-      "max_new_tokens": null
+      "max_new_tokens": 256
     },
     {
       "id": "chat_02_think_logic",
@@ -453,7 +454,7 @@
         12
       ],
       "prompt_tokens": 67,
-      "max_new_tokens": null
+      "max_new_tokens": 512
     },
     {
       "id": "chat_03_multiturn_instruct",
@@ -570,7 +571,7 @@
         13
       ],
       "prompt_tokens": 87,
-      "max_new_tokens": null
+      "max_new_tokens": 256
     },
     {
       "id": "chat_04_json_structured",
@@ -671,7 +672,7 @@
         13
       ],
       "prompt_tokens": 79,
-      "max_new_tokens": null
+      "max_new_tokens": 256
     },
     {
       "id": "chat_05_tool_call",
@@ -1105,7 +1106,7 @@
         13
       ],
       "prompt_tokens": 381,
-      "max_new_tokens": null
+      "max_new_tokens": 256
     },
     {
       "id": "code_01_python_bugfix",
@@ -1216,7 +1217,7 @@
         13
       ],
       "prompt_tokens": 89,
-      "max_new_tokens": null
+      "max_new_tokens": 512
     },
     {
       "id": "code_02_cuda_sm86",
@@ -1300,7 +1301,7 @@
         13
       ],
       "prompt_tokens": 62,
-      "max_new_tokens": null
+      "max_new_tokens": 256
     },
     {
       "id": "code_03_git_diff",
@@ -1440,7 +1441,7 @@
         13
       ],
       "prompt_tokens": 118,
-      "max_new_tokens": null
+      "max_new_tokens": 256
     },
     {
       "id": "code_04_think_algo",
@@ -1512,7 +1513,7 @@
         12
       ],
       "prompt_tokens": 50,
-      "max_new_tokens": null
+      "max_new_tokens": 512
     },
     {
       "id": "term_01_systemd_debug",
@@ -1610,7 +1611,7 @@
         13
       ],
       "prompt_tokens": 76,
-      "max_new_tokens": null
+      "max_new_tokens": 512
     },
     {
       "id": "term_02_bash_pipeline",
@@ -1685,7 +1686,7 @@
         13
       ],
       "prompt_tokens": 53,
-      "max_new_tokens": null
+      "max_new_tokens": 256
     },
     {
       "id": "term_03_git_recovery",
@@ -1773,7 +1774,7 @@
         13
       ],
       "prompt_tokens": 66,
-      "max_new_tokens": null
+      "max_new_tokens": 256
     },
     {
       "id": "state_01_registers",
@@ -1950,7 +1951,7 @@
         13
       ],
       "prompt_tokens": 155,
-      "max_new_tokens": null
+      "max_new_tokens": 512
     },
     {
       "id": "state_02_arithmetic_think",
@@ -2056,7 +2057,7 @@
         12
       ],
       "prompt_tokens": 84,
-      "max_new_tokens": null
+      "max_new_tokens": 512
     },
     {
       "id": "state_03_kv_mutations",
@@ -2163,7 +2164,7 @@
         13
       ],
       "prompt_tokens": 85,
-      "max_new_tokens": null
+      "max_new_tokens": 256
     },
     {
       "id": "long_01_needle_2k",
@@ -4651,7 +4652,7 @@
         13
       ],
       "prompt_tokens": 2466,
-      "max_new_tokens": null
+      "max_new_tokens": 128
     },
     {
       "id": "long_02_needle_8k",
@@ -14561,7 +14562,7 @@
         13
       ],
       "prompt_tokens": 9888,
-      "max_new_tokens": null
+      "max_new_tokens": 128
     }
   ]
 }

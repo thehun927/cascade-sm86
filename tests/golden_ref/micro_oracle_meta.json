@@ -1,0 +1,391 @@
+{
+  "generated_at": "2026-12-19T09:11:21.060325+00:00",
+  "prompt_id": "raw_01_micro",
+  "input_ids": [
+    1,
+    1784,
+    8961,
+    1307,
+    5498,
+    1395
+  ],
+  "prompt_text": "The capital of France is",
+  "prefill_next_token_id": 6993,
+  "prefill_next_token_str": " Paris",
+  "decode1_next_token_id": 2613,
+  "decode1_next_token_str": ".\"",
+  "prefill_top10": {
+    "token_ids": [
+      6993,
+      1261,
+      1058,
+      1603,
+      2880,
+      9892,
+      1659,
+      1605,
+      1032,
+      5231
+    ],
+    "logits": [
+      18.375,
+      14.8125,
+      14.4375,
+      14.1875,
+      13.8125,
+      13.6875,
+      13.6875,
+      13.625,
+      13.5,
+      13.3125
+    ]
+  },
+  "decode1_top10": {
+    "token_ids": [
+      2613,
+      1046,
+      32876,
+      1626,
+      15342,
+      11556,
+      39249,
+      1034,
+      80459,
+      19553
+    ],
+    "logits": [
+      20.0,
+      19.75,
+      19.25,
+      18.75,
+      18.75,
+      18.5,
+      18.0,
+      18.0,
+      17.875,
+      17.875
+    ]
+  },
+  "tensors": {
+    "decode1__embeddings": {
+      "shape": [
+        1,
+        1,
+        2688
+      ],
+      "dtype": "float32"
+    },
+    "decode1__last_logits": {
+      "shape": [
+        131072
+      ],
+      "dtype": "float32"
+    },
+    "decode1__layer_00_mamba": {
+      "shape": [
+        1,
+        1,
+        2688
+      ],
+      "dtype": "float32"
+    },
+    "decode1__layer_00_mamba_conv_state": {
+      "shape": [
+        1,
+        6144,
+        4
+      ],
+      "dtype": "float32"
+    },
+    "decode1__layer_00_mamba_ssm_state": {
+      "shape": [
+        1,
+        64,
+        64,
+        128
+      ],
+      "dtype": "float32"
+    },
+    "decode1__layer_01_moe": {
+      "shape": [
+        1,
+        1,
+        2688
+      ],
+      "dtype": "float32"
+    },
+    "decode1__layer_01_moe_router_logits": {
+      "shape": [
+        1,
+        128
+      ],
+      "dtype": "float32"
+    },
+    "decode1__layer_01_moe_topk_indices": {
+      "shape": [
+        1,
+        6
+      ],
+      "dtype": "int32"
+    },
+    "decode1__layer_01_moe_topk_weights": {
+      "shape": [
+        1,
+        6
+      ],
+      "dtype": "float32"
+    },
+    "decode1__layer_02_mamba": {
+      "shape": [
+        1,
+        1,
+        2688
+      ],
+      "dtype": "float32"
+    },
+    "decode1__layer_05_attention": {
+      "shape": [
+        1,
+        1,
+        2688
+      ],
+      "dtype": "float32"
+    },
+    "decode1__layer_06_moe": {
+      "shape": [
+        1,
+        1,
+        2688
+      ],
+      "dtype": "float32"
+    },
+    "decode1__layer_06_moe_router_logits": {
+      "shape": [
+        1,
+        128
+      ],
+      "dtype": "float32"
+    },
+    "decode1__layer_06_moe_topk_indices": {
+      "shape": [
+        1,
+        6
+      ],
+      "dtype": "int32"
+    },
+    "decode1__layer_06_moe_topk_weights": {
+      "shape": [
+        1,
+        6
+      ],
+      "dtype": "float32"
+    },
+    "decode1__layer_51_moe": {
+      "shape": [
+        1,
+        1,
+        2688
+      ],
+      "dtype": "float32"
+    },
+    "decode1__layer_51_moe_router_logits": {
+      "shape": [
+        1,
+        128
+      ],
+      "dtype": "float32"
+    },
+    "decode1__layer_51_moe_topk_indices": {
+      "shape": [
+        1,
+        6
+      ],
+      "dtype": "int32"
+    },
+    "decode1__layer_51_moe_topk_weights": {
+      "shape": [
+        1,
+        6
+      ],
+      "dtype": "float32"
+    },
+    "decode1__norm_f": {
+      "shape": [
+        1,
+        1,
+        2688
+      ],
+      "dtype": "float32"
+    },
+    "prefill__embeddings": {
+      "shape": [
+        1,
+        6,
+        2688
+      ],
+      "dtype": "float32"
+    },
+    "prefill__last_logits": {
+      "shape": [
+        131072
+      ],
+      "dtype": "float32"
+    },
+    "prefill__layer_00_mamba": {
+      "shape": [
+        1,
+        6,
+        2688
+      ],
+      "dtype": "float32"
+    },
+    "prefill__layer_00_mamba_conv_state": {
+      "shape": [
+        1,
+        6144,
+        4
+      ],
+      "dtype": "float32"
+    },
+    "prefill__layer_00_mamba_ssm_state": {
+      "shape": [
+        1,
+        64,
+        64,
+        128
+      ],
+      "dtype": "float32"
+    },
+    "prefill__layer_01_moe": {
+      "shape": [
+        1,
+        6,
+        2688
+      ],
+      "dtype": "float32"
+    },
+    "prefill__layer_01_moe_router_logits": {
+      "shape": [
+        6,
+        128
+      ],
+      "dtype": "float32"
+    },
+    "prefill__layer_01_moe_topk_indices": {
+      "shape": [
+        6,
+        6
+      ],
+      "dtype": "int32"
+    },
+    "prefill__layer_01_moe_topk_weights": {
+      "shape": [
+        6,
+        6
+      ],
+      "dtype": "float32"
+    },
+    "prefill__layer_02_mamba": {
+      "shape": [
+        1,
+        6,
+        2688
+      ],
+      "dtype": "float32"
+    },
+    "prefill__layer_05_attention": {
+      "shape": [
+        1,
+        6,
+        2688
+      ],
+      "dtype": "float32"
+    },
+    "prefill__layer_05_attn_k_cache": {
+      "shape": [
+        1,
+        2,
+        6,
+        128
+      ],
+      "dtype": "float32"
+    },
+    "prefill__layer_05_attn_v_cache": {
+      "shape": [
+        1,
+        2,
+        6,
+        128
+      ],
+      "dtype": "float32"
+    },
+    "prefill__layer_06_moe": {
+      "shape": [
+        1,
+        6,
+        2688
+      ],
+      "dtype": "float32"
+    },
+    "prefill__layer_06_moe_router_logits": {
+      "shape": [
+        6,
+        128
+      ],
+      "dtype": "float32"
+    },
+    "prefill__layer_06_moe_topk_indices": {
+      "shape": [
+        6,
+        6
+      ],
+      "dtype": "int32"
+    },
+    "prefill__layer_06_moe_topk_weights": {
+      "shape": [
+        6,
+        6
+      ],
+      "dtype": "float32"
+    },
+    "prefill__layer_51_moe": {
+      "shape": [
+        1,
+        6,
+        2688
+      ],
+      "dtype": "float32"
+    },
+    "prefill__layer_51_moe_router_logits": {
+      "shape": [
+        6,
+        128
+      ],
+      "dtype": "float32"
+    },
+    "prefill__layer_51_moe_topk_indices": {
+      "shape": [
+        6,
+        6
+      ],
+      "dtype": "int32"
+    },
+    "prefill__layer_51_moe_topk_weights": {
+      "shape": [
+        6,
+        6
+      ],
+      "dtype": "float32"
+    },
+    "prefill__norm_f": {
+      "shape": [
+        1,
+        6,
+        2688
+      ],
+      "dtype": "float32"
+    }
+  },
+  "npz_path": "tests/golden_ref/micro_oracle.npz",
+  "npz_bytes": 4861126
+}

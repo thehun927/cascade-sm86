@@ -55,3 +55,26 @@
 - Verified every chat prompt's `input_ids` matches `tokenizer.apply_chat_template(..., tokenize=True)` identically (no spurious BOS before `<|im_start|>`).
 - **Next action:** Write `tools/generate_golden_ref.py` (CPU-only zero-copy `safetensors` `mmap` for routed experts + ~4.4 GB resident non-expert core, per Amendment A3), run bit-exact synthetic self-test + 16-token CPU/mmap smoke test to measure real latency, finalize `max_new_tokens` per Amendment A2, and run full golden reference + micro-oracle generation.
 
+### [2026-12-19T04:13:00-05:00] Step 4a — Reference Generator Self-Test, Smoke Test, Micro-Oracle & Amendment A2 Lengths (COMPLETE)
+- Created `tools/generate_golden_ref.py` (CPU-only BF16 resident core + zero-copy read-only `safetensors` mmap for all 2,944 routed experts via `MmapNemotronHExperts`, `threads=8`, per Amendment A3).
+- **Mandatory synthetic self-test:** **PASS — exact bit-for-bit match** (`prefill_max_abs_diff = 0.0`, `decode_max_abs_diff = 0.0`, identical token IDs over 50-tok multi-chunk prefill + 8 decode steps vs `NemotronHForCausalLM.from_pretrained(..., dtype=torch.bfloat16, experts_implementation="eager")`).
+- **Smoke benchmark (`tests/golden_ref/smoke_report.json`, CPU-only BF16 mmap, Ryzen 7 7800X3D, 8 threads):**
+  - Model load: **`0.74s`** (`RssAnon: 4,745 MiB`, `VmSwap: 0 MiB`).
+  - `raw_01_micro` (6 prompt tok, 16 decode tok, cold page cache): `prefill = 4.36s`, `decode = 1.96 tok/s` (`0.489s/tok` median); completes `" Paris."`.
+  - `raw_03_mamba_multichunk` (210 prompt tok > 128 chunk, 16 decode tok): `prefill = 29.12s` (warming page cache), **warm decode = `4.21 tok/s` (`0.208s/tok` median)**.
+  - `long_01_needle_2k` (2,466 prompt tok, 16 decode tok): **warm prefill = `29.47s` (`83.68 tok/s`)**, **warm decode = `3.58 tok/s` (`0.232s/tok` median)**; accurately retrieved `COBALT-MERIDIAN-4...` needle!
+  - Memory footprint stayed safe throughout (`RssAnon ~4.2–4.8 GiB`, `RssFile ~47–50 GiB` evictable page cache, `VmSwap <= 1.45 GiB`).
+- **Phase 2 Bring-Up Micro-Oracle (`--mode oracle`):**
+  - Generated `tests/golden_ref/micro_oracle.npz` (4.86 MiB, 42 FP32/INT32 tensors) + `tests/golden_ref/micro_oracle_meta.json` on `raw_01_micro`, capturing **both prefill and cached decode step 1** activations across `embeddings`, `layer_00_mamba` (+ FP32 SSM state & conv state), `layer_01_moe` (+ router logits, top-6 indices & weights), `layer_02_mamba`, `layer_05_attention` (+ NoPE KV cache), `layer_06_moe`, `layer_51_moe`, `norm_f`, and full 131,072-vocab FP32 `last_logits`.
+- **Amendment A2 Finalized Generation Lengths (`tests/golden_prompts.json`):**
+  - Based on measured `3.58–4.21 tok/s` warm CPU/mmap decode (~2.1 min per 512 tokens):
+    - **`512` tokens (8 flagship prompts):** `raw_02_code_cont`, `raw_03_mamba_multichunk`, `chat_02_think_logic`, `code_01_python_bugfix`, `code_04_think_algo`, `term_01_systemd_debug`, `state_01_registers`, `state_02_arithmetic_think` — directly meets Gate 2's 512-token long-horizon greedy parity criterion across all categories and modes.
+    - **`256` tokens (10 concise/structured prompts):** `raw_01_micro`, `chat_01_instruct_short`, `chat_03_multiturn_instruct`, `chat_04_json_structured`, `chat_05_tool_call`, `code_02_cuda_sm86`, `code_03_git_diff`, `term_02_bash_pipeline`, `term_03_git_recovery`, `state_03_kv_mutations` — most instruct prompts terminate early on `EOS=11`.
+    - **`128` tokens (2 long-context needle prompts):** `long_01_needle_2k`, `long_02_needle_8k` — concise exact retrieval answers.
+  - Estimated total wall-clock time: `~12–18 min` (worst-case cap ~29 min if zero prompts hit EOS).
+- **Next action:** Execute full 20-prompt golden reference generation (`tools/generate_golden_ref.py --mode full --threads 8 --skip-self-test`) into `tests/golden_ref/`.
+
+### [2026-12-19T04:14:00-05:00] Step 4b — Full 20-Prompt Golden Reference Generation (IN PROGRESS)
+- Running `tools/generate_golden_ref.py --mode full --threads 8 --skip-self-test` in background (resumable per-prompt output in `tests/golden_ref/<id>.json`).
+
+

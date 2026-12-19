@@ -43,3 +43,32 @@
   - `long_01_needle_2k` (2,466 prompt tok): **`31/31` (`100.0%` exact match, `EOS=11`)**
 - **Conclusion:** Conversion and `nemotron_h_moe` runtime execution are verified sound; keeping Mamba layers BF16 preserved exact long-context & tool-call greedy outputs.
 - **Next action:** Step 5 — verify clean GPU window (`nvidia-smi`), run offload sweep (`-ncmoe`, `-ctk/-ctv`, plus `--moe-cache-mib` / `--moe-cache-fit`) and measure decode tok/s, prefill tok/s, VRAM, and RAM at `4k / 32k / 128k (headline) / 256k` into `docs/phase1_baseline.md`.
+
+### [2026-12-19T05:33:00-05:00] Step 5 — Stock llama.cpp Offload Sweep & Context Scaling Benchmarks (COMPLETE — GATE 1 PASS)
+- **GPU window verified clean before and after:** RTX 3070 `443 MiB` used / `7,411 MiB` free (`kwin_wayland` `69 MiB` only; `mabel-voice` and `ComfyUI` stopped throughout).
+- **Model benchmarked:** `models/gguf/Nemotron-Labs-Cascade-3-30B-A3B-IQ4_NL-ssmBF16.gguf` (`18.161 GiB`, `4.9382 bpw`, Mamba BF16/F32, 32-wide `IQ4_NL` routed experts).
+- **Two major stock `llama.cpp` (`b1c0806`) baseline findings recorded in `docs/phase1_baseline.md` & `bench/phase1_baseline.json`:**
+  1. Stock `llama.cpp`'s in-graph CUDA MoE VRAM cache + concurrent CPU miss sharing (`--moe-cache-fit` / `--moe-cache-mib` + `--moe-cache-cpu-share 0.85` + `-lm none` pinned host experts) outperforms classic `-ncmoe` static layer offload by **+1.6–2.0×** on decode and **+2.3–3.0×** on prefill.
+  2. **`f16` KV cache dramatically beats `q8_0` KV on Ampere `sm_86` FlashAttention** at long context (`+46%` at 128k: `59.22` vs `40.59 tok/s`; `+71.5%` at 256k: `52.18` vs `30.43 tok/s`) because Cascade-3 has only 6 attention layers × 2 KV heads (`768 MiB` at 128k, `1.50 GiB` at 256k — fits comfortably in 8 GB VRAM alongside the BF16 Mamba core and MoE cache).
+- **Measured Headline Results (Best Stock Config per Context Tier, actual filled contexts, `f16` KV, `threads=8`):**
+  - **4k** (`3,835` tok, `--moe-cache-fit --moe-cache-cpu-share 0.85`): prefill **`2,550.7 tok/s`**, decode **`68.58 tok/s`**, VRAM `6,789 / 6,308 MiB`, RAM `17.00 GiB`.
+  - **32k** (`32,251` tok, `--moe-cache-fit --moe-cache-cpu-share 0.85`): prefill **`1,821.2 tok/s`** (`2,569.1` w/ `q8_0` KV `-ub 4096`), decode **`62.19 tok/s`**, VRAM `6,823 / 6,342 MiB`, RAM `17.01 GiB`.
+  - **128k (HEADLINE — auto-fit, `130,478` tok):** prefill **`1,532.6 tok/s`**, decode **`59.22 tok/s`** (`40.59` w/ `q8_0` KV; `35.97` classic `llama-bench -ncmoe 45`), VRAM `6,857 / 6,376 MiB`, RAM `17.40 GiB` -> **1.5× Gate 3 target = `88.8 tok/s`**.
+  - **128k (HEADLINE — tuned cache, `130,478` tok, `--moe-cache-mib 2200 --moe-cache-cpu-share 0.85 -lm none -b 2048 -ub 2048`):** prefill **`1,536.3 tok/s`**, decode **`63.18 tok/s`**, VRAM `7,611 / 7,130 MiB` (`6.96 GiB` proc), RAM `17.39 GiB` -> **1.5× Gate 3 target = `94.8 tok/s`**.
+  - **256k** (`261,444` tok, `--moe-cache-fit --moe-cache-cpu-share 0.85`): prefill **`894.3 tok/s`**, decode **`52.18 tok/s`** (`30.43` w/ `q8_0` KV; `26.73` classic `llama-bench -ncmoe 45`), VRAM `6,789 / 6,308 MiB`, RAM `17.39 GiB` -> **1.5× Gate 3 target = `78.3 tok/s`**.
+
+---
+
+## Phase 1 Summary — READY FOR REVIEW (Gate 1 PASS — Case (a))
+
+- **Branch:** `phase1-llamacpp-baseline` (branched from `master` `cea0a04`; local commits only, not merged, not pushed).
+- **Gate 1 Verdict:** **PASS (Case (a))** — stock `llama.cpp` (`b1c0806`) converts and executes Cascade-3 cleanly with 0 critical metadata mismatches, exact greedy parity on code/tool-call/2.5k-needle golden checks, and **`59.2–63.2 tok/s` decode / `1,536 tok/s` prefill at 128k filled context** (`52.2 tok/s` at 256k).
+- **Artifacts delivered:**
+  - `models/gguf/Nemotron-Labs-Cascade-3-30B-A3B-BF16.gguf` (gitignored, `58.842 GiB`)
+  - `models/gguf/Nemotron-Labs-Cascade-3-30B-A3B-IQ4_NL-ssmBF16.gguf` (gitignored, `18.161 GiB`, Mamba BF16/F32, 32-wide `IQ4_NL` experts — also ready for `cascade-mabel-3070`)
+  - `tools/audit_gguf_metadata.py` -> `docs/phase1_conversion.md`, `docs/phase1_conversion.json`
+  - `tools/check_gguf_golden.py` -> `docs/phase1_spotcheck.json`
+  - `bench/run_phase1_baseline.py` -> `bench/phase1_baseline.json`, `docs/phase1_baseline.md`
+  - `docs/PHASE1_STATUS.md`
+- **Next action:** Phase 1 complete and ready for Mabel's review and Attila's **Gate 1 Go / No-Go decision** ("is the prize worth the build?" given the `59.2–63.2 tok/s` 128k stock `llama.cpp` ceiling -> `88.8–94.8 tok/s` 1.5× Gate 3 bar).
+

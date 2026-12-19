@@ -805,6 +805,143 @@ int run_eval_golden(const std::string& model_dir, const std::string& tasks_json_
     return 0;
 }
 
+// Diagnostic Experiment 2: step-by-step T=1 teacher-forced next-token match across all 4,165 ref tokens.
+// Uses the exact unmodified CascadeEngine::forward_tokens path (zero kernel/math changes).
+int run_eval_teacher_forced(const std::string& model_dir, const std::string& tasks_json_path, const std::string& out_dir) {
+    const auto cfg = cascade::load_model_config(model_dir);
+    const auto tasks_doc = cascade::parse_json_file(tasks_json_path);
+    const int max_seq_len = static_cast<int>(tasks_doc.at("max_seq_len").int_val);
+    const int max_chunk = static_cast<int>(tasks_doc.at("max_chunk_tokens").int_val);
+
+    cascade::LoadOptions opts;
+    opts.load_embeddings = true;
+    opts.load_lm_head = true;
+    opts.load_all_layers = true;
+
+    cascade::ModelWeights weights;
+    weights.load_safetensors(model_dir, cfg, opts);
+    cascade::CascadeEngine engine;
+    engine.init(weights, max_seq_len, max_chunk);
+
+    size_t free_b = 0, total_b = 0;
+    CUDA_CHECK(cudaMemGetInfo(&free_b, &total_b));
+    std::printf("[tf-ours] Model ready | VRAM free=%.1f / %.1f MiB\n",
+                static_cast<double>(free_b) / (1024.0 * 1024.0),
+                static_cast<double>(total_b) / (1024.0 * 1024.0));
+    std::fflush(stdout);
+
+    const auto& prompts = tasks_doc.at("prompts").arr_val;
+    const size_t n_prompts = prompts.size();
+
+    for (size_t pi = 0; pi < n_prompts; ++pi) {
+        const auto& p = prompts[pi];
+        const std::string pid = p.at("id").str_val;
+        std::vector<int32_t> input_ids, ref_gen;
+        for (const auto& x : p.at("input_ids").arr_val) input_ids.push_back(static_cast<int32_t>(x.int_val));
+        for (const auto& x : p.at("ref_generated_ids").arr_val) ref_gen.push_back(static_cast<int32_t>(x.int_val));
+
+        engine.reset_state();
+        std::vector<float> logits;
+        const auto t0 = std::chrono::steady_clock::now();
+
+        struct Mismatch {
+            int step;
+            int32_t ref_id;
+            TopKRecord top5;
+            float logit_at_ref;
+            float gap_to_ref;
+        };
+        std::vector<Mismatch> mismatches;
+        int matches = 0;
+        TopKRecord step46_top5;
+        bool has_step46 = false;
+
+        for (size_t s = 0; s < ref_gen.size(); ++s) {
+            if (s == 0) {
+                engine.forward_tokens(input_ids.data(), static_cast<int>(input_ids.size()), logits, nullptr, nullptr);
+            } else {
+                const int32_t prev_ref = ref_gen[s - 1];
+                engine.forward_tokens(&prev_ref, 1, logits, nullptr, nullptr);
+            }
+            const TopKRecord t5 = extract_topk(logits, 5);
+            if (pid == "raw_01_micro" && s == 46) {
+                step46_top5 = t5;
+                has_step46 = true;
+            }
+            if (t5.ids[0] == ref_gen[s]) {
+                ++matches;
+            } else {
+                const float l_ref = logits[ref_gen[s]];
+                mismatches.push_back(Mismatch{
+                    static_cast<int>(s), ref_gen[s], t5, l_ref, t5.vals[0] - l_ref
+                });
+            }
+        }
+        const double wall_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+
+        const std::string out_path = out_dir + "/" + pid + "_tf.json";
+        std::ofstream ofs(out_path);
+        if (!ofs) throw std::runtime_error("Failed to open TF output file: " + out_path);
+
+        auto write_i32_arr = [&](const std::vector<int32_t>& a) {
+            ofs << "[";
+            for (size_t i = 0; i < a.size(); ++i) { if (i) ofs << ","; ofs << a[i]; }
+            ofs << "]";
+        };
+        auto write_f32_arr = [&](const std::vector<float>& a) {
+            ofs << "[";
+            for (size_t i = 0; i < a.size(); ++i) {
+                if (i) ofs << ",";
+                char buf[32];
+                std::snprintf(buf, sizeof(buf), "%.6f", static_cast<double>(a[i]));
+                ofs << buf;
+            }
+            ofs << "]";
+        };
+
+        ofs << "{\n";
+        ofs << "  \"id\": \"" << pid << "\",\n";
+        ofs << "  \"total_steps\": " << ref_gen.size() << ",\n";
+        ofs << "  \"matches\": " << matches << ",\n";
+        ofs << "  \"match_pct\": " << (100.0 * matches / std::max<size_t>(1, ref_gen.size())) << ",\n";
+        ofs << "  \"wall_s\": " << wall_s << ",\n";
+        if (has_step46) {
+            ofs << "  \"step46_top5\": {\"ids\": "; write_i32_arr(step46_top5.ids);
+            ofs << ", \"logits\": "; write_f32_arr(step46_top5.vals);
+            ofs << ", \"margin_1_2\": " << (step46_top5.vals[0] - step46_top5.vals[1]) << "},\n";
+        }
+        ofs << "  \"mismatches\": [\n";
+        for (size_t i = 0; i < mismatches.size(); ++i) {
+            const auto& m = mismatches[i];
+            char b_lref[32], b_gap[32], b_m12[32];
+            std::snprintf(b_lref, sizeof(b_lref), "%.6f", static_cast<double>(m.logit_at_ref));
+            std::snprintf(b_gap, sizeof(b_gap), "%.6f", static_cast<double>(m.gap_to_ref));
+            std::snprintf(b_m12, sizeof(b_m12), "%.6f", static_cast<double>(m.top5.vals[0] - m.top5.vals[1]));
+            ofs << "    {\"step\": " << m.step
+                << ", \"ref_id\": " << m.ref_id
+                << ", \"cand_id\": " << m.top5.ids[0]
+                << ", \"cand_top5_ids\": "; write_i32_arr(m.top5.ids);
+            ofs << ", \"cand_top5_logits\": "; write_f32_arr(m.top5.vals);
+            ofs << ", \"cand_margin_1_2\": " << b_m12
+                << ", \"cand_logit_at_ref\": " << b_lref
+                << ", \"cand_gap_to_ref\": " << b_gap << "}";
+            if (i + 1 < mismatches.size()) ofs << ",";
+            ofs << "\n";
+        }
+        ofs << "  ]\n";
+        ofs << "}\n";
+        ofs.close();
+
+        std::printf("[%02zu/%02zu] %-26s TF match=%3d/%3zu (%6.2f%%) mismatches=%2zu (%.1fs)\n",
+                    pi + 1, n_prompts, pid.c_str(), matches, ref_gen.size(),
+                    100.0 * matches / std::max<size_t>(1, ref_gen.size()),
+                    mismatches.size(), wall_s);
+        std::fflush(stdout);
+    }
+
+    return 0;
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -834,6 +971,9 @@ int main(int argc, char** argv) {
         if (argc >= 5 && std::strcmp(argv[1], "--eval-golden") == 0) {
             return run_eval_golden(argv[2], argv[3], argv[4]);
         }
+        if (argc >= 5 && std::strcmp(argv[1], "--eval-teacher-forced") == 0) {
+            return run_eval_teacher_forced(argv[2], argv[3], argv[4]);
+        }
         std::printf("cascade_engine (Cascade-Mabel Phase 2 sm_86 correctness skeleton)\n");
         std::printf("Usage:\n");
         std::printf("  %s --self-test-empty\n", argv[0]);
@@ -844,6 +984,7 @@ int main(int argc, char** argv) {
         std::printf("  %s --test-mamba <model_dir> <io_dir>\n", argv[0]);
         std::printf("  %s --test-full52 <model_dir> <io_dir>\n", argv[0]);
         std::printf("  %s --eval-golden <model_dir> <tasks_json> <out_dir>\n", argv[0]);
+        std::printf("  %s --eval-teacher-forced <model_dir> <tasks_json> <out_dir>\n", argv[0]);
         return 0;
     } catch (const std::exception& e) {
         std::fprintf(stderr, "FATAL: %s\n", e.what());

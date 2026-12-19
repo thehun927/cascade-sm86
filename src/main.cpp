@@ -840,6 +840,23 @@ int run_eval_teacher_forced(const std::string& model_dir, const std::string& tas
         for (const auto& x : p.at("input_ids").arr_val) input_ids.push_back(static_cast<int32_t>(x.int_val));
         for (const auto& x : p.at("ref_generated_ids").arr_val) ref_gen.push_back(static_cast<int32_t>(x.int_val));
 
+        // Optional: per-step reference top-5 token IDs for exact 4,165-step top-5 logit cosine (Carbon C2'').
+        std::vector<std::vector<int32_t>> ref_top5_ids_all;
+        if (p.has("ref_all_steps_top5_ids")) {
+            const auto& arr = p.at("ref_all_steps_top5_ids").arr_val;
+            ref_top5_ids_all.reserve(arr.size());
+            for (const auto& s_arr : arr) {
+                std::vector<int32_t> row;
+                row.reserve(s_arr.arr_val.size());
+                for (const auto& tid : s_arr.arr_val) row.push_back(static_cast<int32_t>(tid.int_val));
+                ref_top5_ids_all.push_back(std::move(row));
+            }
+        }
+        std::vector<std::vector<float>> got_at_ref_top5_all;
+        if (!ref_top5_ids_all.empty()) {
+            got_at_ref_top5_all.reserve(ref_gen.size());
+        }
+
         engine.reset_state();
         std::vector<float> logits;
         const auto t0 = std::chrono::steady_clock::now();
@@ -862,6 +879,12 @@ int run_eval_teacher_forced(const std::string& model_dir, const std::string& tas
             } else {
                 const int32_t prev_ref = ref_gen[s - 1];
                 engine.forward_tokens(&prev_ref, 1, logits, nullptr, nullptr);
+            }
+            if (s < ref_top5_ids_all.size()) {
+                std::vector<float> vals;
+                vals.reserve(ref_top5_ids_all[s].size());
+                for (int32_t tid : ref_top5_ids_all[s]) vals.push_back(logits[tid]);
+                got_at_ref_top5_all.push_back(std::move(vals));
             }
             const TopKRecord t5 = extract_topk(logits, 5);
             if (pid == "raw_01_micro" && s == 46) {
@@ -928,7 +951,18 @@ int run_eval_teacher_forced(const std::string& model_dir, const std::string& tas
             if (i + 1 < mismatches.size()) ofs << ",";
             ofs << "\n";
         }
-        ofs << "  ]\n";
+        ofs << "  ]";
+        if (!got_at_ref_top5_all.empty()) {
+            ofs << ",\n  \"got_logits_at_ref_top5\": [\n";
+            for (size_t i = 0; i < got_at_ref_top5_all.size(); ++i) {
+                ofs << "    "; write_f32_arr(got_at_ref_top5_all[i]);
+                if (i + 1 < got_at_ref_top5_all.size()) ofs << ",";
+                ofs << "\n";
+            }
+            ofs << "  ]\n";
+        } else {
+            ofs << "\n";
+        }
         ofs << "}\n";
         ofs.close();
 
@@ -939,6 +973,95 @@ int run_eval_teacher_forced(const std::string& model_dir, const std::string& tas
         std::fflush(stdout);
     }
 
+    return 0;
+}
+
+// Carbon Condition Diagnostic: direct L=0..51 trace of layer outputs, Mamba-2 FP32 ssm_states,
+// and all 23 MoE router logits/top-6 sets across prefill + teacher-forced decode steps.
+int run_trace_steps(const std::string& model_dir, const std::string& spec_json_path, const std::string& out_dir) {
+    const auto cfg = cascade::load_model_config(model_dir);
+    const auto spec = cascade::parse_json_file(spec_json_path);
+    const std::string pid = spec.at("id").str_val;
+    const int max_seq_len = static_cast<int>(spec.at("max_seq_len").int_val);
+    const bool dump_ssm_all = spec.has("dump_ssm_all_steps") ? spec.at("dump_ssm_all_steps").bool_val : true;
+
+    std::vector<int32_t> input_ids, feed_tokens;
+    for (const auto& x : spec.at("input_ids").arr_val) input_ids.push_back(static_cast<int32_t>(x.int_val));
+    if (spec.has("feed_tokens")) {
+        for (const auto& x : spec.at("feed_tokens").arr_val) feed_tokens.push_back(static_cast<int32_t>(x.int_val));
+    }
+    std::vector<int> ssm_steps;
+    if (spec.has("ssm_steps")) {
+        for (const auto& x : spec.at("ssm_steps").arr_val) ssm_steps.push_back(static_cast<int>(x.int_val));
+    }
+    auto want_ssm_at = [&](int step) {
+        if (dump_ssm_all) return true;
+        for (int s : ssm_steps) if (s == step) return true;
+        return false;
+    };
+
+    cascade::LoadOptions opts;
+    opts.load_embeddings = true;
+    opts.load_lm_head = true;
+    opts.load_all_layers = true;
+
+    cascade::ModelWeights weights;
+    weights.load_safetensors(model_dir, cfg, opts);
+    cascade::CascadeEngine engine;
+    engine.init(weights, max_seq_len, /*max_chunk_tokens=*/512);
+    engine.reset_state();
+
+    const size_t ssm_elems = static_cast<size_t>(cfg.mamba_num_heads) * cfg.mamba_head_dim * cfg.ssm_state_size;
+    std::vector<float> h_ssm_tmp(ssm_elems);
+
+    int cur_step = 0;
+    cascade::ForwardHooks hooks;
+    for (int l = 0; l < cfg.num_hidden_layers; ++l) {
+        if (cfg.layer_types[l] == cascade::LayerType::MoE) {
+            hooks.capture_moe_debug_for_layer[l] = true;
+        }
+    }
+    hooks.on_layer_out = [&](int lidx, const cascade::bf16_t* d_out, int T, const cascade::MoeDebugOut* dbg) {
+        char pfx[64];
+        std::snprintf(pfx, sizeof(pfx), "s%03d_L%02d", cur_step, lidx);
+        const std::string base = out_dir + "/" + std::string(pfx);
+        auto v = download_bf16_as_f32(d_out, static_cast<size_t>(T) * cfg.hidden_size);
+        cascade::write_raw_file(base + "_out.bin", v.data(), v.size());
+
+        if (dbg != nullptr) {
+            cascade::write_raw_file(base + "_rlogits.bin", dbg->router_logits.data(), dbg->router_logits.size());
+            cascade::write_raw_file(base + "_topk_idx.bin", dbg->topk_indices.data(), dbg->topk_indices.size());
+        }
+        if (cfg.layer_types[lidx] == cascade::LayerType::Mamba2 && want_ssm_at(cur_step)) {
+            const int mslot = cfg.layer_type_slot[lidx];
+            CUDA_CHECK(cudaMemcpy(h_ssm_tmp.data(), engine.state().d_ssm_state[mslot],
+                                  ssm_elems * sizeof(float), cudaMemcpyDeviceToHost));
+            cascade::write_raw_file(base + "_ssm.bin", h_ssm_tmp.data(), h_ssm_tmp.size());
+        }
+    };
+    hooks.on_norm_f = [&](const cascade::bf16_t* d_nf, int T) {
+        char pfx[64];
+        std::snprintf(pfx, sizeof(pfx), "s%03d_norm_f.bin", cur_step);
+        auto v = download_bf16_as_f32(d_nf, static_cast<size_t>(T) * cfg.hidden_size);
+        cascade::write_raw_file(out_dir + "/" + std::string(pfx), v.data(), v.size());
+    };
+
+    const int n_steps = 1 + static_cast<int>(feed_tokens.size());
+    std::vector<float> logits;
+    for (int s = 0; s < n_steps; ++s) {
+        cur_step = s;
+        if (s == 0) {
+            engine.forward_tokens(input_ids.data(), static_cast<int>(input_ids.size()), logits, nullptr, &hooks);
+        } else {
+            const int32_t tok = feed_tokens[s - 1];
+            engine.forward_tokens(&tok, 1, logits, nullptr, &hooks);
+        }
+        char lbuf[64];
+        std::snprintf(lbuf, sizeof(lbuf), "s%03d_last_logits.bin", s);
+        cascade::write_raw_file(out_dir + "/" + std::string(lbuf), logits.data(), logits.size());
+    }
+
+    std::printf("[trace] %s: traced %d step(s) x 52 layers -> %s\n", pid.c_str(), n_steps, out_dir.c_str());
     return 0;
 }
 
@@ -974,6 +1097,9 @@ int main(int argc, char** argv) {
         if (argc >= 5 && std::strcmp(argv[1], "--eval-teacher-forced") == 0) {
             return run_eval_teacher_forced(argv[2], argv[3], argv[4]);
         }
+        if (argc >= 5 && std::strcmp(argv[1], "--trace-steps") == 0) {
+            return run_trace_steps(argv[2], argv[3], argv[4]);
+        }
         std::printf("cascade_engine (Cascade-Mabel Phase 2 sm_86 correctness skeleton)\n");
         std::printf("Usage:\n");
         std::printf("  %s --self-test-empty\n", argv[0]);
@@ -985,6 +1111,7 @@ int main(int argc, char** argv) {
         std::printf("  %s --test-full52 <model_dir> <io_dir>\n", argv[0]);
         std::printf("  %s --eval-golden <model_dir> <tasks_json> <out_dir>\n", argv[0]);
         std::printf("  %s --eval-teacher-forced <model_dir> <tasks_json> <out_dir>\n", argv[0]);
+        std::printf("  %s --trace-steps <model_dir> <spec_json> <out_dir>\n", argv[0]);
         return 0;
     } catch (const std::exception& e) {
         std::fprintf(stderr, "FATAL: %s\n", e.what());

@@ -5,6 +5,7 @@
 #include "runtime_state.h"
 #include "safetensors_loader.h"
 
+#include <cstddef>
 #include <cstdint>
 #include <vector>
 
@@ -37,12 +38,19 @@ public:
 
     RuntimeState& state() { return state_; }
     const RuntimeState& state() const { return state_; }
+    size_t workspace_vram_bytes() const { return workspace_bytes_; }
 
 private:
     const ModelWeights* weights_ = nullptr;
     RuntimeState state_;
     cublasHandle_t cublas_ = nullptr;
     int max_chunk_tokens_ = 0;
+
+    // Shared scratch buffers allocated once in init()
+    int32_t* d_token_ids_ = nullptr; // [max_chunk_tokens]
+    bf16_t* d_norm_buf_ = nullptr;   // [max_chunk_tokens, 2688]
+    bf16_t* d_mixer_out_ = nullptr;  // [max_chunk_tokens, 2688]
+    size_t workspace_bytes_ = 0;
 };
 
 } // namespace cascade

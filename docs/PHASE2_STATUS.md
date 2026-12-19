@@ -40,3 +40,19 @@
   - GPU check (`nvidia-smi` clean: `445 MiB` used / `7410 MiB` free; `mabel-voice` and `ComfyUI` not running): detected `NVIDIA GeForce RTX 3070 (sm_86, 7.67 GiB VRAM)`, `7249.6 MiB` free via `cudaMemGetInfo`, `CUDA runtime=13050, cuBLAS=131100`, `scaffold_ping() = 86 -> PASS`.
 - **Result:** PASS. Empty scaffold compiles and runs cleanly on `sm_86`.
 - **Next action:** Step 4a — Implement JSON parser, `ModelConfig`, HF Safetensors BF16 loader, Embedding, RMSNorm, `linear_bf16`, and LM Head; verify against frozen `tests/golden_ref/micro_oracle.npz` (`embeddings`, `norm_f`, `last_logits`). Also generate the read-only anchored Layer-04 input fixture (`tests/phase2_layer_inputs.npz`, frozen `tests/golden_ref/` untouched) for Step 4b Attention-first bring-up.
+
+### [2026-12-19T06:09:55-05:00] Step 4a — Loader, Embeddings, RMSNorm, Linear & LM Head + Anchored Input Fixture (COMPLETE — PASS)
+- Implemented zero-dependency JSON parser (`src/json_min.cpp`), `ModelConfig` loader/validator (`src/model_config.cpp`), HF Safetensors BF16 multi-shard `mmap` + VRAM core uploader (`src/safetensors_loader.cpp`), persistent GPU state allocator (`src/runtime_state.cpp`), cuBLAS GEMM wrappers (`kernels/linear.cu`, `CUBLAS_PEDANTIC_MATH` + `CUBLAS_COMPUTE_32F`), Embedding/RMSNorm/cast/residual kernels (`kernels/rmsnorm.cu`), and `forward_embeddings` / `forward_lm_head` (`src/engine.cpp`).
+- **Full 52-layer core load on RTX 3070 (`tests/test_phase2_bringup.py --stage 4a --all-core`):**
+  - Indexed `6,243/6,243` tensors across 13 safetensors shards (`0` shape/dtype mismatches); resident BF16+FP32 core = `4,219.05 MiB` (`4.120 GiB`), state = `49.66 MiB`, workspace = `0.66 MiB`, **`2,847.6 MiB` VRAM still free** out of `7,853.6 MiB`.
+  - `prefill__embeddings`: `max_abs = 0.0000e+00`, `cos = 1.00000000` (bit-exact)
+  - `decode1__embeddings`: `max_abs = 0.0000e+00`, `cos = 1.00000000` (bit-exact)
+  - `prefill__norm_f`: `max_abs = 0.0000e+00`, `cos = 1.00000000` (bit-exact)
+  - `decode1__norm_f`: `max_abs = 0.0000e+00`, `cos = 1.00000000` (bit-exact)
+  - `prefill__last_logits`: `max_abs = 3.1243e-02`, `rel_l2 = 1.6452e-03`, `cos = 0.99999865`, **`top5_cos = 0.99999967`**, exact top-5 `[6993, 1261, 1058, 1603, 2880]`
+  - `decode1__last_logits`: `max_abs = 6.0690e-02`, `rel_l2 = 1.6593e-03`, `cos = 0.99999862`, **`top5_cos = 0.99999923`**, exact argmax `2613`
+- **Read-only anchored Phase 2 fixture (`tools/generate_phase2_fixture.py` -> `tests/phase2_layer_inputs.npz`, 47 supplementary tensors, 2.51 MB; frozen `tests/golden_ref/` 100% untouched):**
+  - Verified **`0.000000e+00` bit-exact anchor match on 19/19 overlapping non-aliased tensors** against frozen `tests/golden_ref/micro_oracle.npz` (including `layer_05_attention`, `layer_05_attn_k_cache`, `layer_05_attn_v_cache`).
+  - Confirmed un-aliased `prefill__layer_00_mamba_ssm_state_true` differs from `decode1__layer_00_mamba_ssm_state` by `max_abs = 243.4910`.
+- **Result:** PASS.
+- **Next action:** Step 4b — Bring up NoPE GQA Attention layers (`kernels/attention.cu`, `forward_attention_layer`), verify Layer 5 prefill + decode1 + KV cache against frozen `tests/golden_ref/micro_oracle.npz` and verify all 6 attention layers `{5, 12, 19, 26, 33, 42}`.

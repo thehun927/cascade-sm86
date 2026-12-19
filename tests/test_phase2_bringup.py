@@ -1,0 +1,93 @@
+#!/usr/bin/env python3
+"""Phase 2 Step 4 per-layer bring-up test driver against frozen micro_oracle.npz."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import subprocess
+import sys
+from pathlib import Path
+
+import numpy as np
+
+
+def cosine(a: np.ndarray, b: np.ndarray) -> float:
+    af = a.astype(np.float64).ravel()
+    bf = b.astype(np.float64).ravel()
+    denom = np.linalg.norm(af) * np.linalg.norm(bf)
+    return float(np.dot(af, bf) / denom) if denom > 0 else 1.0
+
+
+def topk_cosine(got: np.ndarray, ref: np.ndarray, k: int = 5) -> tuple[float, list[int], list[int]]:
+    ref_top = np.argsort(ref)[::-1][:k]
+    got_top = np.argsort(got)[::-1][:k]
+    return cosine(got[ref_top], ref[ref_top]), [int(x) for x in got_top], [int(x) for x in ref_top]
+
+
+def check_tensor(label: str, got: np.ndarray, ref: np.ndarray, min_cos: float, max_rel_l2: float) -> bool:
+    assert got.shape == ref.shape, f"{label}: shape mismatch got={got.shape} ref={ref.shape}"
+    max_abs = float(np.abs(got - ref).max())
+    rel_l2 = float(np.linalg.norm(got - ref) / (np.linalg.norm(ref) + 1e-12))
+    cos = cosine(got, ref)
+    ok = (cos >= min_cos) and (rel_l2 <= max_rel_l2) and np.all(np.isfinite(got))
+    status = "PASS" if ok else "FAIL"
+    print(f"  [{status}] {label:36s} max_abs={max_abs:10.4e} rel_l2={rel_l2:10.4e} cos={cos:.8f}")
+    return ok
+
+
+def run_foundation(bin_path: Path, model_dir: Path, all_core: bool) -> bool:
+    print("=== Step 4a: Loader + Embeddings + RMSNorm + LM Head ===")
+    oracle = np.load("tests/golden_ref/micro_oracle.npz")
+    meta = json.loads(Path("tests/golden_ref/micro_oracle_meta.json").read_text())
+
+    io_dir = Path("/tmp/opencode/phase2_4a")
+    io_dir.mkdir(parents=True, exist_ok=True)
+
+    np.array(meta["input_ids"], dtype=np.int32).tofile(io_dir / "prefill_input_ids.bin")
+    np.array([meta["prefill_next_token_id"]], dtype=np.int32).tofile(io_dir / "decode1_input_ids.bin")
+    oracle["prefill__layer_51_moe"].astype(np.float32).tofile(io_dir / "prefill_layer51_in.bin")
+    oracle["decode1__layer_51_moe"].astype(np.float32).tofile(io_dir / "decode1_layer51_in.bin")
+
+    cmd = [str(bin_path), "--test-foundation", str(model_dir), str(io_dir)]
+    if all_core:
+        cmd.append("--all-core")
+    subprocess.run(cmd, check=True)
+
+    ok = True
+    for tag in ("prefill", "decode1"):
+        ref_emb = oracle[f"{tag}__embeddings"]
+        got_emb = np.fromfile(io_dir / f"{tag}_embeddings_out.bin", dtype=np.float32).reshape(ref_emb.shape)
+        ok &= check_tensor(f"{tag}__embeddings", got_emb, ref_emb, min_cos=0.9999999, max_rel_l2=1e-6)
+
+        ref_nf = oracle[f"{tag}__norm_f"]
+        got_nf = np.fromfile(io_dir / f"{tag}_norm_f_out.bin", dtype=np.float32).reshape(ref_nf.shape)
+        ok &= check_tensor(f"{tag}__norm_f", got_nf, ref_nf, min_cos=0.999999, max_rel_l2=1e-3)
+
+        ref_lg = oracle[f"{tag}__last_logits"]
+        got_lg = np.fromfile(io_dir / f"{tag}_last_logits_out.bin", dtype=np.float32).reshape(ref_lg.shape)
+        ok &= check_tensor(f"{tag}__last_logits", got_lg, ref_lg, min_cos=0.99999, max_rel_l2=5e-3)
+        t5_cos, got_top5, ref_top5 = topk_cosine(got_lg, ref_lg, k=5)
+        arg_ok = got_top5[0] == ref_top5[0]
+        print(f"       {tag} top5_cos={t5_cos:.8f} argmax={got_top5[0]} (ref={ref_top5[0]}) top5={got_top5} (ref={ref_top5})")
+        ok &= arg_ok and (t5_cos >= 0.9999)
+
+    print(f"Step 4a verdict: {'PASS' if ok else 'FAIL'}")
+    return ok
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description="Phase 2 Step 4 bring-up tests")
+    parser.add_argument("--stage", choices=["4a"], required=True)
+    parser.add_argument("--bin", type=Path, default=Path("build/cascade_engine"))
+    parser.add_argument("--model-dir", type=Path, default=Path("models/Nemotron-Labs-Cascade-3-30B-A3B"))
+    parser.add_argument("--all-core", action="store_true")
+    args = parser.parse_args()
+
+    if args.stage == "4a":
+        return 0 if run_foundation(args.bin, args.model_dir, args.all_core) else 1
+    return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

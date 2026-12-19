@@ -30,3 +30,16 @@
     2. `tokenizer.ggml.padding_token_id = 11` (converter followed `special_tokens_map.json` `<|im_end|>` vs `config.json`'s `0`).
     3. `nemotron_h_moe.rope.dimension_count = 84` (written by `GraniteHybridModel` base class, confirmed ignored in `src/models/nemotron-h.cpp:278-291` — true NoPE attention).
 - **Next action:** Step 4 — greedy correctness spot-check on 3 golden prompts (1 raw, 1 chat, 1 code) through both `IQ4_NL-ssmBF16` and `BF16` GGUFs vs `tests/golden_ref/`.
+
+### [2026-12-19T04:50:00-05:00] Step 4 — Greedy Correctness Spot-Check vs Phase 0 Golden Reference (COMPLETE — PASS)
+- Tool: `tools/check_gguf_golden.py` (`llama-completion --temp 0 --top-k 1 --repeat-penalty 1.0 --no-conversation --special --verbose-prompt`, `-ngl 99 -cmoe -t 8 -c 4096 -fa on`, `--override-kv tokenizer.ggml.add_bos_token=bool:false` for chat prompts).
+- **100% prompt `input_ids` exact match** verified on every prompt via `--verbose-prompt`.
+- **Primary 3-prompt spot-check (`docs/phase1_spotcheck.json`) — BOTH `BF16.gguf` and `IQ4_NL-ssmBF16.gguf`:**
+  - `raw_02_code_cont` (raw, 37 prompt tok): **75/304 prefix exact** (24.7%) vs PyTorch CPU BF16 on **both** `BF16.gguf` and `IQ4_NL-ssmBF16.gguf` (both hit the same token-75 tie `',' -> ']\n'`; `BF16.gguf` vs `IQ4_NL-ssmBF16.gguf` matched **90 consecutive tokens**; both stopped cleanly on `EOS=11`).
+  - `chat_01_instruct_short` (chat, 40 prompt tok): **5/63 prefix exact** on **both** `BF16.gguf` and `IQ4_NL-ssmBF16.gguf` — Phase 0 `first_steps_top5[5]` confirmed a **0.25-logit (2 BF16 ULP) tie** (`' is' = 28.25` vs `' establishes' = 28.00`), flipped identically by `llama.cpp`'s FP32 internal accumulation; both stopped cleanly on `EOS=11`.
+  - `code_02_cuda_sm86` (code, 62 prompt tok): **`71/71` (`100.0%` exact full-sequence match, `EOS=11`)** across PyTorch BF16 == `BF16.gguf` == `IQ4_NL-ssmBF16.gguf`!
+- **Bonus sanity check on `IQ4_NL-ssmBF16.gguf` (tool-call + 2.5k long-context needle):**
+  - `chat_05_tool_call` (381 prompt tok): **`52/52` (`100.0%` exact match, `EOS=11`)**
+  - `long_01_needle_2k` (2,466 prompt tok): **`31/31` (`100.0%` exact match, `EOS=11`)**
+- **Conclusion:** Conversion and `nemotron_h_moe` runtime execution are verified sound; keeping Mamba layers BF16 preserved exact long-context & tool-call greedy outputs.
+- **Next action:** Step 5 — verify clean GPU window (`nvidia-smi`), run offload sweep (`-ncmoe`, `-ctk/-ctv`, plus `--moe-cache-mib` / `--moe-cache-fit`) and measure decode tok/s, prefill tok/s, VRAM, and RAM at `4k / 32k / 128k (headline) / 256k` into `docs/phase1_baseline.md`.

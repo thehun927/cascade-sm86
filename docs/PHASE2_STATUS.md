@@ -95,3 +95,23 @@
   - All-29 non-Mamba sequential smoke pass: finite (`0` NaN/Inf, norm `1409.26`).
 - **Result:** PASS. Non-Mamba stack is solid end-to-end.
 - **Next action:** Step 4e — Bring up Mamba-2 layers LAST (`kernels/mamba2.cu`, `forward_mamba_layer`: `in_proj`, causal `conv1d`+SiLU + 4-slot `conv_state`, unified FP32 selective scan + FP32 `ssm_state`, gated group RMSNorm with gate BEFORE norm, `out_proj`), verify Layer 0 & Layer 2 against frozen `tests/golden_ref/micro_oracle.npz` (and un-aliased prefill `ssm_state` in `tests/phase2_layer_inputs.npz`), plus a multi-chunk (`T = 210 > 128`) prefill verification against PyTorch.
+
+### [2026-12-19T06:20:05-05:00] Step 4e — Mamba-2 Layers LAST (COMPLETE — PASS)
+- Implemented `kernels/mamba2.cu` (`mamba2_conv1d_silu` kernel=4 / groups=6144 with 4-slot FP32 `conv_state`, unified warp-register FP32 `mamba2_ssm_scan_f32` with `d_state = 128` + `D` skip, and `mamba2_gated_group_rmsnorm` with `norm_before_gate = False`, `n_groups = 8`, `group_size = 512`, `eps = 1e-5`) and `CascadeEngine::forward_mamba_layer` (`src/engine.cpp`).
+- **Verified results (`tests/test_phase2_bringup.py --stage 4e`, 10/10 checks PASS on first run; GPU clean `346 MiB` used / `7508 MiB` free):**
+  - Frozen `micro_oracle.npz` Layer 0 & Layer 2:
+    - `prefill__layer_00_mamba`: `max_abs = 9.7656e-04`, `rel_l2 = 2.9440e-03`, **`cos = 0.99999571`**
+    - `decode1__layer_00_mamba`: `max_abs = 4.8828e-04`, `rel_l2 = 2.4577e-03`, **`cos = 0.99999699`**
+    - `prefill__layer_02_mamba`: `max_abs = 3.9062e-03`, `rel_l2 = 2.8283e-03`, **`cos = 0.99999602`**
+    - `decode1__layer_02_mamba`: `max_abs = 1.9531e-03`, `rel_l2 = 3.6632e-03`, **`cos = 0.99999329`**
+    - `prefill__layer_00_mamba_conv_state`: `rel_l2 = 2.5657e-05`, **`cos = 1.00000000`**
+    - `decode1__layer_00_mamba_conv_state`: `rel_l2 = 1.1520e-05`, **`cos = 1.00000000`**
+    - `decode1__layer_00_mamba_ssm_state`: `rel_l2 = 1.8227e-03`, **`cos = 0.99999894`**
+  - Un-aliased prefill SSM state (anchored `tests/phase2_layer_inputs.npz`):
+    - `prefill__layer_00_mamba_ssm_state_true`: `rel_l2 = 1.9079e-03`, **`cos = 0.99999882`**
+  - Multi-chunk (`T = 210 > 128`, `raw_03_mamba_multichunk` Layer 0 vs PyTorch `mamba2_chunk_scan(chunk_size=128)`):
+    - Output: `max_abs = 3.9062e-03`, `rel_l2 = 2.7857e-03`, **`cos = 0.99999612`**
+    - Final FP32 SSM state: `rel_l2 = 1.0078e-03`, **`cos = 0.99999969`**
+  - Residuals match our Step 2 math audit to 8 decimal places (no divergence beyond documented BF16 `dt`/`dBx` rounding).
+- **Result:** PASS. All three layer families (`*`, `E`, `M`) verified individually against the oracle.
+- **Next action:** Step 4f — Assemble full 52-layer forward pass (`CascadeEngine::forward_tokens`, including chunked prefill support + greedy generation loop) and verify all 41 non-aliased tensors of frozen `tests/golden_ref/micro_oracle.npz` end-to-end on `raw_01_micro` (prefill + cached decode1).

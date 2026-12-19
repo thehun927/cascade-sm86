@@ -382,6 +382,84 @@ int run_test_non_mamba(const std::string& model_dir, const std::string& io_dir) 
     return 0;
 }
 
+// Step 4e: verify Mamba-2 layers {0, 2} (prefill + cached decode1 + conv_state + FP32 ssm_state)
+// plus multi-chunk (>128 tok) Layer 0 prefill + decode1 check.
+int run_test_mamba(const std::string& model_dir, const std::string& io_dir) {
+    const auto cfg = cascade::load_model_config(model_dir);
+    const std::vector<int> mamba_layers = {0, 2};
+
+    cascade::LoadOptions opts;
+    opts.load_embeddings = true;
+    opts.load_lm_head = false;
+    opts.load_all_layers = false;
+    opts.only_layers = mamba_layers;
+
+    cascade::ModelWeights weights;
+    weights.load_safetensors(model_dir, cfg, opts);
+    cascade::CascadeEngine engine;
+    engine.init(weights, /*max_seq_len=*/512, /*max_chunk_tokens=*/512);
+
+    const size_t conv_elems = static_cast<size_t>(cfg.mamba_conv_dim) * cfg.conv_kernel;
+    const size_t ssm_elems = static_cast<size_t>(cfg.mamba_num_heads) * cfg.mamba_head_dim * cfg.ssm_state_size;
+
+    for (int lidx : mamba_layers) {
+        engine.reset_state();
+        const int mslot = cfg.layer_type_slot[lidx];
+        const std::string ltag = "layer" + std::to_string(lidx);
+
+        for (const std::string& tag : {std::string("prefill"), std::string("decode1")}) {
+            const auto h_in = cascade::read_raw_file<float>(io_dir + "/" + tag + "_" + ltag + "_in.bin");
+            const int T = static_cast<int>(h_in.size()) / cfg.hidden_size;
+            cascade::bf16_t *d_in = nullptr, *d_out = nullptr;
+            CUDA_CHECK(cudaMalloc(&d_in, h_in.size() * sizeof(cascade::bf16_t)));
+            CUDA_CHECK(cudaMalloc(&d_out, h_in.size() * sizeof(cascade::bf16_t)));
+            upload_f32_as_bf16(h_in, d_in);
+
+            engine.forward_mamba_layer(lidx, d_in, T, d_out);
+            CUDA_CHECK(cudaDeviceSynchronize());
+
+            auto h_out = download_bf16_as_f32(d_out, h_in.size());
+            cascade::write_raw_file(io_dir + "/" + tag + "_" + ltag + "_out.bin", h_out.data(), h_out.size());
+
+            if (lidx == 0) {
+                std::vector<float> h_conv(conv_elems), h_ssm(ssm_elems);
+                CUDA_CHECK(cudaMemcpy(h_conv.data(), engine.state().d_conv_state[mslot], conv_elems * sizeof(float), cudaMemcpyDeviceToHost));
+                CUDA_CHECK(cudaMemcpy(h_ssm.data(), engine.state().d_ssm_state[mslot], ssm_elems * sizeof(float), cudaMemcpyDeviceToHost));
+                cascade::write_raw_file(io_dir + "/" + tag + "_layer0_conv_state.bin", h_conv.data(), h_conv.size());
+                cascade::write_raw_file(io_dir + "/" + tag + "_layer0_ssm_state.bin", h_ssm.data(), h_ssm.size());
+            }
+
+            CUDA_CHECK(cudaFree(d_in));
+            CUDA_CHECK(cudaFree(d_out));
+        }
+    }
+
+    // Multi-chunk (>128 tok) Layer 0 check on raw_03_mamba_multichunk (T=210 prefill + T=1 decode)
+    engine.reset_state();
+    {
+        const auto mc_ids = cascade::read_raw_file<int32_t>(io_dir + "/multichunk_input_ids.bin");
+        const int T = static_cast<int>(mc_ids.size());
+        const size_t h_elems = static_cast<size_t>(T) * cfg.hidden_size;
+        cascade::bf16_t *d_emb = nullptr, *d_out = nullptr;
+        CUDA_CHECK(cudaMalloc(&d_emb, h_elems * sizeof(cascade::bf16_t)));
+        CUDA_CHECK(cudaMalloc(&d_out, h_elems * sizeof(cascade::bf16_t)));
+        engine.forward_embeddings(mc_ids.data(), T, d_emb);
+        engine.forward_mamba_layer(0, d_emb, T, d_out);
+        CUDA_CHECK(cudaDeviceSynchronize());
+
+        auto h_out = download_bf16_as_f32(d_out, h_elems);
+        std::vector<float> h_ssm(ssm_elems);
+        CUDA_CHECK(cudaMemcpy(h_ssm.data(), engine.state().d_ssm_state[0], ssm_elems * sizeof(float), cudaMemcpyDeviceToHost));
+        cascade::write_raw_file(io_dir + "/multichunk_layer0_out.bin", h_out.data(), h_out.size());
+        cascade::write_raw_file(io_dir + "/multichunk_layer0_ssm_state.bin", h_ssm.data(), h_ssm.size());
+        CUDA_CHECK(cudaFree(d_emb));
+        CUDA_CHECK(cudaFree(d_out));
+    }
+
+    std::printf("[4e] Mamba-2 outputs (L0, L2 + T=210 multichunk L0) written to %s\n", io_dir.c_str());
+    return 0;
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -402,6 +480,9 @@ int main(int argc, char** argv) {
         if (argc >= 4 && std::strcmp(argv[1], "--test-non-mamba") == 0) {
             return run_test_non_mamba(argv[2], argv[3]);
         }
+        if (argc >= 4 && std::strcmp(argv[1], "--test-mamba") == 0) {
+            return run_test_mamba(argv[2], argv[3]);
+        }
         std::printf("cascade_engine (Cascade-Mabel Phase 2 sm_86 correctness skeleton)\n");
         std::printf("Usage:\n");
         std::printf("  %s --self-test-empty\n", argv[0]);
@@ -409,6 +490,7 @@ int main(int argc, char** argv) {
         std::printf("  %s --test-attention <model_dir> <io_dir>\n", argv[0]);
         std::printf("  %s --test-moe <model_dir> <io_dir>\n", argv[0]);
         std::printf("  %s --test-non-mamba <model_dir> <io_dir>\n", argv[0]);
+        std::printf("  %s --test-mamba <model_dir> <io_dir>\n", argv[0]);
         return 0;
     } catch (const std::exception& e) {
         std::fprintf(stderr, "FATAL: %s\n", e.what());

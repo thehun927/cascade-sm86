@@ -55,6 +55,12 @@ void CascadeEngine::init(const ModelWeights& weights, int max_seq_len, int max_c
     alloc(&d_exp_tok_w_, static_cast<size_t>(max_chunk_tokens_));
     alloc(&d_shared_mid_, static_cast<size_t>(max_chunk_tokens_) * cfg.moe_shared_expert_intermediate_size);
     alloc(&d_shared_out_, static_cast<size_t>(max_chunk_tokens_) * H);
+
+    // Mamba-2 workspace buffers
+    alloc(&d_ssm_proj_, static_cast<size_t>(max_chunk_tokens_) * cfg.mamba_in_proj_dim);
+    alloc(&d_ssm_xbc_, static_cast<size_t>(max_chunk_tokens_) * cfg.mamba_conv_dim);
+    alloc(&d_ssm_y_, static_cast<size_t>(max_chunk_tokens_) * cfg.mamba_d_inner);
+    alloc(&d_ssm_normed_, static_cast<size_t>(max_chunk_tokens_) * cfg.mamba_d_inner);
 }
 
 void CascadeEngine::reset_state() {
@@ -86,6 +92,10 @@ void CascadeEngine::release() {
     free_ptr(d_exp_tok_w_);
     free_ptr(d_shared_mid_);
     free_ptr(d_shared_out_);
+    free_ptr(d_ssm_proj_);
+    free_ptr(d_ssm_xbc_);
+    free_ptr(d_ssm_y_);
+    free_ptr(d_ssm_normed_);
     workspace_bytes_ = 0;
     if (cublas_ != nullptr) {
         cublasDestroy(cublas_);
@@ -234,8 +244,47 @@ void CascadeEngine::forward_moe_layer(int layer_idx, const bf16_t* d_x_in, int T
     kernels::add_residual_bf16(d_x_in, d_mixer_out_, d_x_out, static_cast<int64_t>(T) * H);
 }
 
-void CascadeEngine::forward_mamba_layer(int /*layer_idx*/, const bf16_t* /*d_x_in*/, int /*T*/, bf16_t* /*d_x_out*/) {
-    throw std::runtime_error("forward_mamba_layer not implemented yet (Step 4e)");
+void CascadeEngine::forward_mamba_layer(int layer_idx, const bf16_t* d_x_in, int T, bf16_t* d_x_out) {
+    const auto& cfg = weights_->config();
+    const auto& lw = weights_->layers[layer_idx];
+    if (lw.type != LayerType::Mamba2 || !lw.d_ssm_in) {
+        throw std::runtime_error("forward_mamba_layer: invalid or unloaded Mamba-2 layer " + std::to_string(layer_idx));
+    }
+    if (T <= 0 || T > max_chunk_tokens_) {
+        throw std::runtime_error("forward_mamba_layer: invalid T");
+    }
+
+    const int mslot = cfg.layer_type_slot[layer_idx];
+    const int H = cfg.hidden_size;
+
+    // 1. Pre-RMSNorm
+    kernels::rms_norm_bf16(d_x_in, lw.d_norm, d_norm_buf_, T, H, cfg.rms_norm_eps);
+
+    // 2. Input projection [T, 2688] -> [T, 10304] = [z: 4096 | xBC: 6144 | dt_raw: 64]
+    kernels::linear_bf16(cublas_, d_norm_buf_, lw.d_ssm_in, d_ssm_proj_, T, cfg.mamba_in_proj_dim, H);
+
+    // 3. Causal depthwise conv1d (K=4, groups=6144) + bias + SiLU + 4-slot conv_state update
+    kernels::mamba2_conv1d_silu(
+        d_ssm_proj_, lw.d_conv1d_w, lw.d_conv1d_b,
+        state_.d_conv_state[mslot], d_ssm_xbc_,
+        T, cfg.mamba_in_proj_dim, cfg.mamba_d_inner, cfg.mamba_conv_dim, cfg.conv_kernel);
+
+    // 4. Unified FP32 selective state space scan + D skip connection
+    kernels::mamba2_ssm_scan_f32(
+        d_ssm_xbc_, d_ssm_proj_,
+        lw.d_dt_bias, lw.d_ssm_a, lw.d_ssm_d,
+        state_.d_ssm_state[mslot], d_ssm_y_,
+        T, cfg.mamba_in_proj_dim, cfg.mamba_d_inner, cfg.mamba_conv_dim,
+        cfg.mamba_num_heads, cfg.mamba_head_dim, cfg.ssm_state_size, cfg.n_groups);
+
+    // 5. Gated group RMSNorm (norm_before_gate = False: gate BEFORE group RMSNorm)
+    kernels::mamba2_gated_group_rmsnorm(
+        d_ssm_y_, d_ssm_proj_, lw.d_ssm_norm, d_ssm_normed_,
+        T, cfg.mamba_in_proj_dim, cfg.mamba_d_inner, cfg.n_groups, cfg.rms_norm_eps);
+
+    // 6. Output projection [T, 4096] -> [T, 2688] + BF16 residual add
+    kernels::linear_bf16(cublas_, d_ssm_normed_, lw.d_ssm_out, d_mixer_out_, T, H, cfg.mamba_d_inner);
+    kernels::add_residual_bf16(d_x_in, d_mixer_out_, d_x_out, static_cast<int64_t>(T) * H);
 }
 
 void CascadeEngine::forward_lm_head(const bf16_t* d_x_in, int T, bool last_only, bf16_t* d_norm_out, float* d_logits_out) {

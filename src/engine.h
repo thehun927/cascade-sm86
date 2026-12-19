@@ -73,6 +73,12 @@ private:
     bf16_t* d_shared_mid_ = nullptr;   // [max_chunk_tokens, 3712]
     bf16_t* d_shared_out_ = nullptr;   // [max_chunk_tokens, 2688]
 
+    // Mamba-2 scratch buffers
+    bf16_t* d_ssm_proj_ = nullptr;     // [max_chunk_tokens, 10304]
+    float* d_ssm_xbc_ = nullptr;       // [max_chunk_tokens, 6144]
+    float* d_ssm_y_ = nullptr;         // [max_chunk_tokens, 4096]
+    bf16_t* d_ssm_normed_ = nullptr;   // [max_chunk_tokens, 4096]
+
     size_t workspace_bytes_ = 0;
 };
 

@@ -226,9 +226,92 @@ def run_non_mamba(bin_path: Path, model_dir: Path) -> bool:
     return ok
 
 
+def run_mamba(bin_path: Path, model_dir: Path) -> bool:
+    print("=== Step 4e: Mamba-2 Layers {0, 2} + Multi-Chunk (T=210 > 128) Verification ===")
+    frozen = np.load("tests/golden_ref/micro_oracle.npz")
+    fixture = np.load("tests/phase2_layer_inputs.npz")
+    prompts_doc = json.loads(Path("tests/golden_prompts.json").read_text())
+    mc_prompt = next(p for p in prompts_doc["prompts"] if p["id"] == "raw_03_mamba_multichunk")
+
+    io_dir = Path("/tmp/opencode/phase2_4e")
+    io_dir.mkdir(parents=True, exist_ok=True)
+
+    for tag in ("prefill", "decode1"):
+        frozen[f"{tag}__embeddings"].astype(np.float32).tofile(io_dir / f"{tag}_layer0_in.bin")
+        frozen[f"{tag}__layer_01_moe"].astype(np.float32).tofile(io_dir / f"{tag}_layer2_in.bin")
+    np.array(mc_prompt["input_ids"], dtype=np.int32).tofile(io_dir / "multichunk_input_ids.bin")
+
+    subprocess.run([str(bin_path), "--test-mamba", str(model_dir), str(io_dir)], check=True)
+
+    ok = True
+    for lidx in (0, 2):
+        for tag in ("prefill", "decode1"):
+            k = f"{tag}__layer_{lidx:02d}_mamba"
+            ref = frozen[k]
+            got = np.fromfile(io_dir / f"{tag}_layer{lidx}_out.bin", dtype=np.float32).reshape(ref.shape)
+            ok &= check_tensor(f"{k} (FROZEN)", got, ref, min_cos=0.9999, max_rel_l2=1e-2)
+
+    # Conv states (frozen prefill & decode1)
+    for tag in ("prefill", "decode1"):
+        k = f"{tag}__layer_00_mamba_conv_state"
+        ref = frozen[k]
+        got = np.fromfile(io_dir / f"{tag}_layer0_conv_state.bin", dtype=np.float32).reshape(ref.shape)
+        ok &= check_tensor(f"{k} (FROZEN)", got, ref, min_cos=0.999999, max_rel_l2=1e-4)
+
+    # SSM states: true prefill vs anchored fixture, decode1 vs FROZEN micro_oracle.npz
+    ref_ssm_pf = fixture["prefill__layer_00_mamba_ssm_state_true"]
+    got_ssm_pf = np.fromfile(io_dir / "prefill_layer0_ssm_state.bin", dtype=np.float32).reshape(ref_ssm_pf.shape)
+    ok &= check_tensor("prefill__l0_ssm_state_true (fixture)", got_ssm_pf, ref_ssm_pf, min_cos=0.9999, max_rel_l2=5e-3)
+
+    ref_ssm_d1 = frozen["decode1__layer_00_mamba_ssm_state"]
+    got_ssm_d1 = np.fromfile(io_dir / "decode1_layer0_ssm_state.bin", dtype=np.float32).reshape(ref_ssm_d1.shape)
+    ok &= check_tensor("decode1__l0_ssm_state (FROZEN)", got_ssm_d1, ref_ssm_d1, min_cos=0.9999, max_rel_l2=5e-3)
+
+    # Multi-chunk (>128 tok, T=210) verification vs PyTorch transformers chunked scan on Layer 0
+    import torch
+    from transformers import AutoConfig, DynamicCache, NemotronHForCausalLM
+    from safetensors import safe_open
+
+    cfg = AutoConfig.from_pretrained(model_dir, trust_remote_code=False)
+    cfg.dtype = torch.bfloat16
+    wmap = json.loads((model_dir / "model.safetensors.index.json").read_text())["weight_map"]
+    s0_name = wmap["backbone.embeddings.weight"]
+    with safe_open(model_dir / s0_name, framework="pt", device="cpu") as sf:
+        with torch.device("meta"):
+            tmp = NemotronHForCausalLM(cfg)
+        emb = tmp.model.embeddings
+        blk0 = tmp.model.layers[0]
+        emb_sd = {"weight": sf.get_tensor("backbone.embeddings.weight").to(torch.bfloat16).clone()}
+        emb.load_state_dict(emb_sd, assign=True)
+        blk_sd = {}
+        for k in wmap:
+            if k.startswith("backbone.layers.0."):
+                sub = k[len("backbone.layers.0."):]
+                with safe_open(model_dir / wmap[k], framework="pt", device="cpu") as sfk:
+                    blk_sd[sub] = sfk.get_tensor(k).to(torch.bfloat16).clone()
+        blk0.load_state_dict(blk_sd, assign=True)
+        emb.eval()
+        blk0.eval()
+
+    with torch.inference_mode():
+        cache = DynamicCache(config=cfg)
+        ids_t = torch.tensor([mc_prompt["input_ids"]], dtype=torch.long)
+        x0 = emb(ids_t)
+        ref_mc_out = blk0(x0, cache=cache, use_cache=True).float().numpy()
+        ref_mc_ssm = cache.get_recurrent_state(0).float().numpy().copy()
+
+    got_mc_out = np.fromfile(io_dir / "multichunk_layer0_out.bin", dtype=np.float32).reshape(ref_mc_out.shape)
+    got_mc_ssm = np.fromfile(io_dir / "multichunk_layer0_ssm_state.bin", dtype=np.float32).reshape(ref_mc_ssm.shape)
+    ok &= check_tensor("multichunk T=210 L0 out (vs HF chunk128)", got_mc_out, ref_mc_out, min_cos=0.9999, max_rel_l2=1e-2)
+    ok &= check_tensor("multichunk T=210 L0 ssm (vs HF chunk128)", got_mc_ssm, ref_mc_ssm, min_cos=0.9999, max_rel_l2=1e-2)
+
+    print(f"Step 4e verdict: {'PASS' if ok else 'FAIL'}")
+    return ok
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="Phase 2 Step 4 bring-up tests")
-    parser.add_argument("--stage", choices=["4a", "4b", "4c", "4d"], required=True)
+    parser.add_argument("--stage", choices=["4a", "4b", "4c", "4d", "4e"], required=True)
     parser.add_argument("--bin", type=Path, default=Path("build/cascade_engine"))
     parser.add_argument("--model-dir", type=Path, default=Path("models/Nemotron-Labs-Cascade-3-30B-A3B"))
     parser.add_argument("--all-core", action="store_true")
@@ -242,6 +325,8 @@ def main() -> int:
         return 0 if run_moe(args.bin, args.model_dir) else 1
     if args.stage == "4d":
         return 0 if run_non_mamba(args.bin, args.model_dir) else 1
+    if args.stage == "4e":
+        return 0 if run_mamba(args.bin, args.model_dir) else 1
     return 1
 
 

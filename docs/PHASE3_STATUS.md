@@ -129,3 +129,21 @@
   - **`128k` `--profile` breakdown (`19.36 ms` profiled / `18.42 ms` graphed):** `Mamba 5.002 ms` (100% BW), `LM Head 1.039 ms` (98% BW), `Attn 5.579 ms` (`~149 GB/s` on `768 MiB` BF16 KV -> `~3.0 ms` FlashDecoding headroom), `MoE Shared 1.330 ms` + `MoE Routed GPU 3.014 ms` (`~200 GB/s` `iq4_nl.cu` -> `~1.8 ms` headroom), `MoE CPU Wait 4.132 ms`.
 - **Result:** **COMPLETE — STOPPING HERE FOR MABEL'S REVIEW.**
 - **Next action:** Wait for Mabel's review of Step 5 (`docs/phase3_step5_packer_validation.md`, `docs/phase3_step5_correctness.md`, `docs/phase3_step5_benchmark.md`, `docs/PHASE3_STATUS.md`) and next work order (kernel/overlap optimizations toward Gate 3 vs formal Gate 3 protocol).
+
+### [2026-12-19T16:18:00-05:00] Step 6a (Lever 1) — 3-Stage `cp.async.cg` + Tensor-Core `Q@K^T` FlashDecoding (`kernels/attention.cu`) (COMPLETE — CHECKPOINT PASS)
+- **Work order received:** Implement Carbon's optimization plan (`docs/phase3_step6_optimization_plan.md`, commit `1bd2b36`) in exact ranked order (6a -> 6b -> 6c) with isolated checkpoints before stacking each lever, then execute the formal Gate 3 protocol (§4).
+- **Root-cause & Contingency 1B trigger:** Initial SIMT half-warp `cp.async.cg` FlashDecoding (`512` thr, `69` splits, `40` regs, `0` spills) hit `245.4 GB/s` at `128k` (`32k` `attn_ms = 1.401 ms` vs `<= 1.10 ms` bar). SASS inspection confirmed Carbon's Contingency 1B trigger (`244 PRMT` + `80 SHFL.BFLY` + `35 LDS.128` saturating the SM MIO queue).
+- **Implementation (`kernels/attention.cu`, `kernels/kernels.h`, `src/engine.{h,cpp}`):**
+  - 4-warp (`128` thr) 3-stage `cp.async.cg.shared.global` pipeline (`29,376 B` SMEM/block, `100%` SMEM carveout via `init_attention_kernels()`, `kAttnFlashSplits = 69` = `138` blocks = `3` blocks/SM).
+  - Tensor Core `mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32` for `Q_bf16[16, 128] @ K_bf16[16, 128]^T -> FP32 S[16, 16]` (`0` `SHFL`, `0` `PRMT` on Q/K) + parallel tile softmax (`1` `MUFU.EX2`/head/16-tok tile) + strict-FP32 4-Q-head/warp `P @ V` (zero BF16 quant of `P`, `4x` less V `LDS`/`PRMT`, `16x` fewer `acc` rescalings) + warp-parallel Stage-2 exact `expf` combine (`num_splits <= 128`).
+  - `ptxas -v`: **`0 bytes stack frame, 0 spill stores, 0 spill loads`**, `96` regs (`3` blocks/SM = `36,864 <= 65,536` regs), `0` compiler warnings.
+- **Verification & Isolated Checkpoint (clean GPU window `343 MiB`, `kwin_wayland` `46 MiB` only):**
+  - `--test-attention` on `qcore.c3k`: **`12/12` PASS** (`cos = 0.99999986..1.00000000`, `0` NaN/Inf vs Step 5).
+  - 12-length standalone FP64 reference (`past_len = 0..4999` across split boundaries): **`12/12` PASS** (`cos = 0.99999999..1.00000000`, `0` NaN).
+  - Standalone `128k` microbenchmark: **`6L = 2.052 ms` (`391.3 GB/s` effective KV BW)** at `69` splits.
+  - Full-engine isolated checkpoint (`models/cascade3_iq4nl_qcore.c3k`, `256` gen tok):
+    - `4k` `--profile`: `attn = 0.650 ms` (checkpoint `<= 0.73 ms`, PASS).
+    - `32k` `--profile`: `attn = 1.087 ms` (down from `1.828 ms`, checkpoint `<= 1.10 ms`, PASS).
+    - `128k` `--profile` (`cpu_share=0.85`): **`attn = 2.552 ms`** (down from **`5.579 ms`**, **`-3.027 ms/tok`**, checkpoint `<= 2.95 ms`, **PASS**; `63.67 tok/s` even profiled!).
+    - `128k_cpu75` (graphed): **`63.92 tok/s` (`15.64 ms/tok`)** (down from `18.42 ms` / `54.29 tok/s`, dead-center in Carbon's `63.3–64.1 tok/s` band, **already beating both stock `59.22` and tuned `63.18` Phase 1 `llama.cpp` at `128k`**!).
+- **Next action:** Step 6b (Lever 2) — In-register `PRMT` `IQ4_NL` 4-row GEMV + BF16 stride-5 `s_x_u4` + fused QKV (`kernels/iq4_nl.cu`, `kernels/kernels.h`, `src/engine.cpp`).

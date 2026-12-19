@@ -169,8 +169,8 @@ private:
     int32_t* d_argmax_idx_ = nullptr;// [128]
     int32_t* d_argmax_out_ = nullptr;// [1]
 
-    // Attention scratch buffers + FlashDecoding Split-K buffers (46 splits x 2 KV heads = 92 blocks = exact 2x46 SMs!)
-    static constexpr int kAttnFlashSplits = 46;
+    // Attention scratch buffers + FlashDecoding Split-K buffers (69 splits x 2 KV heads = 138 blocks = exact 3x46 SMs!)
+    static constexpr int kAttnFlashSplits = 69;
     bf16_t* d_q_ = nullptr;          // [max_chunk_tokens, 4096]
     bf16_t* d_k_ = nullptr;          // [max_chunk_tokens, 256]
     bf16_t* d_v_ = nullptr;          // [max_chunk_tokens, 256]

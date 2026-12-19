@@ -58,6 +58,7 @@ void argmax_f32(const float* logits, int n, float* d_block_vals, int32_t* d_bloc
                 int32_t* d_out_idx, cudaStream_t stream = nullptr);
 
 // Attention kernels (kernels/attention.cu)
+void init_attention_kernels();
 void kv_cache_append_bf16(const bf16_t* k_in, const bf16_t* v_in,
                           bf16_t* k_cache, bf16_t* v_cache,
                           int T, int past_len, int max_seq_len, int n_kv_heads, int head_dim,

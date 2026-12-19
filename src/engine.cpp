@@ -38,6 +38,7 @@ void CascadeEngine::init(const ModelWeights& weights, int max_seq_len, int max_c
 
     CUDA_CHECK(cudaStreamCreateWithFlags(&compute_stream_, cudaStreamNonBlocking));
     CUDA_CHECK(cudaStreamCreateWithFlags(&copy_stream_, cudaStreamNonBlocking));
+    kernels::init_attention_kernels();
 
     CUBLAS_CHECK(cublasCreate(&cublas_));
     CUBLAS_CHECK(cublasSetMathMode(

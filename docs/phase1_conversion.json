@@ -1,0 +1,2039 @@
+{
+  "llama_commit": "b1c080690dc313ba9a326cb485c6cfde5f87acc4",
+  "audits": [
+    {
+      "path": "models/gguf/Nemotron-Labs-Cascade-3-30B-A3B-BF16.gguf",
+      "file_bytes": 63181505152,
+      "total_tensor_bytes": 63173608704,
+      "num_tensors": 401,
+      "file_type_kv": 32,
+      "quantization_version": 2,
+      "all_kv": {
+        "GGUF.version": 3,
+        "GGUF.tensor_count": 401,
+        "GGUF.kv_count": 57,
+        "general.architecture": "nemotron_h_moe",
+        "general.type": "model",
+        "general.name": "Nemotron Labs Cascade 3 30B A3B",
+        "general.basename": "Nemotron-Labs-Cascade-3",
+        "general.size_label": "30B-A3B",
+        "general.license": "other",
+        "general.license.name": "openmdw-1.1",
+        "general.license.link": "https://openmdw.ai/license/1-1/",
+        "general.base_model.count": 1,
+        "general.base_model.0.name": "NVIDIA Nemotron 3 Nano 30B A3B Base BF16",
+        "general.base_model.0.organization": "Nvidia",
+        "general.base_model.0.repo_url": "https://huggingface.co/nvidia/NVIDIA-Nemotron-3-Nano-30B-A3B-Base-BF16",
+        "general.tags": [
+          "nvidia",
+          "nemotron-labs-cascade-3",
+          "mixture-of-experts",
+          "reasoning",
+          "agentic-coding",
+          "tool-use",
+          "text-generation"
+        ],
+        "nemotron_h_moe.block_count": 52,
+        "nemotron_h_moe.context_length": 1048576,
+        "nemotron_h_moe.embedding_length": 2688,
+        "nemotron_h_moe.feed_forward_length": [
+          0,
+          1856,
+          0,
+          1856,
+          0,
+          0,
+          1856,
+          0,
+          1856,
+          0,
+          1856,
+          0,
+          0,
+          1856,
+          0,
+          1856,
+          0,
+          1856,
+          0,
+          0,
+          1856,
+          0,
+          1856,
+          0,
+          1856,
+          0,
+          0,
+          1856,
+          0,
+          1856,
+          0,
+          1856,
+          0,
+          0,
+          1856,
+          0,
+          1856,
+          0,
+          1856,
+          0,
+          1856,
+          0,
+          0,
+          1856,
+          0,
+          1856,
+          0,
+          1856,
+          0,
+          1856,
+          0,
+          1856
+        ],
+        "nemotron_h_moe.attention.head_count": 32,
+        "nemotron_h_moe.attention.head_count_kv": [
+          0,
+          0,
+          0,
+          0,
+          0,
+          2,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          2,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          2,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          2,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          2,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          2,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0
+        ],
+        "nemotron_h_moe.rope.freq_base": 10000.0,
+        "nemotron_h_moe.attention.layer_norm_rms_epsilon": 9.999999747378752e-06,
+        "nemotron_h_moe.attention.layer_norm_epsilon": 9.999999747378752e-06,
+        "nemotron_h_moe.expert_count": 128,
+        "nemotron_h_moe.expert_used_count": 6,
+        "nemotron_h_moe.expert_group_count": 1,
+        "nemotron_h_moe.expert_group_used_count": 1,
+        "general.file_type": 32,
+        "nemotron_h_moe.vocab_size": 131072,
+        "nemotron_h_moe.rope.dimension_count": 84,
+        "nemotron_h_moe.ssm.conv_kernel": 4,
+        "nemotron_h_moe.ssm.state_size": 128,
+        "nemotron_h_moe.ssm.group_count": 8,
+        "nemotron_h_moe.ssm.inner_size": 4096,
+        "nemotron_h_moe.ssm.time_step_rank": 64,
+        "nemotron_h_moe.rope.scaling.finetuned": false,
+        "nemotron_h_moe.attention.key_length": 128,
+        "nemotron_h_moe.attention.value_length": 128,
+        "nemotron_h_moe.expert_feed_forward_length": 1856,
+        "nemotron_h_moe.expert_shared_feed_forward_length": 3712,
+        "nemotron_h_moe.expert_shared_count": 1,
+        "nemotron_h_moe.expert_weights_norm": true,
+        "nemotron_h_moe.expert_weights_scale": 2.5,
+        "general.quantization_version": 2,
+        "tokenizer.ggml.model": "gpt2",
+        "tokenizer.ggml.pre": "tekken",
+        "tokenizer.ggml.tokens": "<array len=131072>",
+        "tokenizer.ggml.token_type": "<array len=131072>",
+        "tokenizer.ggml.merges": "<array len=269443>",
+        "tokenizer.ggml.bos_token_id": 1,
+        "tokenizer.ggml.eos_token_id": 11,
+        "tokenizer.ggml.unknown_token_id": 0,
+        "tokenizer.ggml.padding_token_id": 11,
+        "tokenizer.ggml.add_bos_token": true,
+        "tokenizer.ggml.add_sep_token": false,
+        "tokenizer.ggml.add_eos_token": false,
+        "tokenizer.chat_template": "<str len=10667>",
+        "tokenizer.ggml.clean_spaces": false
+      },
+      "vocab_sample": {
+        "0": {
+          "token": "<unk>",
+          "type": 3
+        },
+        "1": {
+          "token": "<s>",
+          "type": 3
+        },
+        "2": {
+          "token": "</s>",
+          "type": 3
+        },
+        "10": {
+          "token": "<|im_start|>",
+          "type": 3
+        },
+        "11": {
+          "token": "<|im_end|>",
+          "type": 3
+        },
+        "12": {
+          "token": "<think>",
+          "type": 4
+        },
+        "13": {
+          "token": "</think>",
+          "type": 4
+        },
+        "14": {
+          "token": "<tool_call>",
+          "type": 4
+        },
+        "15": {
+          "token": "</tool_call>",
+          "type": 4
+        },
+        "16": {
+          "token": "<tool_response>",
+          "type": 4
+        },
+        "17": {
+          "token": "</tool_response>",
+          "type": 4
+        }
+      },
+      "tensor_groups": {
+        "blk.*.attn_k.weight": {
+          "count": 6,
+          "elements": 4128768,
+          "bytes": 8257536,
+          "types": {
+            "BF16": 6
+          },
+          "shapes": {
+            "[2688, 256]": 6
+          }
+        },
+        "blk.*.attn_norm.weight": {
+          "count": 52,
+          "elements": 139776,
+          "bytes": 559104,
+          "types": {
+            "F32": 52
+          },
+          "shapes": {
+            "[2688]": 52
+          }
+        },
+        "blk.*.attn_output.weight": {
+          "count": 6,
+          "elements": 66060288,
+          "bytes": 132120576,
+          "types": {
+            "BF16": 6
+          },
+          "shapes": {
+            "[4096, 2688]": 6
+          }
+        },
+        "blk.*.attn_q.weight": {
+          "count": 6,
+          "elements": 66060288,
+          "bytes": 132120576,
+          "types": {
+            "BF16": 6
+          },
+          "shapes": {
+            "[2688, 4096]": 6
+          }
+        },
+        "blk.*.attn_v.weight": {
+          "count": 6,
+          "elements": 4128768,
+          "bytes": 8257536,
+          "types": {
+            "BF16": 6
+          },
+          "shapes": {
+            "[2688, 256]": 6
+          }
+        },
+        "blk.*.exp_probs_b.bias": {
+          "count": 23,
+          "elements": 2944,
+          "bytes": 11776,
+          "types": {
+            "F32": 23
+          },
+          "shapes": {
+            "[128]": 23
+          }
+        },
+        "blk.*.ffn_down_exps.weight": {
+          "count": 23,
+          "elements": 14687404032,
+          "bytes": 29374808064,
+          "types": {
+            "BF16": 23
+          },
+          "shapes": {
+            "[1856, 2688, 128]": 23
+          }
+        },
+        "blk.*.ffn_down_shexp.weight": {
+          "count": 23,
+          "elements": 229490688,
+          "bytes": 458981376,
+          "types": {
+            "BF16": 23
+          },
+          "shapes": {
+            "[3712, 2688]": 23
+          }
+        },
+        "blk.*.ffn_gate_inp.weight": {
+          "count": 23,
+          "elements": 7913472,
+          "bytes": 31653888,
+          "types": {
+            "F32": 23
+          },
+          "shapes": {
+            "[2688, 128]": 23
+          }
+        },
+        "blk.*.ffn_up_exps.weight": {
+          "count": 23,
+          "elements": 14687404032,
+          "bytes": 29374808064,
+          "types": {
+            "BF16": 23
+          },
+          "shapes": {
+            "[2688, 1856, 128]": 23
+          }
+        },
+        "blk.*.ffn_up_shexp.weight": {
+          "count": 23,
+          "elements": 229490688,
+          "bytes": 458981376,
+          "types": {
+            "BF16": 23
+          },
+          "shapes": {
+            "[2688, 3712]": 23
+          }
+        },
+        "blk.*.ssm_a": {
+          "count": 23,
+          "elements": 1472,
+          "bytes": 5888,
+          "types": {
+            "F32": 23
+          },
+          "shapes": {
+            "[1, 64]": 23
+          }
+        },
+        "blk.*.ssm_conv1d.bias": {
+          "count": 23,
+          "elements": 141312,
+          "bytes": 565248,
+          "types": {
+            "F32": 23
+          },
+          "shapes": {
+            "[6144]": 23
+          }
+        },
+        "blk.*.ssm_conv1d.weight": {
+          "count": 23,
+          "elements": 565248,
+          "bytes": 2260992,
+          "types": {
+            "F32": 23
+          },
+          "shapes": {
+            "[4, 6144]": 23
+          }
+        },
+        "blk.*.ssm_d": {
+          "count": 23,
+          "elements": 1472,
+          "bytes": 5888,
+          "types": {
+            "F32": 23
+          },
+          "shapes": {
+            "[1, 64]": 23
+          }
+        },
+        "blk.*.ssm_dt.bias": {
+          "count": 23,
+          "elements": 1472,
+          "bytes": 5888,
+          "types": {
+            "F32": 23
+          },
+          "shapes": {
+            "[64]": 23
+          }
+        },
+        "blk.*.ssm_in.weight": {
+          "count": 23,
+          "elements": 637034496,
+          "bytes": 1274068992,
+          "types": {
+            "BF16": 23
+          },
+          "shapes": {
+            "[2688, 10304]": 23
+          }
+        },
+        "blk.*.ssm_norm.weight": {
+          "count": 23,
+          "elements": 94208,
+          "bytes": 376832,
+          "types": {
+            "F32": 23
+          },
+          "shapes": {
+            "[512, 8]": 23
+          }
+        },
+        "blk.*.ssm_out.weight": {
+          "count": 23,
+          "elements": 253231104,
+          "bytes": 506462208,
+          "types": {
+            "BF16": 23
+          },
+          "shapes": {
+            "[4096, 2688]": 23
+          }
+        },
+        "output.weight": {
+          "count": 1,
+          "elements": 352321536,
+          "bytes": 704643072,
+          "types": {
+            "BF16": 1
+          },
+          "shapes": {
+            "[2688, 131072]": 1
+          }
+        },
+        "output_norm.weight": {
+          "count": 1,
+          "elements": 2688,
+          "bytes": 10752,
+          "types": {
+            "F32": 1
+          },
+          "shapes": {
+            "[2688]": 1
+          }
+        },
+        "token_embd.weight": {
+          "count": 1,
+          "elements": 352321536,
+          "bytes": 704643072,
+          "types": {
+            "BF16": 1
+          },
+          "shapes": {
+            "[2688, 131072]": 1
+          }
+        }
+      },
+      "checks": [
+        {
+          "field": "architecture",
+          "gguf_key": "general.architecture",
+          "expected": "nemotron_h_moe",
+          "actual": "nemotron_h_moe",
+          "match": true,
+          "severity": "CRITICAL",
+          "note": ""
+        },
+        {
+          "field": "num_hidden_layers",
+          "gguf_key": "nemotron_h_moe.block_count",
+          "expected": 52,
+          "actual": 52,
+          "match": true,
+          "severity": "CRITICAL",
+          "note": ""
+        },
+        {
+          "field": "max_position_embeddings",
+          "gguf_key": "nemotron_h_moe.context_length",
+          "expected": 1048576,
+          "actual": 1048576,
+          "match": true,
+          "severity": "CRITICAL",
+          "note": "Cascade-3 delta: 1M (not Nano 262k)"
+        },
+        {
+          "field": "hidden_size",
+          "gguf_key": "nemotron_h_moe.embedding_length",
+          "expected": 2688,
+          "actual": 2688,
+          "match": true,
+          "severity": "CRITICAL",
+          "note": ""
+        },
+        {
+          "field": "hybrid_override_pattern (derived from tensors)",
+          "gguf_key": "blk.* tensors",
+          "expected": "MEMEM*EMEMEM*EMEMEM*EMEMEM*EMEMEM*EMEMEMEM*EMEMEMEME",
+          "actual": "MEMEM*EMEMEM*EMEMEM*EMEMEM*EMEMEM*EMEMEMEM*EMEMEMEME",
+          "match": true,
+          "severity": "CRITICAL",
+          "note": ""
+        },
+        {
+          "field": "num_attention_heads",
+          "gguf_key": "nemotron_h_moe.attention.head_count",
+          "expected": 32,
+          "actual": 32,
+          "match": true,
+          "severity": "CRITICAL",
+          "note": ""
+        },
+        {
+          "field": "num_key_value_heads (per-layer)",
+          "gguf_key": "nemotron_h_moe.attention.head_count_kv",
+          "expected": [
+            0,
+            0,
+            0,
+            0,
+            0,
+            2,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            2,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            2,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            2,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            2,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            2,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0
+          ],
+          "actual": [
+            0,
+            0,
+            0,
+            0,
+            0,
+            2,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            2,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            2,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            2,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            2,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            2,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0
+          ],
+          "match": true,
+          "severity": "CRITICAL",
+          "note": ""
+        },
+        {
+          "field": "head_dim (K)",
+          "gguf_key": "nemotron_h_moe.attention.key_length",
+          "expected": 128,
+          "actual": 128,
+          "match": true,
+          "severity": "CRITICAL",
+          "note": ""
+        },
+        {
+          "field": "head_dim (V)",
+          "gguf_key": "nemotron_h_moe.attention.value_length",
+          "expected": 128,
+          "actual": 128,
+          "match": true,
+          "severity": "CRITICAL",
+          "note": ""
+        },
+        {
+          "field": "layer_norm_epsilon",
+          "gguf_key": "nemotron_h_moe.attention.layer_norm_rms_epsilon",
+          "expected": 1e-05,
+          "actual": 9.999999747378752e-06,
+          "match": true,
+          "severity": "CRITICAL",
+          "note": ""
+        },
+        {
+          "field": "conv_kernel",
+          "gguf_key": "nemotron_h_moe.ssm.conv_kernel",
+          "expected": 4,
+          "actual": 4,
+          "match": true,
+          "severity": "CRITICAL",
+          "note": ""
+        },
+        {
+          "field": "mamba_d_inner (heads*head_dim)",
+          "gguf_key": "nemotron_h_moe.ssm.inner_size",
+          "expected": 4096,
+          "actual": 4096,
+          "match": true,
+          "severity": "CRITICAL",
+          "note": ""
+        },
+        {
+          "field": "ssm_state_size",
+          "gguf_key": "nemotron_h_moe.ssm.state_size",
+          "expected": 128,
+          "actual": 128,
+          "match": true,
+          "severity": "CRITICAL",
+          "note": ""
+        },
+        {
+          "field": "mamba_num_heads (time_step_rank)",
+          "gguf_key": "nemotron_h_moe.ssm.time_step_rank",
+          "expected": 64,
+          "actual": 64,
+          "match": true,
+          "severity": "CRITICAL",
+          "note": ""
+        },
+        {
+          "field": "n_groups",
+          "gguf_key": "nemotron_h_moe.ssm.group_count",
+          "expected": 8,
+          "actual": 8,
+          "match": true,
+          "severity": "CRITICAL",
+          "note": ""
+        },
+        {
+          "field": "feed_forward_length (per-layer)",
+          "gguf_key": "nemotron_h_moe.feed_forward_length",
+          "expected": [
+            0,
+            1856,
+            0,
+            1856,
+            0,
+            0,
+            1856,
+            0,
+            1856,
+            0,
+            1856,
+            0,
+            0,
+            1856,
+            0,
+            1856,
+            0,
+            1856,
+            0,
+            0,
+            1856,
+            0,
+            1856,
+            0,
+            1856,
+            0,
+            0,
+            1856,
+            0,
+            1856,
+            0,
+            1856,
+            0,
+            0,
+            1856,
+            0,
+            1856,
+            0,
+            1856,
+            0,
+            1856,
+            0,
+            0,
+            1856,
+            0,
+            1856,
+            0,
+            1856,
+            0,
+            1856,
+            0,
+            1856
+          ],
+          "actual": [
+            0,
+            1856,
+            0,
+            1856,
+            0,
+            0,
+            1856,
+            0,
+            1856,
+            0,
+            1856,
+            0,
+            0,
+            1856,
+            0,
+            1856,
+            0,
+            1856,
+            0,
+            0,
+            1856,
+            0,
+            1856,
+            0,
+            1856,
+            0,
+            0,
+            1856,
+            0,
+            1856,
+            0,
+            1856,
+            0,
+            0,
+            1856,
+            0,
+            1856,
+            0,
+            1856,
+            0,
+            1856,
+            0,
+            0,
+            1856,
+            0,
+            1856,
+            0,
+            1856,
+            0,
+            1856,
+            0,
+            1856
+          ],
+          "match": true,
+          "severity": "CRITICAL",
+          "note": ""
+        },
+        {
+          "field": "n_routed_experts",
+          "gguf_key": "nemotron_h_moe.expert_count",
+          "expected": 128,
+          "actual": 128,
+          "match": true,
+          "severity": "CRITICAL",
+          "note": ""
+        },
+        {
+          "field": "num_experts_per_tok",
+          "gguf_key": "nemotron_h_moe.expert_used_count",
+          "expected": 6,
+          "actual": 6,
+          "match": true,
+          "severity": "CRITICAL",
+          "note": ""
+        },
+        {
+          "field": "moe_intermediate_size",
+          "gguf_key": "nemotron_h_moe.expert_feed_forward_length",
+          "expected": 1856,
+          "actual": 1856,
+          "match": true,
+          "severity": "CRITICAL",
+          "note": ""
+        },
+        {
+          "field": "n_shared_experts",
+          "gguf_key": "nemotron_h_moe.expert_shared_count",
+          "expected": 1,
+          "actual": 1,
+          "match": true,
+          "severity": "CRITICAL",
+          "note": ""
+        },
+        {
+          "field": "moe_shared_expert_intermediate_size",
+          "gguf_key": "nemotron_h_moe.expert_shared_feed_forward_length",
+          "expected": 3712,
+          "actual": 3712,
+          "match": true,
+          "severity": "CRITICAL",
+          "note": ""
+        },
+        {
+          "field": "norm_topk_prob",
+          "gguf_key": "nemotron_h_moe.expert_weights_norm",
+          "expected": true,
+          "actual": true,
+          "match": true,
+          "severity": "CRITICAL",
+          "note": ""
+        },
+        {
+          "field": "routed_scaling_factor",
+          "gguf_key": "nemotron_h_moe.expert_weights_scale",
+          "expected": 2.5,
+          "actual": 2.5,
+          "match": true,
+          "severity": "CRITICAL",
+          "note": "Cascade-3 delta: 2.5 (not Nano 2.0)"
+        },
+        {
+          "field": "n_group (MoE router groups)",
+          "gguf_key": "nemotron_h_moe.expert_group_count",
+          "expected": 1,
+          "actual": 1,
+          "match": true,
+          "severity": "CRITICAL",
+          "note": ""
+        },
+        {
+          "field": "vocab_size",
+          "gguf_key": "tokenizer.ggml.tokens.length",
+          "expected": 131072,
+          "actual": 131072,
+          "match": true,
+          "severity": "CRITICAL",
+          "note": ""
+        },
+        {
+          "field": "bos_token_id",
+          "gguf_key": "tokenizer.ggml.bos_token_id",
+          "expected": 1,
+          "actual": 1,
+          "match": true,
+          "severity": "CRITICAL",
+          "note": ""
+        },
+        {
+          "field": "eos_token_id",
+          "gguf_key": "tokenizer.ggml.eos_token_id",
+          "expected": 11,
+          "actual": 11,
+          "match": true,
+          "severity": "CRITICAL",
+          "note": "Cascade-3 delta: 11 (generation_config.json lists [2, 11])"
+        },
+        {
+          "field": "unk_token_id",
+          "gguf_key": "tokenizer.ggml.unknown_token_id",
+          "expected": 0,
+          "actual": 0,
+          "match": true,
+          "severity": "CRITICAL",
+          "note": ""
+        },
+        {
+          "field": "pad_token_id (config.json vs special_tokens_map.json)",
+          "gguf_key": "tokenizer.ggml.padding_token_id",
+          "expected": 0,
+          "actual": 11,
+          "match": false,
+          "severity": "INFO",
+          "note": "config.json has pad_token_id=0 (<unk>), whereas special_tokens_map.json sets pad_token='<|im_end|>' (ID 11); converter follows special_tokens_map"
+        },
+        {
+          "field": "add_bos_token (tokenizer_config vs post_processor)",
+          "gguf_key": "tokenizer.ggml.add_bos_token",
+          "expected": false,
+          "actual": true,
+          "match": false,
+          "severity": "INFO",
+          "note": "tokenizer_config has add_bos_token=False, tokenizer.json post_processor adds BOS=1; converter opted for True \u2014 chat prompts MUST pass --no-bos or chat template handling so BOS is not prepended before <|im_start|>"
+        },
+        {
+          "field": "chat_template exact match",
+          "gguf_key": "tokenizer.chat_template",
+          "expected": true,
+          "actual": true,
+          "match": true,
+          "severity": "CRITICAL",
+          "note": "Byte-exact comparison against chat_template.jinja"
+        },
+        {
+          "field": "No MTP tensors/metadata",
+          "gguf_key": "nemotron_h_moe.nextn_predict_layers",
+          "expected": null,
+          "actual": null,
+          "match": true,
+          "severity": "CRITICAL",
+          "note": "Cascade-3 ships without MTP head"
+        },
+        {
+          "field": "No RoPE metadata (NoPE attention)",
+          "gguf_key": "nemotron_h_moe.rope.dimension_count",
+          "expected": null,
+          "actual": 84,
+          "match": false,
+          "severity": "INFO",
+          "note": "GraniteHybridModel writes rope.dimension_count=84 (hidden/heads), but verified src/models/nemotron-h.cpp:278-291 (build_attention_layer) does NOT apply RoPE (true NoPE)"
+        }
+      ],
+      "critical_failures": [],
+      "info_diffs": [
+        {
+          "field": "pad_token_id (config.json vs special_tokens_map.json)",
+          "gguf_key": "tokenizer.ggml.padding_token_id",
+          "expected": 0,
+          "actual": 11,
+          "match": false,
+          "severity": "INFO",
+          "note": "config.json has pad_token_id=0 (<unk>), whereas special_tokens_map.json sets pad_token='<|im_end|>' (ID 11); converter follows special_tokens_map"
+        },
+        {
+          "field": "add_bos_token (tokenizer_config vs post_processor)",
+          "gguf_key": "tokenizer.ggml.add_bos_token",
+          "expected": false,
+          "actual": true,
+          "match": false,
+          "severity": "INFO",
+          "note": "tokenizer_config has add_bos_token=False, tokenizer.json post_processor adds BOS=1; converter opted for True \u2014 chat prompts MUST pass --no-bos or chat template handling so BOS is not prepended before <|im_start|>"
+        },
+        {
+          "field": "No RoPE metadata (NoPE attention)",
+          "gguf_key": "nemotron_h_moe.rope.dimension_count",
+          "expected": null,
+          "actual": 84,
+          "match": false,
+          "severity": "INFO",
+          "note": "GraniteHybridModel writes rope.dimension_count=84 (hidden/heads), but verified src/models/nemotron-h.cpp:278-291 (build_attention_layer) does NOT apply RoPE (true NoPE)"
+        }
+      ],
+      "verdict": "PASS"
+    },
+    {
+      "path": "models/gguf/Nemotron-Labs-Cascade-3-30B-A3B-IQ4_NL-ssmBF16.gguf",
+      "file_bytes": 19500092928,
+      "total_tensor_bytes": 19492189440,
+      "num_tensors": 401,
+      "file_type_kv": 25,
+      "quantization_version": 2,
+      "all_kv": {
+        "GGUF.version": 3,
+        "GGUF.tensor_count": 401,
+        "GGUF.kv_count": 57,
+        "general.architecture": "nemotron_h_moe",
+        "general.type": "model",
+        "general.name": "Nemotron Labs Cascade 3 30B A3B",
+        "general.basename": "Nemotron-Labs-Cascade-3",
+        "general.size_label": "30B-A3B",
+        "general.license": "other",
+        "general.license.name": "openmdw-1.1",
+        "general.license.link": "https://openmdw.ai/license/1-1/",
+        "general.base_model.count": 1,
+        "general.base_model.0.name": "NVIDIA Nemotron 3 Nano 30B A3B Base BF16",
+        "general.base_model.0.organization": "Nvidia",
+        "general.base_model.0.repo_url": "https://huggingface.co/nvidia/NVIDIA-Nemotron-3-Nano-30B-A3B-Base-BF16",
+        "general.tags": [
+          "nvidia",
+          "nemotron-labs-cascade-3",
+          "mixture-of-experts",
+          "reasoning",
+          "agentic-coding",
+          "tool-use",
+          "text-generation"
+        ],
+        "nemotron_h_moe.block_count": 52,
+        "nemotron_h_moe.context_length": 1048576,
+        "nemotron_h_moe.embedding_length": 2688,
+        "nemotron_h_moe.feed_forward_length": [
+          0,
+          1856,
+          0,
+          1856,
+          0,
+          0,
+          1856,
+          0,
+          1856,
+          0,
+          1856,
+          0,
+          0,
+          1856,
+          0,
+          1856,
+          0,
+          1856,
+          0,
+          0,
+          1856,
+          0,
+          1856,
+          0,
+          1856,
+          0,
+          0,
+          1856,
+          0,
+          1856,
+          0,
+          1856,
+          0,
+          0,
+          1856,
+          0,
+          1856,
+          0,
+          1856,
+          0,
+          1856,
+          0,
+          0,
+          1856,
+          0,
+          1856,
+          0,
+          1856,
+          0,
+          1856,
+          0,
+          1856
+        ],
+        "nemotron_h_moe.attention.head_count": 32,
+        "nemotron_h_moe.attention.head_count_kv": [
+          0,
+          0,
+          0,
+          0,
+          0,
+          2,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          2,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          2,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          2,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          2,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          2,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0
+        ],
+        "nemotron_h_moe.rope.freq_base": 10000.0,
+        "nemotron_h_moe.attention.layer_norm_rms_epsilon": 9.999999747378752e-06,
+        "nemotron_h_moe.attention.layer_norm_epsilon": 9.999999747378752e-06,
+        "nemotron_h_moe.expert_count": 128,
+        "nemotron_h_moe.expert_used_count": 6,
+        "nemotron_h_moe.expert_group_count": 1,
+        "nemotron_h_moe.expert_group_used_count": 1,
+        "nemotron_h_moe.vocab_size": 131072,
+        "nemotron_h_moe.rope.dimension_count": 84,
+        "nemotron_h_moe.ssm.conv_kernel": 4,
+        "nemotron_h_moe.ssm.state_size": 128,
+        "nemotron_h_moe.ssm.group_count": 8,
+        "nemotron_h_moe.ssm.inner_size": 4096,
+        "nemotron_h_moe.ssm.time_step_rank": 64,
+        "nemotron_h_moe.rope.scaling.finetuned": false,
+        "nemotron_h_moe.attention.key_length": 128,
+        "nemotron_h_moe.attention.value_length": 128,
+        "nemotron_h_moe.expert_feed_forward_length": 1856,
+        "nemotron_h_moe.expert_shared_feed_forward_length": 3712,
+        "nemotron_h_moe.expert_shared_count": 1,
+        "nemotron_h_moe.expert_weights_norm": true,
+        "nemotron_h_moe.expert_weights_scale": 2.5,
+        "tokenizer.ggml.model": "gpt2",
+        "tokenizer.ggml.pre": "tekken",
+        "tokenizer.ggml.tokens": "<array len=131072>",
+        "tokenizer.ggml.token_type": "<array len=131072>",
+        "tokenizer.ggml.merges": "<array len=269443>",
+        "tokenizer.ggml.bos_token_id": 1,
+        "tokenizer.ggml.eos_token_id": 11,
+        "tokenizer.ggml.unknown_token_id": 0,
+        "tokenizer.ggml.padding_token_id": 11,
+        "tokenizer.ggml.add_bos_token": true,
+        "tokenizer.ggml.add_sep_token": false,
+        "tokenizer.ggml.add_eos_token": false,
+        "tokenizer.chat_template": "<str len=10667>",
+        "tokenizer.ggml.clean_spaces": false,
+        "general.quantization_version": 2,
+        "general.file_type": 25
+      },
+      "vocab_sample": {
+        "0": {
+          "token": "<unk>",
+          "type": 3
+        },
+        "1": {
+          "token": "<s>",
+          "type": 3
+        },
+        "2": {
+          "token": "</s>",
+          "type": 3
+        },
+        "10": {
+          "token": "<|im_start|>",
+          "type": 3
+        },
+        "11": {
+          "token": "<|im_end|>",
+          "type": 3
+        },
+        "12": {
+          "token": "<think>",
+          "type": 4
+        },
+        "13": {
+          "token": "</think>",
+          "type": 4
+        },
+        "14": {
+          "token": "<tool_call>",
+          "type": 4
+        },
+        "15": {
+          "token": "</tool_call>",
+          "type": 4
+        },
+        "16": {
+          "token": "<tool_response>",
+          "type": 4
+        },
+        "17": {
+          "token": "</tool_response>",
+          "type": 4
+        }
+      },
+      "tensor_groups": {
+        "blk.*.attn_k.weight": {
+          "count": 6,
+          "elements": 4128768,
+          "bytes": 2322432,
+          "types": {
+            "IQ4_NL": 6
+          },
+          "shapes": {
+            "[2688, 256, 1, 1]": 6
+          }
+        },
+        "blk.*.attn_norm.weight": {
+          "count": 52,
+          "elements": 139776,
+          "bytes": 559104,
+          "types": {
+            "F32": 52
+          },
+          "shapes": {
+            "[2688, 1, 1, 1]": 52
+          }
+        },
+        "blk.*.attn_output.weight": {
+          "count": 6,
+          "elements": 66060288,
+          "bytes": 37158912,
+          "types": {
+            "IQ4_NL": 6
+          },
+          "shapes": {
+            "[4096, 2688, 1, 1]": 6
+          }
+        },
+        "blk.*.attn_q.weight": {
+          "count": 6,
+          "elements": 66060288,
+          "bytes": 37158912,
+          "types": {
+            "IQ4_NL": 6
+          },
+          "shapes": {
+            "[2688, 4096, 1, 1]": 6
+          }
+        },
+        "blk.*.attn_v.weight": {
+          "count": 6,
+          "elements": 4128768,
+          "bytes": 2322432,
+          "types": {
+            "IQ4_NL": 6
+          },
+          "shapes": {
+            "[2688, 256, 1, 1]": 6
+          }
+        },
+        "blk.*.exp_probs_b.bias": {
+          "count": 23,
+          "elements": 2944,
+          "bytes": 11776,
+          "types": {
+            "F32": 23
+          },
+          "shapes": {
+            "[128, 1, 1, 1]": 23
+          }
+        },
+        "blk.*.ffn_down_exps.weight": {
+          "count": 23,
+          "elements": 14687404032,
+          "bytes": 8501133312,
+          "types": {
+            "Q5_1": 2,
+            "IQ4_NL": 21
+          },
+          "shapes": {
+            "[1856, 2688, 128, 1]": 23
+          }
+        },
+        "blk.*.ffn_down_shexp.weight": {
+          "count": 23,
+          "elements": 229490688,
+          "bytes": 132830208,
+          "types": {
+            "Q5_1": 2,
+            "IQ4_NL": 21
+          },
+          "shapes": {
+            "[3712, 2688, 1, 1]": 23
+          }
+        },
+        "blk.*.ffn_gate_inp.weight": {
+          "count": 23,
+          "elements": 7913472,
+          "bytes": 31653888,
+          "types": {
+            "F32": 23
+          },
+          "shapes": {
+            "[2688, 128, 1, 1]": 23
+          }
+        },
+        "blk.*.ffn_up_exps.weight": {
+          "count": 23,
+          "elements": 14687404032,
+          "bytes": 8261664768,
+          "types": {
+            "IQ4_NL": 23
+          },
+          "shapes": {
+            "[2688, 1856, 128, 1]": 23
+          }
+        },
+        "blk.*.ffn_up_shexp.weight": {
+          "count": 23,
+          "elements": 229490688,
+          "bytes": 129088512,
+          "types": {
+            "IQ4_NL": 23
+          },
+          "shapes": {
+            "[2688, 3712, 1, 1]": 23
+          }
+        },
+        "blk.*.ssm_a": {
+          "count": 23,
+          "elements": 1472,
+          "bytes": 5888,
+          "types": {
+            "F32": 23
+          },
+          "shapes": {
+            "[1, 64, 1, 1]": 23
+          }
+        },
+        "blk.*.ssm_conv1d.bias": {
+          "count": 23,
+          "elements": 141312,
+          "bytes": 565248,
+          "types": {
+            "F32": 23
+          },
+          "shapes": {
+            "[6144, 1, 1, 1]": 23
+          }
+        },
+        "blk.*.ssm_conv1d.weight": {
+          "count": 23,
+          "elements": 565248,
+          "bytes": 2260992,
+          "types": {
+            "F32": 23
+          },
+          "shapes": {
+            "[4, 6144, 1, 1]": 23
+          }
+        },
+        "blk.*.ssm_d": {
+          "count": 23,
+          "elements": 1472,
+          "bytes": 5888,
+          "types": {
+            "F32": 23
+          },
+          "shapes": {
+            "[1, 64, 1, 1]": 23
+          }
+        },
+        "blk.*.ssm_dt.bias": {
+          "count": 23,
+          "elements": 1472,
+          "bytes": 5888,
+          "types": {
+            "F32": 23
+          },
+          "shapes": {
+            "[64, 1, 1, 1]": 23
+          }
+        },
+        "blk.*.ssm_in.weight": {
+          "count": 23,
+          "elements": 637034496,
+          "bytes": 1274068992,
+          "types": {
+            "BF16": 23
+          },
+          "shapes": {
+            "[2688, 10304, 1, 1]": 23
+          }
+        },
+        "blk.*.ssm_norm.weight": {
+          "count": 23,
+          "elements": 94208,
+          "bytes": 376832,
+          "types": {
+            "F32": 23
+          },
+          "shapes": {
+            "[512, 8, 1, 1]": 23
+          }
+        },
+        "blk.*.ssm_out.weight": {
+          "count": 23,
+          "elements": 253231104,
+          "bytes": 506462208,
+          "types": {
+            "BF16": 23
+          },
+          "shapes": {
+            "[4096, 2688, 1, 1]": 23
+          }
+        },
+        "output.weight": {
+          "count": 1,
+          "elements": 352321536,
+          "bytes": 374341632,
+          "types": {
+            "Q8_0": 1
+          },
+          "shapes": {
+            "[2688, 131072, 1, 1]": 1
+          }
+        },
+        "output_norm.weight": {
+          "count": 1,
+          "elements": 2688,
+          "bytes": 10752,
+          "types": {
+            "F32": 1
+          },
+          "shapes": {
+            "[2688, 1, 1, 1]": 1
+          }
+        },
+        "token_embd.weight": {
+          "count": 1,
+          "elements": 352321536,
+          "bytes": 198180864,
+          "types": {
+            "IQ4_NL": 1
+          },
+          "shapes": {
+            "[2688, 131072, 1, 1]": 1
+          }
+        }
+      },
+      "checks": [
+        {
+          "field": "architecture",
+          "gguf_key": "general.architecture",
+          "expected": "nemotron_h_moe",
+          "actual": "nemotron_h_moe",
+          "match": true,
+          "severity": "CRITICAL",
+          "note": ""
+        },
+        {
+          "field": "num_hidden_layers",
+          "gguf_key": "nemotron_h_moe.block_count",
+          "expected": 52,
+          "actual": 52,
+          "match": true,
+          "severity": "CRITICAL",
+          "note": ""
+        },
+        {
+          "field": "max_position_embeddings",
+          "gguf_key": "nemotron_h_moe.context_length",
+          "expected": 1048576,
+          "actual": 1048576,
+          "match": true,
+          "severity": "CRITICAL",
+          "note": "Cascade-3 delta: 1M (not Nano 262k)"
+        },
+        {
+          "field": "hidden_size",
+          "gguf_key": "nemotron_h_moe.embedding_length",
+          "expected": 2688,
+          "actual": 2688,
+          "match": true,
+          "severity": "CRITICAL",
+          "note": ""
+        },
+        {
+          "field": "hybrid_override_pattern (derived from tensors)",
+          "gguf_key": "blk.* tensors",
+          "expected": "MEMEM*EMEMEM*EMEMEM*EMEMEM*EMEMEM*EMEMEMEM*EMEMEMEME",
+          "actual": "MEMEM*EMEMEM*EMEMEM*EMEMEM*EMEMEM*EMEMEMEM*EMEMEMEME",
+          "match": true,
+          "severity": "CRITICAL",
+          "note": ""
+        },
+        {
+          "field": "num_attention_heads",
+          "gguf_key": "nemotron_h_moe.attention.head_count",
+          "expected": 32,
+          "actual": 32,
+          "match": true,
+          "severity": "CRITICAL",
+          "note": ""
+        },
+        {
+          "field": "num_key_value_heads (per-layer)",
+          "gguf_key": "nemotron_h_moe.attention.head_count_kv",
+          "expected": [
+            0,
+            0,
+            0,
+            0,
+            0,
+            2,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            2,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            2,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            2,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            2,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            2,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0
+          ],
+          "actual": [
+            0,
+            0,
+            0,
+            0,
+            0,
+            2,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            2,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            2,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            2,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            2,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            2,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0
+          ],
+          "match": true,
+          "severity": "CRITICAL",
+          "note": ""
+        },
+        {
+          "field": "head_dim (K)",
+          "gguf_key": "nemotron_h_moe.attention.key_length",
+          "expected": 128,
+          "actual": 128,
+          "match": true,
+          "severity": "CRITICAL",
+          "note": ""
+        },
+        {
+          "field": "head_dim (V)",
+          "gguf_key": "nemotron_h_moe.attention.value_length",
+          "expected": 128,
+          "actual": 128,
+          "match": true,
+          "severity": "CRITICAL",
+          "note": ""
+        },
+        {
+          "field": "layer_norm_epsilon",
+          "gguf_key": "nemotron_h_moe.attention.layer_norm_rms_epsilon",
+          "expected": 1e-05,
+          "actual": 9.999999747378752e-06,
+          "match": true,
+          "severity": "CRITICAL",
+          "note": ""
+        },
+        {
+          "field": "conv_kernel",
+          "gguf_key": "nemotron_h_moe.ssm.conv_kernel",
+          "expected": 4,
+          "actual": 4,
+          "match": true,
+          "severity": "CRITICAL",
+          "note": ""
+        },
+        {
+          "field": "mamba_d_inner (heads*head_dim)",
+          "gguf_key": "nemotron_h_moe.ssm.inner_size",
+          "expected": 4096,
+          "actual": 4096,
+          "match": true,
+          "severity": "CRITICAL",
+          "note": ""
+        },
+        {
+          "field": "ssm_state_size",
+          "gguf_key": "nemotron_h_moe.ssm.state_size",
+          "expected": 128,
+          "actual": 128,
+          "match": true,
+          "severity": "CRITICAL",
+          "note": ""
+        },
+        {
+          "field": "mamba_num_heads (time_step_rank)",
+          "gguf_key": "nemotron_h_moe.ssm.time_step_rank",
+          "expected": 64,
+          "actual": 64,
+          "match": true,
+          "severity": "CRITICAL",
+          "note": ""
+        },
+        {
+          "field": "n_groups",
+          "gguf_key": "nemotron_h_moe.ssm.group_count",
+          "expected": 8,
+          "actual": 8,
+          "match": true,
+          "severity": "CRITICAL",
+          "note": ""
+        },
+        {
+          "field": "feed_forward_length (per-layer)",
+          "gguf_key": "nemotron_h_moe.feed_forward_length",
+          "expected": [
+            0,
+            1856,
+            0,
+            1856,
+            0,
+            0,
+            1856,
+            0,
+            1856,
+            0,
+            1856,
+            0,
+            0,
+            1856,
+            0,
+            1856,
+            0,
+            1856,
+            0,
+            0,
+            1856,
+            0,
+            1856,
+            0,
+            1856,
+            0,
+            0,
+            1856,
+            0,
+            1856,
+            0,
+            1856,
+            0,
+            0,
+            1856,
+            0,
+            1856,
+            0,
+            1856,
+            0,
+            1856,
+            0,
+            0,
+            1856,
+            0,
+            1856,
+            0,
+            1856,
+            0,
+            1856,
+            0,
+            1856
+          ],
+          "actual": [
+            0,
+            1856,
+            0,
+            1856,
+            0,
+            0,
+            1856,
+            0,
+            1856,
+            0,
+            1856,
+            0,
+            0,
+            1856,
+            0,
+            1856,
+            0,
+            1856,
+            0,
+            0,
+            1856,
+            0,
+            1856,
+            0,
+            1856,
+            0,
+            0,
+            1856,
+            0,
+            1856,
+            0,
+            1856,
+            0,
+            0,
+            1856,
+            0,
+            1856,
+            0,
+            1856,
+            0,
+            1856,
+            0,
+            0,
+            1856,
+            0,
+            1856,
+            0,
+            1856,
+            0,
+            1856,
+            0,
+            1856
+          ],
+          "match": true,
+          "severity": "CRITICAL",
+          "note": ""
+        },
+        {
+          "field": "n_routed_experts",
+          "gguf_key": "nemotron_h_moe.expert_count",
+          "expected": 128,
+          "actual": 128,
+          "match": true,
+          "severity": "CRITICAL",
+          "note": ""
+        },
+        {
+          "field": "num_experts_per_tok",
+          "gguf_key": "nemotron_h_moe.expert_used_count",
+          "expected": 6,
+          "actual": 6,
+          "match": true,
+          "severity": "CRITICAL",
+          "note": ""
+        },
+        {
+          "field": "moe_intermediate_size",
+          "gguf_key": "nemotron_h_moe.expert_feed_forward_length",
+          "expected": 1856,
+          "actual": 1856,
+          "match": true,
+          "severity": "CRITICAL",
+          "note": ""
+        },
+        {
+          "field": "n_shared_experts",
+          "gguf_key": "nemotron_h_moe.expert_shared_count",
+          "expected": 1,
+          "actual": 1,
+          "match": true,
+          "severity": "CRITICAL",
+          "note": ""
+        },
+        {
+          "field": "moe_shared_expert_intermediate_size",
+          "gguf_key": "nemotron_h_moe.expert_shared_feed_forward_length",
+          "expected": 3712,
+          "actual": 3712,
+          "match": true,
+          "severity": "CRITICAL",
+          "note": ""
+        },
+        {
+          "field": "norm_topk_prob",
+          "gguf_key": "nemotron_h_moe.expert_weights_norm",
+          "expected": true,
+          "actual": true,
+          "match": true,
+          "severity": "CRITICAL",
+          "note": ""
+        },
+        {
+          "field": "routed_scaling_factor",
+          "gguf_key": "nemotron_h_moe.expert_weights_scale",
+          "expected": 2.5,
+          "actual": 2.5,
+          "match": true,
+          "severity": "CRITICAL",
+          "note": "Cascade-3 delta: 2.5 (not Nano 2.0)"
+        },
+        {
+          "field": "n_group (MoE router groups)",
+          "gguf_key": "nemotron_h_moe.expert_group_count",
+          "expected": 1,
+          "actual": 1,
+          "match": true,
+          "severity": "CRITICAL",
+          "note": ""
+        },
+        {
+          "field": "vocab_size",
+          "gguf_key": "tokenizer.ggml.tokens.length",
+          "expected": 131072,
+          "actual": 131072,
+          "match": true,
+          "severity": "CRITICAL",
+          "note": ""
+        },
+        {
+          "field": "bos_token_id",
+          "gguf_key": "tokenizer.ggml.bos_token_id",
+          "expected": 1,
+          "actual": 1,
+          "match": true,
+          "severity": "CRITICAL",
+          "note": ""
+        },
+        {
+          "field": "eos_token_id",
+          "gguf_key": "tokenizer.ggml.eos_token_id",
+          "expected": 11,
+          "actual": 11,
+          "match": true,
+          "severity": "CRITICAL",
+          "note": "Cascade-3 delta: 11 (generation_config.json lists [2, 11])"
+        },
+        {
+          "field": "unk_token_id",
+          "gguf_key": "tokenizer.ggml.unknown_token_id",
+          "expected": 0,
+          "actual": 0,
+          "match": true,
+          "severity": "CRITICAL",
+          "note": ""
+        },
+        {
+          "field": "pad_token_id (config.json vs special_tokens_map.json)",
+          "gguf_key": "tokenizer.ggml.padding_token_id",
+          "expected": 0,
+          "actual": 11,
+          "match": false,
+          "severity": "INFO",
+          "note": "config.json has pad_token_id=0 (<unk>), whereas special_tokens_map.json sets pad_token='<|im_end|>' (ID 11); converter follows special_tokens_map"
+        },
+        {
+          "field": "add_bos_token (tokenizer_config vs post_processor)",
+          "gguf_key": "tokenizer.ggml.add_bos_token",
+          "expected": false,
+          "actual": true,
+          "match": false,
+          "severity": "INFO",
+          "note": "tokenizer_config has add_bos_token=False, tokenizer.json post_processor adds BOS=1; converter opted for True \u2014 chat prompts MUST pass --no-bos or chat template handling so BOS is not prepended before <|im_start|>"
+        },
+        {
+          "field": "chat_template exact match",
+          "gguf_key": "tokenizer.chat_template",
+          "expected": true,
+          "actual": true,
+          "match": true,
+          "severity": "CRITICAL",
+          "note": "Byte-exact comparison against chat_template.jinja"
+        },
+        {
+          "field": "No MTP tensors/metadata",
+          "gguf_key": "nemotron_h_moe.nextn_predict_layers",
+          "expected": null,
+          "actual": null,
+          "match": true,
+          "severity": "CRITICAL",
+          "note": "Cascade-3 ships without MTP head"
+        },
+        {
+          "field": "No RoPE metadata (NoPE attention)",
+          "gguf_key": "nemotron_h_moe.rope.dimension_count",
+          "expected": null,
+          "actual": 84,
+          "match": false,
+          "severity": "INFO",
+          "note": "GraniteHybridModel writes rope.dimension_count=84 (hidden/heads), but verified src/models/nemotron-h.cpp:278-291 (build_attention_layer) does NOT apply RoPE (true NoPE)"
+        }
+      ],
+      "critical_failures": [],
+      "info_diffs": [
+        {
+          "field": "pad_token_id (config.json vs special_tokens_map.json)",
+          "gguf_key": "tokenizer.ggml.padding_token_id",
+          "expected": 0,
+          "actual": 11,
+          "match": false,
+          "severity": "INFO",
+          "note": "config.json has pad_token_id=0 (<unk>), whereas special_tokens_map.json sets pad_token='<|im_end|>' (ID 11); converter follows special_tokens_map"
+        },
+        {
+          "field": "add_bos_token (tokenizer_config vs post_processor)",
+          "gguf_key": "tokenizer.ggml.add_bos_token",
+          "expected": false,
+          "actual": true,
+          "match": false,
+          "severity": "INFO",
+          "note": "tokenizer_config has add_bos_token=False, tokenizer.json post_processor adds BOS=1; converter opted for True \u2014 chat prompts MUST pass --no-bos or chat template handling so BOS is not prepended before <|im_start|>"
+        },
+        {
+          "field": "No RoPE metadata (NoPE attention)",
+          "gguf_key": "nemotron_h_moe.rope.dimension_count",
+          "expected": null,
+          "actual": 84,
+          "match": false,
+          "severity": "INFO",
+          "note": "GraniteHybridModel writes rope.dimension_count=84 (hidden/heads), but verified src/models/nemotron-h.cpp:278-291 (build_attention_layer) does NOT apply RoPE (true NoPE)"
+        }
+      ],
+      "verdict": "PASS"
+    }
+  ]
+}

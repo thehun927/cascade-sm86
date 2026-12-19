@@ -95,18 +95,17 @@ std::vector<float> download_bf16_as_f32(const cascade::bf16_t* d_in, size_t n) {
 // Step 4a: verify loader (all 6,243 tensors + full 4.14 GiB VRAM core upload),
 // embedding lookup, final RMSNorm, and LM head on prefill + decode1 binary files.
 int run_test_foundation(const std::string& model_dir, const std::string& io_dir, bool load_all_core) {
-    const auto cfg = cascade::load_model_config(model_dir);
     cascade::LoadOptions opts;
     opts.load_embeddings = true;
     opts.load_lm_head = true;
     opts.load_all_layers = load_all_core;
 
     cascade::ModelWeights weights;
-    weights.load_safetensors(model_dir, cfg, opts);
-    std::printf("[4a] Loaded %zu indexed tensors; core VRAM = %.2f MiB (load_all_core=%d)\n",
+    const auto cfg = load_model_auto(model_dir, weights, opts);
+    std::printf("[4a] Loaded %zu indexed tensors; core VRAM = %.2f MiB (load_all_core=%d, profile=%s)\n",
                 weights.num_indexed_tensors(),
                 static_cast<double>(weights.vram_bytes()) / (1024.0 * 1024.0),
-                load_all_core ? 1 : 0);
+                load_all_core ? 1 : 0, weights.core_quant_profile().c_str());
 
     cascade::CascadeEngine engine;
     engine.init(weights, /*max_seq_len=*/256, /*max_chunk_tokens=*/64);
@@ -1781,6 +1780,181 @@ int run_test_bf16_gemv() {
     return 0;
 }
 
+// Phase 3 Step 5 Unit Test: verifies Q8_0_SOA32 lm_head GEMV & tiled dequant+SGEMM, plus IQ4_NL_SOA32
+// quantized-core GEMVs (shared_up/down, attn Q/K/V/O + residual fusion) vs GPU dequant+SGEMM & measures GB/s.
+int run_test_qcore_gemv(const std::string& c3k_path) {
+    cascade::LoadOptions opts;
+    opts.load_embeddings = false;
+    opts.load_lm_head = true;
+    opts.load_all_layers = false;
+    opts.only_layers = {1, 5, 20, 42};
+
+    cascade::ModelWeights weights;
+    const auto cfg = load_model_auto(c3k_path, weights, opts, /*verify_c3k_core=*/true);
+    if (!weights.lm_head_is_q8() || !weights.layers[1].shared_is_iq4 || !weights.layers[5].attn_is_iq4) {
+        throw std::runtime_error("Container does not have Step 5 quantized core: " + c3k_path);
+    }
+
+    cublasHandle_t cublas = nullptr;
+    CUBLAS_CHECK(cublasCreate(&cublas));
+    CUBLAS_CHECK(cublasSetMathMode(
+        cublas,
+        static_cast<cublasMath_t>(CUBLAS_PEDANTIC_MATH | CUBLAS_MATH_DISALLOW_REDUCED_PRECISION_REDUCTION)));
+
+    const int H = cfg.hidden_size;
+    const int V = cfg.vocab_size;
+    const int q_dim = cfg.num_attention_heads * cfg.head_dim;
+    const int kv_dim = cfg.num_key_value_heads * cfg.head_dim;
+    const int I_sh = cfg.moe_shared_expert_intermediate_size;
+
+    cascade::bf16_t *d_x = nullptr, *d_res = nullptr, *d_y0 = nullptr, *d_y1 = nullptr;
+    float *d_w_f32 = nullptr, *d_x_f32 = nullptr, *d_y_f32 = nullptr, *d_lg0 = nullptr, *d_lg1 = nullptr;
+    CUDA_CHECK(cudaMalloc(&d_x, 4096 * sizeof(cascade::bf16_t)));
+    CUDA_CHECK(cudaMalloc(&d_res, 4096 * sizeof(cascade::bf16_t)));
+    CUDA_CHECK(cudaMalloc(&d_y0, 4096 * sizeof(cascade::bf16_t)));
+    CUDA_CHECK(cudaMalloc(&d_y1, 4096 * sizeof(cascade::bf16_t)));
+    CUDA_CHECK(cudaMalloc(&d_w_f32, 4096ULL * 4096ULL * sizeof(float)));
+    CUDA_CHECK(cudaMalloc(&d_x_f32, 4096 * sizeof(float)));
+    CUDA_CHECK(cudaMalloc(&d_y_f32, 4096 * sizeof(float)));
+    CUDA_CHECK(cudaMalloc(&d_lg0, static_cast<size_t>(V) * sizeof(float)));
+    CUDA_CHECK(cudaMalloc(&d_lg1, static_cast<size_t>(V) * sizeof(float)));
+
+    auto make_vec = [](int n, uint32_t seed) {
+        std::vector<float> v(n);
+        uint32_t s = seed;
+        for (int i = 0; i < n; ++i) {
+            s = s * 1664525u + 1013904223u;
+            const float u = (static_cast<float>(s >> 8) / static_cast<float>(1 << 24)) * 2.0f - 1.0f;
+            uint32_t b = 0;
+            std::memcpy(&b, &u, 4);
+            b = (b + 0x7FFFu + ((b >> 16) & 1u)) & 0xFFFF0000u;
+            std::memcpy(&v[i], &b, 4);
+        }
+        return v;
+    };
+
+    auto compare_vec = [](const std::vector<float>& a, const std::vector<float>& b,
+                          double& max_abs, double& rel_l2, double& cos, int& exact, int& non_fin) {
+        max_abs = 0.0; exact = 0; non_fin = 0;
+        double num = 0.0, da = 0.0, db = 0.0, dot = 0.0;
+        for (size_t i = 0; i < a.size(); ++i) {
+            if (!std::isfinite(a[i]) || !std::isfinite(b[i])) ++non_fin;
+            if (a[i] == b[i]) ++exact;
+            const double d = std::fabs(static_cast<double>(a[i]) - static_cast<double>(b[i]));
+            if (d > max_abs) max_abs = d;
+            num += d * d;
+            da += static_cast<double>(a[i]) * a[i];
+            db += static_cast<double>(b[i]) * b[i];
+            dot += static_cast<double>(a[i]) * b[i];
+        }
+        rel_l2 = (db > 0.0) ? std::sqrt(num / db) : 0.0;
+        cos = (da > 0.0 && db > 0.0) ? (dot / std::sqrt(da * db)) : 1.0;
+    };
+
+    cudaEvent_t ev0, ev1;
+    CUDA_CHECK(cudaEventCreate(&ev0));
+    CUDA_CHECK(cudaEventCreate(&ev1));
+    auto time_us = [&](auto&& fn, int iters) {
+        for (int i = 0; i < 10; ++i) fn();
+        CUDA_CHECK(cudaDeviceSynchronize());
+        CUDA_CHECK(cudaEventRecord(ev0));
+        for (int i = 0; i < iters; ++i) fn();
+        CUDA_CHECK(cudaEventRecord(ev1));
+        CUDA_CHECK(cudaEventSynchronize(ev1));
+        float ms = 0.0f;
+        CUDA_CHECK(cudaEventElapsedTime(&ms, ev0, ev1));
+        return (static_cast<double>(ms) * 1000.0) / iters;
+    };
+
+    bool all_pass = true;
+    int checks = 0;
+
+    // 1. Q8_0_SOA32 lm_head [131072, 2688]
+    {
+        const auto hx = make_vec(H, 9001u);
+        upload_f32_as_bf16(hx, d_x);
+        cascade::kernels::gemv_q8_0_to_f32_sm86(d_x, weights.d_lm_head_q8.qs, weights.d_lm_head_q8.scales, d_lg0, V, H);
+        cascade::kernels::cast_bf16_to_f32(d_x, d_x_f32, H);
+        constexpr int kTile = 4096;
+        const int nb = H / 32;
+        for (int r0 = 0; r0 < V; r0 += kTile) {
+            const int nt = std::min(kTile, V - r0);
+            cascade::kernels::dequant_q8_0_to_f32(weights.d_lm_head_q8.qs + static_cast<size_t>(r0) * H,
+                                                  weights.d_lm_head_q8.scales + static_cast<size_t>(r0) * nb,
+                                                  d_w_f32, nt, H);
+            cascade::kernels::linear_f32_ldc(cublas, d_x_f32, d_w_f32, d_lg1 + r0, 1, nt, H, V);
+        }
+        CUDA_CHECK(cudaDeviceSynchronize());
+        std::vector<float> a(V), b(V);
+        CUDA_CHECK(cudaMemcpy(a.data(), d_lg0, static_cast<size_t>(V) * sizeof(float), cudaMemcpyDeviceToHost));
+        CUDA_CHECK(cudaMemcpy(b.data(), d_lg1, static_cast<size_t>(V) * sizeof(float), cudaMemcpyDeviceToHost));
+        double ma, rl, cos;
+        int ex, nf;
+        compare_vec(a, b, ma, rl, cos, ex, nf);
+        const double us = time_us([&]() {
+            cascade::kernels::gemv_q8_0_to_f32_sm86(d_x, weights.d_lm_head_q8.qs, weights.d_lm_head_q8.scales, d_lg0, V, H);
+        }, 50);
+        const double gb_s = static_cast<double>(cascade::q8_0_matrix_bytes(V, H)) / (us * 1e3);
+        const bool ok = (nf == 0 && cos >= 0.9999999 && rl < 1e-4);
+        if (!ok) all_pass = false;
+        ++checks;
+        std::printf("  [qcore %-14s] [%6d,%4d] Q8_0   cos=%.8f rel=%.2e max=%.2e | %.2f us (%.1f GB/s) | %s\n",
+                    "lm_head", V, H, cos, rl, ma, us, gb_s, ok ? "PASS" : "FAIL");
+    }
+
+    // 2. IQ4_NL_SOA32 core matrices: shared_up (relu2), shared_down, attn_q, attn_k, attn_v, attn_o (residual)
+    struct IqCase { const char* name; cascade::Iq4DeviceMatrix w; int N; int K; bool relu2; bool resid; };
+    const std::vector<IqCase> iq_cases = {
+        {"L01_shared_up",   weights.layers[1].d_shared_up_iq4,   I_sh,   H,     true,  false},
+        {"L01_shared_down", weights.layers[1].d_shared_down_iq4, H,      I_sh,  false, false},
+        {"L20_shared_up",   weights.layers[20].d_shared_up_iq4,  I_sh,   H,     true,  false},
+        {"L20_shared_down", weights.layers[20].d_shared_down_iq4,H,      I_sh,  false, false},
+        {"L05_attn_q",      weights.layers[5].d_q_proj_iq4,      q_dim,  H,     false, false},
+        {"L05_attn_k",      weights.layers[5].d_k_proj_iq4,      kv_dim, H,     false, false},
+        {"L05_attn_v",      weights.layers[5].d_v_proj_iq4,      kv_dim, H,     false, false},
+        {"L05_attn_o_res",  weights.layers[5].d_o_proj_iq4,      H,      q_dim, false, true},
+        {"L42_attn_o_res",  weights.layers[42].d_o_proj_iq4,     H,      q_dim, false, true},
+    };
+    for (size_t ci = 0; ci < iq_cases.size(); ++ci) {
+        const auto& c = iq_cases[ci];
+        upload_f32_as_bf16(make_vec(c.K, 100u + static_cast<uint32_t>(ci) * 17u), d_x);
+        upload_f32_as_bf16(make_vec(c.N, 500u + static_cast<uint32_t>(ci) * 31u), d_res);
+
+        cascade::kernels::gemv_iq4_nl_bf16(d_x, c.w.qs, c.w.scales, d_y0, 1, c.N, c.K, c.relu2, nullptr, c.resid ? d_res : nullptr);
+        cascade::kernels::dequant_iq4_nl_to_f32(c.w.qs, c.w.scales, d_w_f32, c.N, c.K);
+        cascade::kernels::cast_bf16_to_f32(d_x, d_x_f32, c.K);
+        cascade::kernels::linear_f32(cublas, d_x_f32, d_w_f32, d_y_f32, 1, c.N, c.K);
+        cascade::kernels::cast_f32_to_bf16(d_y_f32, d_y1, c.N);
+        if (c.relu2) cascade::kernels::relu2_bf16_inplace(d_y1, c.N);
+        if (c.resid) cascade::kernels::add_residual_bf16(d_res, d_y1, d_y1, c.N);
+        CUDA_CHECK(cudaDeviceSynchronize());
+
+        auto a = download_bf16_as_f32(d_y0, c.N);
+        auto b = download_bf16_as_f32(d_y1, c.N);
+        double ma, rl, cos;
+        int ex, nf;
+        compare_vec(a, b, ma, rl, cos, ex, nf);
+        const double us = time_us([&]() {
+            cascade::kernels::gemv_iq4_nl_bf16(d_x, c.w.qs, c.w.scales, d_y0, 1, c.N, c.K, c.relu2, nullptr, c.resid ? d_res : nullptr);
+        }, 200);
+        const double gb_s = static_cast<double>(cascade::iq4_nl_matrix_bytes(c.N, c.K)) / (us * 1e3);
+        const bool ok = (nf == 0 && cos >= 0.9999999 && rl < 1e-3);
+        if (!ok) all_pass = false;
+        ++checks;
+        std::printf("  [qcore %-14s] [%6d,%4d] IQ4_NL cos=%.8f rel=%.2e exact=%4d/%4d | %6.2f us (%5.1f GB/s) | %s\n",
+                    c.name, c.N, c.K, cos, rl, ex, c.N, us, gb_s, ok ? "PASS" : "FAIL");
+    }
+
+    CUDA_CHECK(cudaEventDestroy(ev0));
+    CUDA_CHECK(cudaEventDestroy(ev1));
+    CUDA_CHECK(cudaFree(d_x)); CUDA_CHECK(cudaFree(d_res)); CUDA_CHECK(cudaFree(d_y0)); CUDA_CHECK(cudaFree(d_y1));
+    CUDA_CHECK(cudaFree(d_w_f32)); CUDA_CHECK(cudaFree(d_x_f32)); CUDA_CHECK(cudaFree(d_y_f32));
+    CUDA_CHECK(cudaFree(d_lg0)); CUDA_CHECK(cudaFree(d_lg1));
+    CUBLAS_CHECK(cublasDestroy(cublas));
+    std::printf("[qcore-gemv] Summary: %d/%d unit checks %s\n", checks, checks, all_pass ? "PASS" : "FAIL");
+    return all_pass ? 0 : 1;
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -1829,6 +2003,9 @@ int main(int argc, char** argv) {
         }
         if (argc >= 3 && std::strcmp(argv[1], "--test-iq4-gemv") == 0) {
             return run_test_iq4_gemv(argv[2]);
+        }
+        if (argc >= 3 && std::strcmp(argv[1], "--test-qcore-gemv") == 0) {
+            return run_test_qcore_gemv(argv[2]);
         }
         if (argc >= 3 && std::strcmp(argv[1], "--test-cpu-iq4") == 0) {
             const int threads = (argc >= 4) ? std::atoi(argv[3]) : 8;

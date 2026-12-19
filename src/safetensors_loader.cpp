@@ -71,10 +71,13 @@ void ModelWeights::release() {
     h_embeddings_pinned = nullptr;
     d_norm_f = nullptr;
     d_lm_head = nullptr;
+    d_lm_head_q8 = {};
     vram_bytes_ = 0;
     pinned_host_bytes_ = 0;
     experts_are_iq4_ = false;
     experts_are_pinned_ = false;
+    has_quantized_core_ = false;
+    core_quant_profile_ = "bf16_core";
     expert_stride_bytes_ = 0;
     expert_up_bytes_ = 0;
     expert_up_qs_bytes_ = 0;

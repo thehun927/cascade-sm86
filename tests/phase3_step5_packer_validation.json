@@ -1,0 +1,1325 @@
+{
+  "validated_at": "2026-12-19T19:20:01.638468+00:00",
+  "container_path": "models/cascade3_iq4nl_qcore.c3k",
+  "container_bytes": 19741925376,
+  "container_gib": 18.386101,
+  "v1_bf16core_intact": true,
+  "v1_bf16core_bytes": 20933804032,
+  "core_data_bytes": 3214398464,
+  "experts_data_bytes": 16523329536,
+  "unquantized_core_bit_exact": 284,
+  "mamba_bf16_checked": 184,
+  "router_norm_emb_checked": 100,
+  "routed_experts_contiguous": 2944,
+  "group_summary": {
+    "attention_iq4_nl": {
+      "count": 24,
+      "total_weights": 140378112,
+      "mean_abs_err_mean": 0.001667,
+      "max_abs_err_max": 0.106537,
+      "rel_l2_mean": 0.078177,
+      "rel_l2_max": 0.083827,
+      "cosine_min": 0.99649145,
+      "cosine_mean": 0.99694426,
+      "snr_db_min": 21.532,
+      "snr_db_mean": 22.141,
+      "non_finite": 0
+    },
+    "shared_experts_iq4_nl": {
+      "count": 46,
+      "total_weights": 458981376,
+      "mean_abs_err_mean": 0.000962,
+      "max_abs_err_max": 0.040783,
+      "rel_l2_mean": 0.079793,
+      "rel_l2_max": 0.086642,
+      "cosine_min": 0.99625304,
+      "cosine_mean": 0.99681694,
+      "snr_db_min": 21.245,
+      "snr_db_mean": 21.963,
+      "non_finite": 0
+    },
+    "lm_head_q8_0": {
+      "numel": 352321536,
+      "src_max_abs": 0.267578,
+      "src_rms": 0.017845,
+      "max_abs_err": 0.001024,
+      "mean_abs_err": 8e-05,
+      "rmse": 9.7e-05,
+      "rel_l2": 0.00542,
+      "cosine": 0.99998531,
+      "snr_db": 45.32,
+      "non_finite": 0,
+      "name": "lm_head.weight",
+      "shape": [
+        131072,
+        2688
+      ],
+      "dtype": "Q8_0_SOA32"
+    }
+  },
+  "attn_records": [
+    {
+      "numel": 11010048,
+      "src_max_abs": 0.300781,
+      "src_rms": 0.026396,
+      "max_abs_err": 0.014847,
+      "mean_abs_err": 0.001678,
+      "rmse": 0.002038,
+      "rel_l2": 0.077191,
+      "cosine": 0.99702203,
+      "snr_db": 22.249,
+      "non_finite": 0,
+      "name": "backbone.layers.5.mixer.q_proj.weight",
+      "shape": [
+        4096,
+        2688
+      ],
+      "dtype": "IQ4_NL_SOA32"
+    },
+    {
+      "numel": 688128,
+      "src_max_abs": 0.275391,
+      "src_rms": 0.043683,
+      "max_abs_err": 0.014653,
+      "mean_abs_err": 0.002873,
+      "rmse": 0.003451,
+      "rel_l2": 0.078998,
+      "cosine": 0.99688145,
+      "snr_db": 22.048,
+      "non_finite": 0,
+      "name": "backbone.layers.5.mixer.k_proj.weight",
+      "shape": [
+        256,
+        2688
+      ],
+      "dtype": "IQ4_NL_SOA32"
+    },
+    {
+      "numel": 688128,
+      "src_max_abs": 0.033203,
+      "src_rms": 0.006102,
+      "max_abs_err": 0.001916,
+      "mean_abs_err": 0.000394,
+      "rmse": 0.000472,
+      "rel_l2": 0.077267,
+      "cosine": 0.99701646,
+      "snr_db": 22.24,
+      "non_finite": 0,
+      "name": "backbone.layers.5.mixer.v_proj.weight",
+      "shape": [
+        256,
+        2688
+      ],
+      "dtype": "IQ4_NL_SOA32"
+    },
+    {
+      "numel": 11010048,
+      "src_max_abs": 1.242188,
+      "src_rms": 0.015301,
+      "max_abs_err": 0.070641,
+      "mean_abs_err": 0.000956,
+      "rmse": 0.001179,
+      "rel_l2": 0.077043,
+      "cosine": 0.99703303,
+      "snr_db": 22.265,
+      "non_finite": 0,
+      "name": "backbone.layers.5.mixer.o_proj.weight",
+      "shape": [
+        2688,
+        4096
+      ],
+      "dtype": "IQ4_NL_SOA32"
+    },
+    {
+      "numel": 11010048,
+      "src_max_abs": 0.46875,
+      "src_rms": 0.028926,
+      "max_abs_err": 0.023151,
+      "mean_abs_err": 0.001838,
+      "rmse": 0.002256,
+      "rel_l2": 0.077982,
+      "cosine": 0.99696081,
+      "snr_db": 22.16,
+      "non_finite": 0,
+      "name": "backbone.layers.12.mixer.q_proj.weight",
+      "shape": [
+        4096,
+        2688
+      ],
+      "dtype": "IQ4_NL_SOA32"
+    },
+    {
+      "numel": 688128,
+      "src_max_abs": 0.710938,
+      "src_rms": 0.045886,
+      "max_abs_err": 0.033199,
+      "mean_abs_err": 0.002975,
+      "rmse": 0.003601,
+      "rel_l2": 0.078469,
+      "cosine": 0.99692293,
+      "snr_db": 22.106,
+      "non_finite": 0,
+      "name": "backbone.layers.12.mixer.k_proj.weight",
+      "shape": [
+        256,
+        2688
+      ],
+      "dtype": "IQ4_NL_SOA32"
+    },
+    {
+      "numel": 688128,
+      "src_max_abs": 0.111816,
+      "src_rms": 0.00812,
+      "max_abs_err": 0.005162,
+      "mean_abs_err": 0.000524,
+      "rmse": 0.00063,
+      "rel_l2": 0.077595,
+      "cosine": 0.99699076,
+      "snr_db": 22.203,
+      "non_finite": 0,
+      "name": "backbone.layers.12.mixer.v_proj.weight",
+      "shape": [
+        256,
+        2688
+      ],
+      "dtype": "IQ4_NL_SOA32"
+    },
+    {
+      "numel": 11010048,
+      "src_max_abs": 1.335938,
+      "src_rms": 0.01836,
+      "max_abs_err": 0.105759,
+      "mean_abs_err": 0.00113,
+      "rmse": 0.001413,
+      "rel_l2": 0.076978,
+      "cosine": 0.99703838,
+      "snr_db": 22.273,
+      "non_finite": 0,
+      "name": "backbone.layers.12.mixer.o_proj.weight",
+      "shape": [
+        2688,
+        4096
+      ],
+      "dtype": "IQ4_NL_SOA32"
+    },
+    {
+      "numel": 11010048,
+      "src_max_abs": 0.200195,
+      "src_rms": 0.026237,
+      "max_abs_err": 0.010626,
+      "mean_abs_err": 0.00168,
+      "rmse": 0.002022,
+      "rel_l2": 0.077085,
+      "cosine": 0.99703018,
+      "snr_db": 22.261,
+      "non_finite": 0,
+      "name": "backbone.layers.19.mixer.q_proj.weight",
+      "shape": [
+        4096,
+        2688
+      ],
+      "dtype": "IQ4_NL_SOA32"
+    },
+    {
+      "numel": 688128,
+      "src_max_abs": 0.539062,
+      "src_rms": 0.03568,
+      "max_abs_err": 0.025238,
+      "mean_abs_err": 0.002364,
+      "rmse": 0.002851,
+      "rel_l2": 0.0799,
+      "cosine": 0.99681053,
+      "snr_db": 21.949,
+      "non_finite": 0,
+      "name": "backbone.layers.19.mixer.k_proj.weight",
+      "shape": [
+        256,
+        2688
+      ],
+      "dtype": "IQ4_NL_SOA32"
+    },
+    {
+      "numel": 688128,
+      "src_max_abs": 0.183594,
+      "src_rms": 0.016052,
+      "max_abs_err": 0.007992,
+      "mean_abs_err": 0.001041,
+      "rmse": 0.00124,
+      "rel_l2": 0.077245,
+      "cosine": 0.99701796,
+      "snr_db": 22.243,
+      "non_finite": 0,
+      "name": "backbone.layers.19.mixer.v_proj.weight",
+      "shape": [
+        256,
+        2688
+      ],
+      "dtype": "IQ4_NL_SOA32"
+    },
+    {
+      "numel": 11010048,
+      "src_max_abs": 1.320312,
+      "src_rms": 0.020185,
+      "max_abs_err": 0.106537,
+      "mean_abs_err": 0.001255,
+      "rmse": 0.001545,
+      "rel_l2": 0.07656,
+      "cosine": 0.99707028,
+      "snr_db": 22.32,
+      "non_finite": 0,
+      "name": "backbone.layers.19.mixer.o_proj.weight",
+      "shape": [
+        2688,
+        4096
+      ],
+      "dtype": "IQ4_NL_SOA32"
+    },
+    {
+      "numel": 11010048,
+      "src_max_abs": 0.251953,
+      "src_rms": 0.023774,
+      "max_abs_err": 0.012641,
+      "mean_abs_err": 0.001529,
+      "rmse": 0.001835,
+      "rel_l2": 0.077205,
+      "cosine": 0.99702097,
+      "snr_db": 22.247,
+      "non_finite": 0,
+      "name": "backbone.layers.26.mixer.q_proj.weight",
+      "shape": [
+        4096,
+        2688
+      ],
+      "dtype": "IQ4_NL_SOA32"
+    },
+    {
+      "numel": 688128,
+      "src_max_abs": 0.466797,
+      "src_rms": 0.024552,
+      "max_abs_err": 0.021902,
+      "mean_abs_err": 0.001641,
+      "rmse": 0.001987,
+      "rel_l2": 0.080922,
+      "cosine": 0.99672848,
+      "snr_db": 21.839,
+      "non_finite": 0,
+      "name": "backbone.layers.26.mixer.k_proj.weight",
+      "shape": [
+        256,
+        2688
+      ],
+      "dtype": "IQ4_NL_SOA32"
+    },
+    {
+      "numel": 688128,
+      "src_max_abs": 0.143555,
+      "src_rms": 0.024155,
+      "max_abs_err": 0.007906,
+      "mean_abs_err": 0.001581,
+      "rmse": 0.001886,
+      "rel_l2": 0.078101,
+      "cosine": 0.99695146,
+      "snr_db": 22.147,
+      "non_finite": 0,
+      "name": "backbone.layers.26.mixer.v_proj.weight",
+      "shape": [
+        256,
+        2688
+      ],
+      "dtype": "IQ4_NL_SOA32"
+    },
+    {
+      "numel": 11010048,
+      "src_max_abs": 1.085938,
+      "src_rms": 0.021971,
+      "max_abs_err": 0.091042,
+      "mean_abs_err": 0.001371,
+      "rmse": 0.001679,
+      "rel_l2": 0.076396,
+      "cosine": 0.99708274,
+      "snr_db": 22.339,
+      "non_finite": 0,
+      "name": "backbone.layers.26.mixer.o_proj.weight",
+      "shape": [
+        2688,
+        4096
+      ],
+      "dtype": "IQ4_NL_SOA32"
+    },
+    {
+      "numel": 11010048,
+      "src_max_abs": 0.246094,
+      "src_rms": 0.023415,
+      "max_abs_err": 0.013964,
+      "mean_abs_err": 0.001501,
+      "rmse": 0.001811,
+      "rel_l2": 0.077359,
+      "cosine": 0.99700906,
+      "snr_db": 22.23,
+      "non_finite": 0,
+      "name": "backbone.layers.33.mixer.q_proj.weight",
+      "shape": [
+        4096,
+        2688
+      ],
+      "dtype": "IQ4_NL_SOA32"
+    },
+    {
+      "numel": 688128,
+      "src_max_abs": 0.878906,
+      "src_rms": 0.021409,
+      "max_abs_err": 0.032799,
+      "mean_abs_err": 0.001405,
+      "rmse": 0.001701,
+      "rel_l2": 0.079438,
+      "cosine": 0.99684675,
+      "snr_db": 21.999,
+      "non_finite": 0,
+      "name": "backbone.layers.33.mixer.k_proj.weight",
+      "shape": [
+        256,
+        2688
+      ],
+      "dtype": "IQ4_NL_SOA32"
+    },
+    {
+      "numel": 688128,
+      "src_max_abs": 0.304688,
+      "src_rms": 0.033846,
+      "max_abs_err": 0.01494,
+      "mean_abs_err": 0.002323,
+      "rmse": 0.002837,
+      "rel_l2": 0.083827,
+      "cosine": 0.99649145,
+      "snr_db": 21.532,
+      "non_finite": 0,
+      "name": "backbone.layers.33.mixer.v_proj.weight",
+      "shape": [
+        256,
+        2688
+      ],
+      "dtype": "IQ4_NL_SOA32"
+    },
+    {
+      "numel": 11010048,
+      "src_max_abs": 0.804688,
+      "src_rms": 0.024654,
+      "max_abs_err": 0.065979,
+      "mean_abs_err": 0.001536,
+      "rmse": 0.00188,
+      "rel_l2": 0.076264,
+      "cosine": 0.99709294,
+      "snr_db": 22.354,
+      "non_finite": 0,
+      "name": "backbone.layers.33.mixer.o_proj.weight",
+      "shape": [
+        2688,
+        4096
+      ],
+      "dtype": "IQ4_NL_SOA32"
+    },
+    {
+      "numel": 11010048,
+      "src_max_abs": 0.289062,
+      "src_rms": 0.021452,
+      "max_abs_err": 0.012466,
+      "mean_abs_err": 0.001382,
+      "rmse": 0.001661,
+      "rel_l2": 0.077416,
+      "cosine": 0.99700475,
+      "snr_db": 22.223,
+      "non_finite": 0,
+      "name": "backbone.layers.42.mixer.q_proj.weight",
+      "shape": [
+        4096,
+        2688
+      ],
+      "dtype": "IQ4_NL_SOA32"
+    },
+    {
+      "numel": 688128,
+      "src_max_abs": 0.333984,
+      "src_rms": 0.018261,
+      "max_abs_err": 0.017309,
+      "mean_abs_err": 0.0012,
+      "rmse": 0.001447,
+      "rel_l2": 0.079215,
+      "cosine": 0.99686476,
+      "snr_db": 22.024,
+      "non_finite": 0,
+      "name": "backbone.layers.42.mixer.k_proj.weight",
+      "shape": [
+        256,
+        2688
+      ],
+      "dtype": "IQ4_NL_SOA32"
+    },
+    {
+      "numel": 688128,
+      "src_max_abs": 0.550781,
+      "src_rms": 0.061634,
+      "max_abs_err": 0.027897,
+      "mean_abs_err": 0.004094,
+      "rmse": 0.00501,
+      "rel_l2": 0.081284,
+      "cosine": 0.9966994,
+      "snr_db": 21.8,
+      "non_finite": 0,
+      "name": "backbone.layers.42.mixer.v_proj.weight",
+      "shape": [
+        256,
+        2688
+      ],
+      "dtype": "IQ4_NL_SOA32"
+    },
+    {
+      "numel": 11010048,
+      "src_max_abs": 1.539062,
+      "src_rms": 0.027972,
+      "max_abs_err": 0.086983,
+      "mean_abs_err": 0.001742,
+      "rmse": 0.00214,
+      "rel_l2": 0.076501,
+      "cosine": 0.99707477,
+      "snr_db": 22.327,
+      "non_finite": 0,
+      "name": "backbone.layers.42.mixer.o_proj.weight",
+      "shape": [
+        2688,
+        4096
+      ],
+      "dtype": "IQ4_NL_SOA32"
+    }
+  ],
+  "shared_records": [
+    {
+      "numel": 9977856,
+      "src_max_abs": 0.326172,
+      "src_rms": 0.015239,
+      "max_abs_err": 0.015245,
+      "mean_abs_err": 0.001006,
+      "rmse": 0.00122,
+      "rel_l2": 0.080082,
+      "cosine": 0.99679589,
+      "snr_db": 21.929,
+      "non_finite": 0,
+      "name": "backbone.layers.1.mixer.shared_experts.up_proj.weight",
+      "shape": [
+        3712,
+        2688
+      ],
+      "dtype": "IQ4_NL_SOA32"
+    },
+    {
+      "numel": 9977856,
+      "src_max_abs": 0.640625,
+      "src_rms": 0.01822,
+      "max_abs_err": 0.029789,
+      "mean_abs_err": 0.001174,
+      "rmse": 0.001411,
+      "rel_l2": 0.077455,
+      "cosine": 0.99700183,
+      "snr_db": 22.219,
+      "non_finite": 0,
+      "name": "backbone.layers.1.mixer.shared_experts.down_proj.weight",
+      "shape": [
+        2688,
+        3712
+      ],
+      "dtype": "IQ4_NL_SOA32"
+    },
+    {
+      "numel": 9977856,
+      "src_max_abs": 0.314453,
+      "src_rms": 0.015385,
+      "max_abs_err": 0.014652,
+      "mean_abs_err": 0.00093,
+      "rmse": 0.00123,
+      "rel_l2": 0.079922,
+      "cosine": 0.99680853,
+      "snr_db": 21.947,
+      "non_finite": 0,
+      "name": "backbone.layers.3.mixer.shared_experts.up_proj.weight",
+      "shape": [
+        3712,
+        2688
+      ],
+      "dtype": "IQ4_NL_SOA32"
+    },
+    {
+      "numel": 9977856,
+      "src_max_abs": 0.636719,
+      "src_rms": 0.016493,
+      "max_abs_err": 0.028145,
+      "mean_abs_err": 0.001008,
+      "rmse": 0.001261,
+      "rel_l2": 0.076463,
+      "cosine": 0.99707839,
+      "snr_db": 22.331,
+      "non_finite": 0,
+      "name": "backbone.layers.3.mixer.shared_experts.down_proj.weight",
+      "shape": [
+        2688,
+        3712
+      ],
+      "dtype": "IQ4_NL_SOA32"
+    },
+    {
+      "numel": 9977856,
+      "src_max_abs": 0.570312,
+      "src_rms": 0.01449,
+      "max_abs_err": 0.024269,
+      "mean_abs_err": 0.00089,
+      "rmse": 0.001174,
+      "rel_l2": 0.081056,
+      "cosine": 0.99671793,
+      "snr_db": 21.824,
+      "non_finite": 0,
+      "name": "backbone.layers.6.mixer.shared_experts.up_proj.weight",
+      "shape": [
+        3712,
+        2688
+      ],
+      "dtype": "IQ4_NL_SOA32"
+    },
+    {
+      "numel": 9977856,
+      "src_max_abs": 0.792969,
+      "src_rms": 0.015445,
+      "max_abs_err": 0.034405,
+      "mean_abs_err": 0.000957,
+      "rmse": 0.001198,
+      "rel_l2": 0.077594,
+      "cosine": 0.99699153,
+      "snr_db": 22.203,
+      "non_finite": 0,
+      "name": "backbone.layers.6.mixer.shared_experts.down_proj.weight",
+      "shape": [
+        2688,
+        3712
+      ],
+      "dtype": "IQ4_NL_SOA32"
+    },
+    {
+      "numel": 9977856,
+      "src_max_abs": 0.283203,
+      "src_rms": 0.014216,
+      "max_abs_err": 0.013273,
+      "mean_abs_err": 0.000933,
+      "rmse": 0.001155,
+      "rel_l2": 0.08121,
+      "cosine": 0.99670548,
+      "snr_db": 21.808,
+      "non_finite": 0,
+      "name": "backbone.layers.8.mixer.shared_experts.up_proj.weight",
+      "shape": [
+        3712,
+        2688
+      ],
+      "dtype": "IQ4_NL_SOA32"
+    },
+    {
+      "numel": 9977856,
+      "src_max_abs": 0.757812,
+      "src_rms": 0.015367,
+      "max_abs_err": 0.034073,
+      "mean_abs_err": 0.000995,
+      "rmse": 0.001201,
+      "rel_l2": 0.078177,
+      "cosine": 0.99694592,
+      "snr_db": 22.138,
+      "non_finite": 0,
+      "name": "backbone.layers.8.mixer.shared_experts.down_proj.weight",
+      "shape": [
+        2688,
+        3712
+      ],
+      "dtype": "IQ4_NL_SOA32"
+    },
+    {
+      "numel": 9977856,
+      "src_max_abs": 0.3125,
+      "src_rms": 0.01365,
+      "max_abs_err": 0.013919,
+      "mean_abs_err": 0.000918,
+      "rmse": 0.001128,
+      "rel_l2": 0.08262,
+      "cosine": 0.99659081,
+      "snr_db": 21.658,
+      "non_finite": 0,
+      "name": "backbone.layers.10.mixer.shared_experts.up_proj.weight",
+      "shape": [
+        3712,
+        2688
+      ],
+      "dtype": "IQ4_NL_SOA32"
+    },
+    {
+      "numel": 9977856,
+      "src_max_abs": 0.722656,
+      "src_rms": 0.014713,
+      "max_abs_err": 0.033413,
+      "mean_abs_err": 0.000961,
+      "rmse": 0.001156,
+      "rel_l2": 0.078605,
+      "cosine": 0.99691237,
+      "snr_db": 22.091,
+      "non_finite": 0,
+      "name": "backbone.layers.10.mixer.shared_experts.down_proj.weight",
+      "shape": [
+        2688,
+        3712
+      ],
+      "dtype": "IQ4_NL_SOA32"
+    },
+    {
+      "numel": 9977856,
+      "src_max_abs": 0.519531,
+      "src_rms": 0.013005,
+      "max_abs_err": 0.022198,
+      "mean_abs_err": 0.000872,
+      "rmse": 0.001073,
+      "rel_l2": 0.082533,
+      "cosine": 0.99659794,
+      "snr_db": 21.667,
+      "non_finite": 0,
+      "name": "backbone.layers.13.mixer.shared_experts.up_proj.weight",
+      "shape": [
+        3712,
+        2688
+      ],
+      "dtype": "IQ4_NL_SOA32"
+    },
+    {
+      "numel": 9977856,
+      "src_max_abs": 0.898438,
+      "src_rms": 0.014556,
+      "max_abs_err": 0.040783,
+      "mean_abs_err": 0.000952,
+      "rmse": 0.001147,
+      "rel_l2": 0.078799,
+      "cosine": 0.99689722,
+      "snr_db": 22.07,
+      "non_finite": 0,
+      "name": "backbone.layers.13.mixer.shared_experts.down_proj.weight",
+      "shape": [
+        2688,
+        3712
+      ],
+      "dtype": "IQ4_NL_SOA32"
+    },
+    {
+      "numel": 9977856,
+      "src_max_abs": 0.546875,
+      "src_rms": 0.012878,
+      "max_abs_err": 0.023891,
+      "mean_abs_err": 0.000857,
+      "rmse": 0.001051,
+      "rel_l2": 0.081598,
+      "cosine": 0.99667411,
+      "snr_db": 21.766,
+      "non_finite": 0,
+      "name": "backbone.layers.15.mixer.shared_experts.up_proj.weight",
+      "shape": [
+        3712,
+        2688
+      ],
+      "dtype": "IQ4_NL_SOA32"
+    },
+    {
+      "numel": 9977856,
+      "src_max_abs": 0.84375,
+      "src_rms": 0.014222,
+      "max_abs_err": 0.038521,
+      "mean_abs_err": 0.000927,
+      "rmse": 0.001118,
+      "rel_l2": 0.078586,
+      "cosine": 0.9969139,
+      "snr_db": 22.093,
+      "non_finite": 0,
+      "name": "backbone.layers.15.mixer.shared_experts.down_proj.weight",
+      "shape": [
+        2688,
+        3712
+      ],
+      "dtype": "IQ4_NL_SOA32"
+    },
+    {
+      "numel": 9977856,
+      "src_max_abs": 0.410156,
+      "src_rms": 0.013351,
+      "max_abs_err": 0.016865,
+      "mean_abs_err": 0.000886,
+      "rmse": 0.001083,
+      "rel_l2": 0.081094,
+      "cosine": 0.99671485,
+      "snr_db": 21.82,
+      "non_finite": 0,
+      "name": "backbone.layers.17.mixer.shared_experts.up_proj.weight",
+      "shape": [
+        3712,
+        2688
+      ],
+      "dtype": "IQ4_NL_SOA32"
+    },
+    {
+      "numel": 9977856,
+      "src_max_abs": 0.707031,
+      "src_rms": 0.014208,
+      "max_abs_err": 0.033958,
+      "mean_abs_err": 0.00093,
+      "rmse": 0.00112,
+      "rel_l2": 0.078843,
+      "cosine": 0.99689395,
+      "snr_db": 22.065,
+      "non_finite": 0,
+      "name": "backbone.layers.17.mixer.shared_experts.down_proj.weight",
+      "shape": [
+        2688,
+        3712
+      ],
+      "dtype": "IQ4_NL_SOA32"
+    },
+    {
+      "numel": 9977856,
+      "src_max_abs": 0.439453,
+      "src_rms": 0.01307,
+      "max_abs_err": 0.018513,
+      "mean_abs_err": 0.000868,
+      "rmse": 0.001066,
+      "rel_l2": 0.081549,
+      "cosine": 0.99667798,
+      "snr_db": 21.772,
+      "non_finite": 0,
+      "name": "backbone.layers.20.mixer.shared_experts.up_proj.weight",
+      "shape": [
+        3712,
+        2688
+      ],
+      "dtype": "IQ4_NL_SOA32"
+    },
+    {
+      "numel": 9977856,
+      "src_max_abs": 0.660156,
+      "src_rms": 0.013807,
+      "max_abs_err": 0.029591,
+      "mean_abs_err": 0.000904,
+      "rmse": 0.001091,
+      "rel_l2": 0.079023,
+      "cosine": 0.99687966,
+      "snr_db": 22.045,
+      "non_finite": 0,
+      "name": "backbone.layers.20.mixer.shared_experts.down_proj.weight",
+      "shape": [
+        2688,
+        3712
+      ],
+      "dtype": "IQ4_NL_SOA32"
+    },
+    {
+      "numel": 9977856,
+      "src_max_abs": 0.271484,
+      "src_rms": 0.013918,
+      "max_abs_err": 0.014397,
+      "mean_abs_err": 0.000915,
+      "rmse": 0.001109,
+      "rel_l2": 0.07968,
+      "cosine": 0.99682779,
+      "snr_db": 21.973,
+      "non_finite": 0,
+      "name": "backbone.layers.22.mixer.shared_experts.up_proj.weight",
+      "shape": [
+        3712,
+        2688
+      ],
+      "dtype": "IQ4_NL_SOA32"
+    },
+    {
+      "numel": 9977856,
+      "src_max_abs": 0.570312,
+      "src_rms": 0.014039,
+      "max_abs_err": 0.027481,
+      "mean_abs_err": 0.000925,
+      "rmse": 0.001115,
+      "rel_l2": 0.079406,
+      "cosine": 0.99684946,
+      "snr_db": 22.003,
+      "non_finite": 0,
+      "name": "backbone.layers.22.mixer.shared_experts.down_proj.weight",
+      "shape": [
+        2688,
+        3712
+      ],
+      "dtype": "IQ4_NL_SOA32"
+    },
+    {
+      "numel": 9977856,
+      "src_max_abs": 0.53125,
+      "src_rms": 0.013446,
+      "max_abs_err": 0.015198,
+      "mean_abs_err": 0.000895,
+      "rmse": 0.001101,
+      "rel_l2": 0.08192,
+      "cosine": 0.99664804,
+      "snr_db": 21.732,
+      "non_finite": 0,
+      "name": "backbone.layers.24.mixer.shared_experts.up_proj.weight",
+      "shape": [
+        3712,
+        2688
+      ],
+      "dtype": "IQ4_NL_SOA32"
+    },
+    {
+      "numel": 9977856,
+      "src_max_abs": 0.578125,
+      "src_rms": 0.013873,
+      "max_abs_err": 0.027884,
+      "mean_abs_err": 0.000912,
+      "rmse": 0.001097,
+      "rel_l2": 0.079086,
+      "cosine": 0.99687477,
+      "snr_db": 22.038,
+      "non_finite": 0,
+      "name": "backbone.layers.24.mixer.shared_experts.down_proj.weight",
+      "shape": [
+        2688,
+        3712
+      ],
+      "dtype": "IQ4_NL_SOA32"
+    },
+    {
+      "numel": 9977856,
+      "src_max_abs": 0.34375,
+      "src_rms": 0.013989,
+      "max_abs_err": 0.018162,
+      "mean_abs_err": 0.000951,
+      "rmse": 0.001212,
+      "rel_l2": 0.086642,
+      "cosine": 0.99625304,
+      "snr_db": 21.245,
+      "non_finite": 0,
+      "name": "backbone.layers.27.mixer.shared_experts.up_proj.weight",
+      "shape": [
+        3712,
+        2688
+      ],
+      "dtype": "IQ4_NL_SOA32"
+    },
+    {
+      "numel": 9977856,
+      "src_max_abs": 0.589844,
+      "src_rms": 0.014727,
+      "max_abs_err": 0.026695,
+      "mean_abs_err": 0.00098,
+      "rmse": 0.001183,
+      "rel_l2": 0.080327,
+      "cosine": 0.99677632,
+      "snr_db": 21.903,
+      "non_finite": 0,
+      "name": "backbone.layers.27.mixer.shared_experts.down_proj.weight",
+      "shape": [
+        2688,
+        3712
+      ],
+      "dtype": "IQ4_NL_SOA32"
+    },
+    {
+      "numel": 9977856,
+      "src_max_abs": 0.28125,
+      "src_rms": 0.014705,
+      "max_abs_err": 0.013574,
+      "mean_abs_err": 0.00099,
+      "rmse": 0.001232,
+      "rel_l2": 0.083793,
+      "cosine": 0.99649378,
+      "snr_db": 21.536,
+      "non_finite": 0,
+      "name": "backbone.layers.29.mixer.shared_experts.up_proj.weight",
+      "shape": [
+        3712,
+        2688
+      ],
+      "dtype": "IQ4_NL_SOA32"
+    },
+    {
+      "numel": 9977856,
+      "src_max_abs": 0.585938,
+      "src_rms": 0.015279,
+      "max_abs_err": 0.029007,
+      "mean_abs_err": 0.001017,
+      "rmse": 0.001238,
+      "rel_l2": 0.081044,
+      "cosine": 0.99671873,
+      "snr_db": 21.826,
+      "non_finite": 0,
+      "name": "backbone.layers.29.mixer.shared_experts.down_proj.weight",
+      "shape": [
+        2688,
+        3712
+      ],
+      "dtype": "IQ4_NL_SOA32"
+    },
+    {
+      "numel": 9977856,
+      "src_max_abs": 0.443359,
+      "src_rms": 0.014263,
+      "max_abs_err": 0.019794,
+      "mean_abs_err": 0.000959,
+      "rmse": 0.00119,
+      "rel_l2": 0.083444,
+      "cosine": 0.99652282,
+      "snr_db": 21.572,
+      "non_finite": 0,
+      "name": "backbone.layers.31.mixer.shared_experts.up_proj.weight",
+      "shape": [
+        3712,
+        2688
+      ],
+      "dtype": "IQ4_NL_SOA32"
+    },
+    {
+      "numel": 9977856,
+      "src_max_abs": 0.53125,
+      "src_rms": 0.014992,
+      "max_abs_err": 0.024513,
+      "mean_abs_err": 0.000995,
+      "rmse": 0.001204,
+      "rel_l2": 0.080334,
+      "cosine": 0.99677587,
+      "snr_db": 21.902,
+      "non_finite": 0,
+      "name": "backbone.layers.31.mixer.shared_experts.down_proj.weight",
+      "shape": [
+        2688,
+        3712
+      ],
+      "dtype": "IQ4_NL_SOA32"
+    },
+    {
+      "numel": 9977856,
+      "src_max_abs": 0.621094,
+      "src_rms": 0.013694,
+      "max_abs_err": 0.027687,
+      "mean_abs_err": 0.000908,
+      "rmse": 0.001113,
+      "rel_l2": 0.08131,
+      "cosine": 0.99669729,
+      "snr_db": 21.797,
+      "non_finite": 0,
+      "name": "backbone.layers.34.mixer.shared_experts.up_proj.weight",
+      "shape": [
+        3712,
+        2688
+      ],
+      "dtype": "IQ4_NL_SOA32"
+    },
+    {
+      "numel": 9977856,
+      "src_max_abs": 0.613281,
+      "src_rms": 0.015105,
+      "max_abs_err": 0.030933,
+      "mean_abs_err": 0.000997,
+      "rmse": 0.001198,
+      "rel_l2": 0.079308,
+      "cosine": 0.99685737,
+      "snr_db": 22.014,
+      "non_finite": 0,
+      "name": "backbone.layers.34.mixer.shared_experts.down_proj.weight",
+      "shape": [
+        2688,
+        3712
+      ],
+      "dtype": "IQ4_NL_SOA32"
+    },
+    {
+      "numel": 9977856,
+      "src_max_abs": 0.285156,
+      "src_rms": 0.014474,
+      "max_abs_err": 0.013639,
+      "mean_abs_err": 0.000954,
+      "rmse": 0.001163,
+      "rel_l2": 0.08032,
+      "cosine": 0.996777,
+      "snr_db": 21.904,
+      "non_finite": 0,
+      "name": "backbone.layers.36.mixer.shared_experts.up_proj.weight",
+      "shape": [
+        3712,
+        2688
+      ],
+      "dtype": "IQ4_NL_SOA32"
+    },
+    {
+      "numel": 9977856,
+      "src_max_abs": 0.455078,
+      "src_rms": 0.015419,
+      "max_abs_err": 0.020496,
+      "mean_abs_err": 0.001013,
+      "rmse": 0.001214,
+      "rel_l2": 0.07875,
+      "cosine": 0.99690109,
+      "snr_db": 22.075,
+      "non_finite": 0,
+      "name": "backbone.layers.36.mixer.shared_experts.down_proj.weight",
+      "shape": [
+        2688,
+        3712
+      ],
+      "dtype": "IQ4_NL_SOA32"
+    },
+    {
+      "numel": 9977856,
+      "src_max_abs": 0.292969,
+      "src_rms": 0.01467,
+      "max_abs_err": 0.013639,
+      "mean_abs_err": 0.00097,
+      "rmse": 0.001185,
+      "rel_l2": 0.080786,
+      "cosine": 0.99673962,
+      "snr_db": 21.853,
+      "non_finite": 0,
+      "name": "backbone.layers.38.mixer.shared_experts.up_proj.weight",
+      "shape": [
+        3712,
+        2688
+      ],
+      "dtype": "IQ4_NL_SOA32"
+    },
+    {
+      "numel": 9977856,
+      "src_max_abs": 0.400391,
+      "src_rms": 0.01549,
+      "max_abs_err": 0.020592,
+      "mean_abs_err": 0.001014,
+      "rmse": 0.001215,
+      "rel_l2": 0.078414,
+      "cosine": 0.99692737,
+      "snr_db": 22.112,
+      "non_finite": 0,
+      "name": "backbone.layers.38.mixer.shared_experts.down_proj.weight",
+      "shape": [
+        2688,
+        3712
+      ],
+      "dtype": "IQ4_NL_SOA32"
+    },
+    {
+      "numel": 9977856,
+      "src_max_abs": 0.404297,
+      "src_rms": 0.014368,
+      "max_abs_err": 0.018911,
+      "mean_abs_err": 0.000951,
+      "rmse": 0.001159,
+      "rel_l2": 0.080647,
+      "cosine": 0.99675075,
+      "snr_db": 21.868,
+      "non_finite": 0,
+      "name": "backbone.layers.40.mixer.shared_experts.up_proj.weight",
+      "shape": [
+        3712,
+        2688
+      ],
+      "dtype": "IQ4_NL_SOA32"
+    },
+    {
+      "numel": 9977856,
+      "src_max_abs": 0.527344,
+      "src_rms": 0.015264,
+      "max_abs_err": 0.023144,
+      "mean_abs_err": 0.000996,
+      "rmse": 0.001194,
+      "rel_l2": 0.078223,
+      "cosine": 0.99694223,
+      "snr_db": 22.133,
+      "non_finite": 0,
+      "name": "backbone.layers.40.mixer.shared_experts.down_proj.weight",
+      "shape": [
+        2688,
+        3712
+      ],
+      "dtype": "IQ4_NL_SOA32"
+    },
+    {
+      "numel": 9977856,
+      "src_max_abs": 0.300781,
+      "src_rms": 0.013969,
+      "max_abs_err": 0.014072,
+      "mean_abs_err": 0.000918,
+      "rmse": 0.001118,
+      "rel_l2": 0.080055,
+      "cosine": 0.99679804,
+      "snr_db": 21.932,
+      "non_finite": 0,
+      "name": "backbone.layers.43.mixer.shared_experts.up_proj.weight",
+      "shape": [
+        3712,
+        2688
+      ],
+      "dtype": "IQ4_NL_SOA32"
+    },
+    {
+      "numel": 9977856,
+      "src_max_abs": 0.519531,
+      "src_rms": 0.01529,
+      "max_abs_err": 0.023388,
+      "mean_abs_err": 0.000992,
+      "rmse": 0.001188,
+      "rel_l2": 0.077683,
+      "cosine": 0.99698411,
+      "snr_db": 22.193,
+      "non_finite": 0,
+      "name": "backbone.layers.43.mixer.shared_experts.down_proj.weight",
+      "shape": [
+        2688,
+        3712
+      ],
+      "dtype": "IQ4_NL_SOA32"
+    },
+    {
+      "numel": 9977856,
+      "src_max_abs": 0.289062,
+      "src_rms": 0.014642,
+      "max_abs_err": 0.012875,
+      "mean_abs_err": 0.00096,
+      "rmse": 0.001165,
+      "rel_l2": 0.079576,
+      "cosine": 0.99683611,
+      "snr_db": 21.984,
+      "non_finite": 0,
+      "name": "backbone.layers.45.mixer.shared_experts.up_proj.weight",
+      "shape": [
+        3712,
+        2688
+      ],
+      "dtype": "IQ4_NL_SOA32"
+    },
+    {
+      "numel": 9977856,
+      "src_max_abs": 0.320312,
+      "src_rms": 0.015619,
+      "max_abs_err": 0.013733,
+      "mean_abs_err": 0.001012,
+      "rmse": 0.00121,
+      "rel_l2": 0.07747,
+      "cosine": 0.9970005,
+      "snr_db": 22.217,
+      "non_finite": 0,
+      "name": "backbone.layers.45.mixer.shared_experts.down_proj.weight",
+      "shape": [
+        2688,
+        3712
+      ],
+      "dtype": "IQ4_NL_SOA32"
+    },
+    {
+      "numel": 9977856,
+      "src_max_abs": 0.255859,
+      "src_rms": 0.015311,
+      "max_abs_err": 0.01141,
+      "mean_abs_err": 0.000996,
+      "rmse": 0.001205,
+      "rel_l2": 0.078707,
+      "cosine": 0.99690444,
+      "snr_db": 22.08,
+      "non_finite": 0,
+      "name": "backbone.layers.47.mixer.shared_experts.up_proj.weight",
+      "shape": [
+        3712,
+        2688
+      ],
+      "dtype": "IQ4_NL_SOA32"
+    },
+    {
+      "numel": 9977856,
+      "src_max_abs": 0.550781,
+      "src_rms": 0.01552,
+      "max_abs_err": 0.025925,
+      "mean_abs_err": 0.001005,
+      "rmse": 0.001203,
+      "rel_l2": 0.077537,
+      "cosine": 0.99699539,
+      "snr_db": 22.21,
+      "non_finite": 0,
+      "name": "backbone.layers.47.mixer.shared_experts.down_proj.weight",
+      "shape": [
+        2688,
+        3712
+      ],
+      "dtype": "IQ4_NL_SOA32"
+    },
+    {
+      "numel": 9977856,
+      "src_max_abs": 0.322266,
+      "src_rms": 0.016694,
+      "max_abs_err": 0.01582,
+      "mean_abs_err": 0.001075,
+      "rmse": 0.001297,
+      "rel_l2": 0.077699,
+      "cosine": 0.99698293,
+      "snr_db": 22.192,
+      "non_finite": 0,
+      "name": "backbone.layers.49.mixer.shared_experts.up_proj.weight",
+      "shape": [
+        3712,
+        2688
+      ],
+      "dtype": "IQ4_NL_SOA32"
+    },
+    {
+      "numel": 9977856,
+      "src_max_abs": 0.476562,
+      "src_rms": 0.01473,
+      "max_abs_err": 0.024027,
+      "mean_abs_err": 0.000956,
+      "rmse": 0.001149,
+      "rel_l2": 0.078001,
+      "cosine": 0.99695946,
+      "snr_db": 22.158,
+      "non_finite": 0,
+      "name": "backbone.layers.49.mixer.shared_experts.down_proj.weight",
+      "shape": [
+        2688,
+        3712
+      ],
+      "dtype": "IQ4_NL_SOA32"
+    },
+    {
+      "numel": 9977856,
+      "src_max_abs": 0.298828,
+      "src_rms": 0.018425,
+      "max_abs_err": 0.014118,
+      "mean_abs_err": 0.00118,
+      "rmse": 0.001417,
+      "rel_l2": 0.076903,
+      "cosine": 0.99704412,
+      "snr_db": 22.281,
+      "non_finite": 0,
+      "name": "backbone.layers.51.mixer.shared_experts.up_proj.weight",
+      "shape": [
+        3712,
+        2688
+      ],
+      "dtype": "IQ4_NL_SOA32"
+    },
+    {
+      "numel": 9977856,
+      "src_max_abs": 0.859375,
+      "src_rms": 0.013186,
+      "max_abs_err": 0.036659,
+      "mean_abs_err": 0.000846,
+      "rmse": 0.001031,
+      "rel_l2": 0.078218,
+      "cosine": 0.99694245,
+      "snr_db": 22.134,
+      "non_finite": 0,
+      "name": "backbone.layers.51.mixer.shared_experts.down_proj.weight",
+      "shape": [
+        2688,
+        3712
+      ],
+      "dtype": "IQ4_NL_SOA32"
+    }
+  ],
+  "wall_s": 17.23
+}

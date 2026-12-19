@@ -14,6 +14,7 @@ int scaffold_ping();
 void linear_bf16(cublasHandle_t handle, const bf16_t* x, const bf16_t* w, bf16_t* y, int T, int N, int K);
 void linear_bf16_to_f32(cublasHandle_t handle, const bf16_t* x, const bf16_t* w, float* y, int T, int N, int K);
 void linear_f32(cublasHandle_t handle, const float* x, const float* w, float* y, int T, int N, int K);
+void linear_f32_ldc(cublasHandle_t handle, const float* x, const float* w, float* y, int T, int N, int K, int ldc);
 void gemv_bf16_sm86(const bf16_t* x, const bf16_t* w, bf16_t* y, int N, int K,
                     bool fuse_relu2 = false, const bf16_t* residual = nullptr, cudaStream_t stream = nullptr);
 void gemv_bf16_to_f32_sm86(const bf16_t* x, const bf16_t* w, float* y, int N, int K, cudaStream_t stream = nullptr);
@@ -31,11 +32,18 @@ struct MultiIq4ExpertBatch {
 
 void gemv_iq4_nl_bf16(const bf16_t* x, const uint8_t* qs, const uint16_t* scales_u16,
                       bf16_t* y, int M, int N, int K,
-                      bool fuse_relu2 = false, cudaStream_t stream = nullptr);
+                      bool fuse_relu2 = false, cudaStream_t stream = nullptr,
+                      const bf16_t* residual = nullptr);
 void gemv_iq4_nl_multi_bf16(const MultiIq4ExpertBatch& batch, int N, int K,
                             bool fuse_relu2 = false, cudaStream_t stream = nullptr);
 void dequant_iq4_nl_to_f32(const uint8_t* qs, const uint16_t* scales_u16,
                            float* out, int N, int K, cudaStream_t stream = nullptr);
+
+// Custom sm_86 Q8_0_SOA32 dequant GEMV (T=1 lm_head -> FP32) & tiled prefill dequantizer (kernels/iq4_nl.cu)
+void gemv_q8_0_to_f32_sm86(const bf16_t* x, const int8_t* qs, const uint16_t* scales_u16,
+                           float* y, int N, int K, cudaStream_t stream = nullptr);
+void dequant_q8_0_to_f32(const int8_t* qs, const uint16_t* scales_u16,
+                         float* out, int N, int K, cudaStream_t stream = nullptr);
 
 // Elementwise, Embedding, Argmax & RMSNorm kernels (kernels/rmsnorm.cu)
 void embedding_lookup_bf16(const bf16_t* table, const int32_t* token_ids, bf16_t* out,

@@ -113,11 +113,23 @@ void CascadeEngine::init(const ModelWeights& weights, int max_seq_len, int max_c
     alloc(&d_sorted_w_, static_cast<size_t>(cfg.num_experts_per_tok));
     alloc(&d_exp_mid_slots_, static_cast<size_t>(cfg.num_experts_per_tok) * cfg.moe_intermediate_size);
     alloc(&d_exp_slot_out_, static_cast<size_t>(cfg.num_experts_per_tok) * H);
-    if (weights_->experts_are_iq4()) {
-        alloc(&d_exp_iq4_slab_, 2ULL * weights_->expert_stride_bytes());
-        alloc(&d_exp_w_f32_, static_cast<size_t>(cfg.moe_intermediate_size) * H);
-        alloc(&d_exp_in_f32_, static_cast<size_t>(max_chunk_tokens_) * H);
-        alloc(&d_exp_out_f32_, static_cast<size_t>(max_chunk_tokens_) * H);
+    if (weights_->experts_are_iq4() || weights_->has_quantized_core()) {
+        if (weights_->experts_are_iq4()) {
+            alloc(&d_exp_iq4_slab_, 2ULL * weights_->expert_stride_bytes());
+        }
+        const size_t max_w_f32 = weights_->has_quantized_core()
+            ? std::max<size_t>({static_cast<size_t>(q_dim) * H,
+                                static_cast<size_t>(cfg.moe_shared_expert_intermediate_size) * H,
+                                static_cast<size_t>(cfg.moe_intermediate_size) * H,
+                                4096ULL * H})
+            : static_cast<size_t>(cfg.moe_intermediate_size) * H;
+        const size_t max_io_cols = weights_->has_quantized_core()
+            ? std::max<size_t>({static_cast<size_t>(H), static_cast<size_t>(q_dim),
+                                static_cast<size_t>(cfg.moe_shared_expert_intermediate_size)})
+            : static_cast<size_t>(H);
+        alloc(&d_exp_w_f32_, max_w_f32);
+        alloc(&d_exp_in_f32_, static_cast<size_t>(max_chunk_tokens_) * max_io_cols);
+        alloc(&d_exp_out_f32_, static_cast<size_t>(max_chunk_tokens_) * max_io_cols);
     } else {
         alloc(&d_exp_w_up_, static_cast<size_t>(cfg.moe_intermediate_size) * H);
         alloc(&d_exp_w_down_, static_cast<size_t>(H) * cfg.moe_intermediate_size);
@@ -137,7 +149,7 @@ void CascadeEngine::init(const ModelWeights& weights, int max_seq_len, int max_c
     alloc(&d_ssm_normed_, static_cast<size_t>(max_chunk_tokens_) * cfg.mamba_d_inner);
 
     // Allocate VRAM hot-expert LRU cache (for full .c3k models) strictly inside <= 7.5 GiB cap
-    const bool has_all_layers = (weights_->d_lm_head != nullptr &&
+    const bool has_all_layers = (weights_->has_lm_head() &&
                                  static_cast<int>(weights_->layers.size()) == cfg.num_hidden_layers &&
                                  weights_->layers[0].d_norm != nullptr &&
                                  weights_->layers[cfg.num_hidden_layers - 1].d_norm != nullptr);
@@ -236,7 +248,12 @@ void CascadeEngine::init_decode_graphs() {
     CUDA_CHECK(cudaMemsetAsync(d_past_len_, 0, sizeof(int32_t), compute_stream_));
     kernels::linear_bf16(cublas_, d_hidden_a_, weights_->layers[0].d_ssm_in, d_ssm_proj_, 1, cfg.mamba_in_proj_dim, H);
     kernels::linear_f32(cublas_, d_norm_f32_, weights_->layers[1].d_gate_weight, d_router_logits_, 1, E, H);
-    kernels::linear_bf16_to_f32(cublas_, d_hidden_a_, weights_->d_lm_head, d_logits_slice_, 1, cfg.vocab_size, H);
+    if (weights_->lm_head_is_q8()) {
+        kernels::gemv_q8_0_to_f32_sm86(d_hidden_a_, weights_->d_lm_head_q8.qs, weights_->d_lm_head_q8.scales,
+                                       d_logits_slice_, cfg.vocab_size, H, compute_stream_);
+    } else {
+        kernels::linear_bf16_to_f32(cublas_, d_hidden_a_, weights_->d_lm_head, d_logits_slice_, 1, cfg.vocab_size, H);
+    }
     CUDA_CHECK(cudaStreamSynchronize(compute_stream_));
 
     seg_pre_moe_exec_.resize(cfg.num_moe_layers, nullptr);
@@ -286,9 +303,15 @@ void CascadeEngine::init_decode_graphs() {
                 } else if (lw.type == LayerType::Attention) {
                     const int aslot = cfg.layer_type_slot[l];
                     kernels::rms_norm_bf16(d_in, lw.d_norm, d_norm_buf_, 1, H, cfg.rms_norm_eps, compute_stream_);
-                    kernels::gemv_bf16_sm86(d_norm_buf_, lw.d_q_proj, d_q_, q_dim, H, false, nullptr, compute_stream_);
-                    kernels::gemv_bf16_sm86(d_norm_buf_, lw.d_k_proj, d_k_, kv_dim, H, false, nullptr, compute_stream_);
-                    kernels::gemv_bf16_sm86(d_norm_buf_, lw.d_v_proj, d_v_, kv_dim, H, false, nullptr, compute_stream_);
+                    if (lw.attn_is_iq4) {
+                        kernels::gemv_iq4_nl_bf16(d_norm_buf_, lw.d_q_proj_iq4.qs, lw.d_q_proj_iq4.scales, d_q_, 1, q_dim, H, false, compute_stream_);
+                        kernels::gemv_iq4_nl_bf16(d_norm_buf_, lw.d_k_proj_iq4.qs, lw.d_k_proj_iq4.scales, d_k_, 1, kv_dim, H, false, compute_stream_);
+                        kernels::gemv_iq4_nl_bf16(d_norm_buf_, lw.d_v_proj_iq4.qs, lw.d_v_proj_iq4.scales, d_v_, 1, kv_dim, H, false, compute_stream_);
+                    } else {
+                        kernels::gemv_bf16_sm86(d_norm_buf_, lw.d_q_proj, d_q_, q_dim, H, false, nullptr, compute_stream_);
+                        kernels::gemv_bf16_sm86(d_norm_buf_, lw.d_k_proj, d_k_, kv_dim, H, false, nullptr, compute_stream_);
+                        kernels::gemv_bf16_sm86(d_norm_buf_, lw.d_v_proj, d_v_, kv_dim, H, false, nullptr, compute_stream_);
+                    }
                     kernels::kv_cache_append_decode_bf16(
                         d_k_, d_v_, state_.d_k_cache[aslot], state_.d_v_cache[aslot],
                         d_past_len_, state_.max_seq_len(), cfg.num_key_value_heads, cfg.head_dim, compute_stream_);
@@ -297,7 +320,11 @@ void CascadeEngine::init_decode_graphs() {
                         d_past_len_, state_.max_seq_len(),
                         cfg.num_attention_heads, cfg.num_key_value_heads, cfg.head_dim, attn_scale,
                         d_attn_split_m_, d_attn_split_l_, d_attn_split_acc_, kAttnFlashSplits, compute_stream_);
-                    kernels::gemv_bf16_sm86(d_attn_out_, lw.d_o_proj, d_out, H, q_dim, false, d_in, compute_stream_);
+                    if (lw.attn_is_iq4) {
+                        kernels::gemv_iq4_nl_bf16(d_attn_out_, lw.d_o_proj_iq4.qs, lw.d_o_proj_iq4.scales, d_out, 1, H, q_dim, false, compute_stream_, d_in);
+                    } else {
+                        kernels::gemv_bf16_sm86(d_attn_out_, lw.d_o_proj, d_out, H, q_dim, false, d_in, compute_stream_);
+                    }
                 }
             }
             // Now layer `lidx` (MoE): pre-RMSNorm + fused FP32 router GEMV + top-6 selection
@@ -313,8 +340,15 @@ void CascadeEngine::init_decode_graphs() {
         // Capture shared expert for MoE layer `lidx` (fused shared_up+relu2 -> shared_down!)
         const auto& mlw = weights_->layers[lidx];
         moe_shared_exec_[eslot] = capture([&]() {
-            kernels::gemv_bf16_sm86(d_norm_buf_, mlw.d_shared_up, d_shared_mid_, I_sh, H, /*fuse_relu2=*/true, nullptr, compute_stream_);
-            kernels::gemv_bf16_sm86(d_shared_mid_, mlw.d_shared_down, d_shared_out_, H, I_sh, false, nullptr, compute_stream_);
+            if (mlw.shared_is_iq4) {
+                kernels::gemv_iq4_nl_bf16(d_norm_buf_, mlw.d_shared_up_iq4.qs, mlw.d_shared_up_iq4.scales,
+                                          d_shared_mid_, 1, I_sh, H, /*fuse_relu2=*/true, compute_stream_);
+                kernels::gemv_iq4_nl_bf16(d_shared_mid_, mlw.d_shared_down_iq4.qs, mlw.d_shared_down_iq4.scales,
+                                          d_shared_out_, 1, H, I_sh, false, compute_stream_);
+            } else {
+                kernels::gemv_bf16_sm86(d_norm_buf_, mlw.d_shared_up, d_shared_mid_, I_sh, H, /*fuse_relu2=*/true, nullptr, compute_stream_);
+                kernels::gemv_bf16_sm86(d_shared_mid_, mlw.d_shared_down, d_shared_out_, H, I_sh, false, nullptr, compute_stream_);
+            }
         });
 
         seg_start = lidx + 1;
@@ -323,12 +357,22 @@ void CascadeEngine::init_decode_graphs() {
     // Final tail graphs: layer 51 is odd (MoE -> writes d_hidden_a_), so norm_f always reads d_hidden_a_!
     tail_argmax_exec_ = capture([&]() {
         kernels::rms_norm_bf16(d_hidden_a_, weights_->d_norm_f, d_norm_buf_, 1, H, cfg.rms_norm_eps, compute_stream_);
-        kernels::gemv_bf16_to_f32_sm86(d_norm_buf_, weights_->d_lm_head, d_logits_slice_, cfg.vocab_size, H, compute_stream_);
+        if (weights_->lm_head_is_q8()) {
+            kernels::gemv_q8_0_to_f32_sm86(d_norm_buf_, weights_->d_lm_head_q8.qs, weights_->d_lm_head_q8.scales,
+                                           d_logits_slice_, cfg.vocab_size, H, compute_stream_);
+        } else {
+            kernels::gemv_bf16_to_f32_sm86(d_norm_buf_, weights_->d_lm_head, d_logits_slice_, cfg.vocab_size, H, compute_stream_);
+        }
         kernels::argmax_f32(d_logits_slice_, cfg.vocab_size, d_argmax_vals_, d_argmax_idx_, d_argmax_out_, compute_stream_);
     });
     tail_logits_exec_ = capture([&]() {
         kernels::rms_norm_bf16(d_hidden_a_, weights_->d_norm_f, d_norm_buf_, 1, H, cfg.rms_norm_eps, compute_stream_);
-        kernels::gemv_bf16_to_f32_sm86(d_norm_buf_, weights_->d_lm_head, d_logits_slice_, cfg.vocab_size, H, compute_stream_);
+        if (weights_->lm_head_is_q8()) {
+            kernels::gemv_q8_0_to_f32_sm86(d_norm_buf_, weights_->d_lm_head_q8.qs, weights_->d_lm_head_q8.scales,
+                                           d_logits_slice_, cfg.vocab_size, H, compute_stream_);
+        } else {
+            kernels::gemv_bf16_to_f32_sm86(d_norm_buf_, weights_->d_lm_head, d_logits_slice_, cfg.vocab_size, H, compute_stream_);
+        }
     });
 
     graphs_ready_ = true;
@@ -459,10 +503,48 @@ void CascadeEngine::forward_embeddings(const int32_t* h_token_ids, int T, bf16_t
     kernels::embedding_lookup_bf16(weights_->d_embeddings, d_token_ids_, d_out, T, H, compute_stream_);
 }
 
+void CascadeEngine::launch_iq4_linear_bf16(const bf16_t* d_x, const Iq4DeviceMatrix& w, bf16_t* d_y,
+                                           int T, int N, int K, bool fuse_relu2, const bf16_t* residual) {
+    if (T == 1) {
+        kernels::gemv_iq4_nl_bf16(d_x, w.qs, w.scales, d_y, 1, N, K, fuse_relu2, compute_stream_, residual);
+        return;
+    }
+    kernels::dequant_iq4_nl_to_f32(w.qs, w.scales, d_exp_w_f32_, N, K, compute_stream_);
+    kernels::cast_bf16_to_f32(d_x, d_exp_in_f32_, static_cast<int64_t>(T) * K, compute_stream_);
+    kernels::linear_f32(cublas_, d_exp_in_f32_, d_exp_w_f32_, d_exp_out_f32_, T, N, K);
+    kernels::cast_f32_to_bf16(d_exp_out_f32_, d_y, static_cast<int64_t>(T) * N, compute_stream_);
+    if (fuse_relu2) {
+        kernels::relu2_bf16_inplace(d_y, static_cast<int64_t>(T) * N, compute_stream_);
+    } else if (residual != nullptr) {
+        kernels::add_residual_bf16(residual, d_y, d_y, static_cast<int64_t>(T) * N, compute_stream_);
+    }
+}
+
+void CascadeEngine::launch_q8_lm_head_f32(const bf16_t* d_x, float* d_logits, int T) {
+    const auto& cfg = weights_->config();
+    const int V = cfg.vocab_size;
+    const int H = cfg.hidden_size;
+    if (T == 1) {
+        kernels::gemv_q8_0_to_f32_sm86(d_x, weights_->d_lm_head_q8.qs, weights_->d_lm_head_q8.scales,
+                                       d_logits, V, H, compute_stream_);
+        return;
+    }
+    kernels::cast_bf16_to_f32(d_x, d_exp_in_f32_, static_cast<int64_t>(T) * H, compute_stream_);
+    constexpr int kRowTile = 4096;
+    const int nb = H / 32;
+    for (int row0 = 0; row0 < V; row0 += kRowTile) {
+        const int n_tile = std::min(kRowTile, V - row0);
+        const int8_t* qs_tile = weights_->d_lm_head_q8.qs + static_cast<size_t>(row0) * H;
+        const uint16_t* sc_tile = weights_->d_lm_head_q8.scales + static_cast<size_t>(row0) * nb;
+        kernels::dequant_q8_0_to_f32(qs_tile, sc_tile, d_exp_w_f32_, n_tile, H, compute_stream_);
+        kernels::linear_f32_ldc(cublas_, d_exp_in_f32_, d_exp_w_f32_, d_logits + row0, T, n_tile, H, V);
+    }
+}
+
 void CascadeEngine::forward_attention_layer(int layer_idx, const bf16_t* d_x_in, int T, bf16_t* d_x_out) {
     const auto& cfg = weights_->config();
     const auto& lw = weights_->layers[layer_idx];
-    if (lw.type != LayerType::Attention || !lw.d_q_proj) {
+    if (lw.type != LayerType::Attention || (!lw.d_q_proj && !lw.attn_is_iq4)) {
         throw std::runtime_error("forward_attention_layer: invalid or unloaded attention layer " + std::to_string(layer_idx));
     }
     if (T <= 0 || T > max_chunk_tokens_) {
@@ -480,7 +562,11 @@ void CascadeEngine::forward_attention_layer(int layer_idx, const bf16_t* d_x_in,
     const int kv_dim = cfg.num_key_value_heads * cfg.head_dim;
 
     kernels::rms_norm_bf16(d_x_in, lw.d_norm, d_norm_buf_, T, H, cfg.rms_norm_eps, compute_stream_);
-    if (T == 1) {
+    if (lw.attn_is_iq4) {
+        launch_iq4_linear_bf16(d_norm_buf_, lw.d_q_proj_iq4, d_q_, T, q_dim, H);
+        launch_iq4_linear_bf16(d_norm_buf_, lw.d_k_proj_iq4, d_k_, T, kv_dim, H);
+        launch_iq4_linear_bf16(d_norm_buf_, lw.d_v_proj_iq4, d_v_, T, kv_dim, H);
+    } else if (T == 1) {
         kernels::gemv_bf16_sm86(d_norm_buf_, lw.d_q_proj, d_q_, q_dim, H, false, nullptr, compute_stream_);
         kernels::gemv_bf16_sm86(d_norm_buf_, lw.d_k_proj, d_k_, kv_dim, H, false, nullptr, compute_stream_);
         kernels::gemv_bf16_sm86(d_norm_buf_, lw.d_v_proj, d_v_, kv_dim, H, false, nullptr, compute_stream_);
@@ -504,14 +590,22 @@ void CascadeEngine::forward_attention_layer(int layer_idx, const bf16_t* d_x_in,
             cfg.num_attention_heads, cfg.num_key_value_heads, cfg.head_dim, scale,
             d_attn_split_m_, d_attn_split_l_, d_attn_split_acc_, kAttnFlashSplits, compute_stream_);
         state_.set_attn_seq_len(attn_slot, past_len + 1);
-        kernels::gemv_bf16_sm86(d_attn_out_, lw.d_o_proj, d_x_out, H, q_dim, false, d_x_in, compute_stream_);
+        if (lw.attn_is_iq4) {
+            kernels::gemv_iq4_nl_bf16(d_attn_out_, lw.d_o_proj_iq4.qs, lw.d_o_proj_iq4.scales, d_x_out, 1, H, q_dim, false, compute_stream_, d_x_in);
+        } else {
+            kernels::gemv_bf16_sm86(d_attn_out_, lw.d_o_proj, d_x_out, H, q_dim, false, d_x_in, compute_stream_);
+        }
     } else {
         kernels::gqa_causal_attention_bf16(
             d_q_, k_cache, v_cache, d_attn_out_, T, past_len, state_.max_seq_len(),
             cfg.num_attention_heads, cfg.num_key_value_heads, cfg.head_dim, scale, compute_stream_);
         state_.set_attn_seq_len(attn_slot, past_len + T);
-        kernels::linear_bf16(cublas_, d_attn_out_, lw.d_o_proj, d_mixer_out_, T, H, q_dim);
-        kernels::add_residual_bf16(d_x_in, d_mixer_out_, d_x_out, static_cast<int64_t>(T) * H, compute_stream_);
+        if (lw.attn_is_iq4) {
+            launch_iq4_linear_bf16(d_attn_out_, lw.d_o_proj_iq4, d_x_out, T, H, q_dim, false, d_x_in);
+        } else {
+            kernels::linear_bf16(cublas_, d_attn_out_, lw.d_o_proj, d_mixer_out_, T, H, q_dim);
+            kernels::add_residual_bf16(d_x_in, d_mixer_out_, d_x_out, static_cast<int64_t>(T) * H, compute_stream_);
+        }
     }
 }
 
@@ -682,9 +776,14 @@ void CascadeEngine::forward_moe_layer(int layer_idx, const bf16_t* d_x_in, int T
         }
     }
 
-    kernels::linear_bf16(cublas_, d_norm_buf_, lw.d_shared_up, d_shared_mid_, T, I_sh, H);
-    kernels::relu2_bf16_inplace(d_shared_mid_, static_cast<int64_t>(T) * I_sh, compute_stream_);
-    kernels::linear_bf16(cublas_, d_shared_mid_, lw.d_shared_down, d_shared_out_, T, H, I_sh);
+    if (lw.shared_is_iq4) {
+        launch_iq4_linear_bf16(d_norm_buf_, lw.d_shared_up_iq4, d_shared_mid_, T, I_sh, H, /*fuse_relu2=*/true);
+        launch_iq4_linear_bf16(d_shared_mid_, lw.d_shared_down_iq4, d_shared_out_, T, H, I_sh);
+    } else {
+        kernels::linear_bf16(cublas_, d_norm_buf_, lw.d_shared_up, d_shared_mid_, T, I_sh, H);
+        kernels::relu2_bf16_inplace(d_shared_mid_, static_cast<int64_t>(T) * I_sh, compute_stream_);
+        kernels::linear_bf16(cublas_, d_shared_mid_, lw.d_shared_down, d_shared_out_, T, H, I_sh);
+    }
 
     kernels::add_residual_bf16(d_mixer_out_, d_shared_out_, d_mixer_out_, static_cast<int64_t>(T) * H, compute_stream_);
     kernels::add_residual_bf16(d_x_in, d_mixer_out_, d_x_out, static_cast<int64_t>(T) * H, compute_stream_);
@@ -723,6 +822,11 @@ void CascadeEngine::forward_moe_decode_streaming(int layer_idx, int eslot, const
     }
     if (graphs_ready_ && !prof) {
         CUDA_CHECK(cudaGraphLaunch(moe_shared_exec_[eslot], compute_stream_));
+    } else if (lw.shared_is_iq4) {
+        kernels::gemv_iq4_nl_bf16(d_norm_buf_, lw.d_shared_up_iq4.qs, lw.d_shared_up_iq4.scales,
+                                  d_shared_mid_, 1, I_sh, H, /*fuse_relu2=*/true, compute_stream_);
+        kernels::gemv_iq4_nl_bf16(d_shared_mid_, lw.d_shared_down_iq4.qs, lw.d_shared_down_iq4.scales,
+                                  d_shared_out_, 1, H, I_sh, false, compute_stream_);
     } else {
         kernels::gemv_bf16_sm86(d_norm_buf_, lw.d_shared_up, d_shared_mid_, I_sh, H, /*fuse_relu2=*/true, nullptr, compute_stream_);
         kernels::gemv_bf16_sm86(d_shared_mid_, lw.d_shared_down, d_shared_out_, H, I_sh, false, nullptr, compute_stream_);
@@ -983,7 +1087,7 @@ void CascadeEngine::forward_lm_head(const bf16_t* d_x_in, int T, bool last_only,
     if (T <= 0 || T > max_chunk_tokens_) {
         throw std::runtime_error("forward_lm_head: invalid T");
     }
-    if (!weights_->d_norm_f || !weights_->d_lm_head) {
+    if (!weights_->d_norm_f || !weights_->has_lm_head()) {
         throw std::runtime_error("forward_lm_head: norm_f or lm_head weight not loaded");
     }
     const auto& cfg = weights_->config();
@@ -993,9 +1097,17 @@ void CascadeEngine::forward_lm_head(const bf16_t* d_x_in, int T, bool last_only,
     if (d_logits_out != nullptr) {
         if (last_only) {
             const bf16_t* last_row = norm_dst + static_cast<int64_t>(T - 1) * cfg.hidden_size;
-            kernels::linear_bf16_to_f32(cublas_, last_row, weights_->d_lm_head, d_logits_out, 1, cfg.vocab_size, cfg.hidden_size);
+            if (weights_->lm_head_is_q8()) {
+                launch_q8_lm_head_f32(last_row, d_logits_out, 1);
+            } else {
+                kernels::linear_bf16_to_f32(cublas_, last_row, weights_->d_lm_head, d_logits_out, 1, cfg.vocab_size, cfg.hidden_size);
+            }
         } else {
-            kernels::linear_bf16_to_f32(cublas_, norm_dst, weights_->d_lm_head, d_logits_out, T, cfg.vocab_size, cfg.hidden_size);
+            if (weights_->lm_head_is_q8()) {
+                launch_q8_lm_head_f32(norm_dst, d_logits_out, T);
+            } else {
+                kernels::linear_bf16_to_f32(cublas_, norm_dst, weights_->d_lm_head, d_logits_out, T, cfg.vocab_size, cfg.hidden_size);
+            }
         }
     }
 }
@@ -1093,7 +1205,12 @@ int32_t CascadeEngine::decode_step_greedy(int32_t token_id, std::vector<float>* 
             CUDA_CHECK(cudaGraphLaunch(tail_logits_exec_, compute_stream_));
         } else {
             kernels::rms_norm_bf16(d_hidden_a_, weights_->d_norm_f, d_norm_buf_, 1, H, cfg.rms_norm_eps, compute_stream_);
-            kernels::gemv_bf16_to_f32_sm86(d_norm_buf_, weights_->d_lm_head, d_logits_slice_, V, H, compute_stream_);
+            if (weights_->lm_head_is_q8()) {
+                kernels::gemv_q8_0_to_f32_sm86(d_norm_buf_, weights_->d_lm_head_q8.qs, weights_->d_lm_head_q8.scales,
+                                               d_logits_slice_, V, H, compute_stream_);
+            } else {
+                kernels::gemv_bf16_to_f32_sm86(d_norm_buf_, weights_->d_lm_head, d_logits_slice_, V, H, compute_stream_);
+            }
         }
         h_logits_out->resize(V);
         CUDA_CHECK(cudaMemcpyAsync(h_logits_out->data(), d_logits_slice_,
@@ -1112,7 +1229,12 @@ int32_t CascadeEngine::decode_step_greedy(int32_t token_id, std::vector<float>* 
             CUDA_CHECK(cudaGraphLaunch(tail_argmax_exec_, compute_stream_));
         } else {
             kernels::rms_norm_bf16(d_hidden_a_, weights_->d_norm_f, d_norm_buf_, 1, H, cfg.rms_norm_eps, compute_stream_);
-            kernels::gemv_bf16_to_f32_sm86(d_norm_buf_, weights_->d_lm_head, d_logits_slice_, V, H, compute_stream_);
+            if (weights_->lm_head_is_q8()) {
+                kernels::gemv_q8_0_to_f32_sm86(d_norm_buf_, weights_->d_lm_head_q8.qs, weights_->d_lm_head_q8.scales,
+                                               d_logits_slice_, V, H, compute_stream_);
+            } else {
+                kernels::gemv_bf16_to_f32_sm86(d_norm_buf_, weights_->d_lm_head, d_logits_slice_, V, H, compute_stream_);
+            }
             kernels::argmax_f32(d_logits_slice_, V, d_argmax_vals_, d_argmax_idx_, d_argmax_out_, compute_stream_);
         }
         CUDA_CHECK(cudaMemcpyAsync(h_argmax_pinned_, d_argmax_out_, sizeof(int32_t), cudaMemcpyDeviceToHost, compute_stream_));
@@ -1211,7 +1333,11 @@ void CascadeEngine::forward_tokens(const int32_t* h_token_ids, int T,
             for (int s0 = 0; s0 < n_nll_in_chunk; s0 += 32) {
                 const int sT = std::min(32, n_nll_in_chunk - s0);
                 const bf16_t* x_sub = d_norm_buf_ + static_cast<int64_t>(s0) * H;
-                kernels::linear_bf16_to_f32(cublas_, x_sub, weights_->d_lm_head, d_logits_slice_, sT, V, H);
+                if (weights_->lm_head_is_q8()) {
+                    launch_q8_lm_head_f32(x_sub, d_logits_slice_, sT);
+                } else {
+                    kernels::linear_bf16_to_f32(cublas_, x_sub, weights_->d_lm_head, d_logits_slice_, sT, V, H);
+                }
                 CUDA_CHECK(cudaMemcpyAsync(h_slice.data(), d_logits_slice_,
                                            static_cast<size_t>(sT) * V * sizeof(float), cudaMemcpyDeviceToHost, compute_stream_));
                 CUDA_CHECK(cudaStreamSynchronize(compute_stream_));
@@ -1235,7 +1361,11 @@ void CascadeEngine::forward_tokens(const int32_t* h_token_ids, int T,
 
         if (is_last_chunk) {
             const bf16_t* last_row = d_norm_buf_ + static_cast<int64_t>(cT - 1) * H;
-            kernels::linear_bf16_to_f32(cublas_, last_row, weights_->d_lm_head, d_logits_slice_, 1, V, H);
+            if (weights_->lm_head_is_q8()) {
+                launch_q8_lm_head_f32(last_row, d_logits_slice_, 1);
+            } else {
+                kernels::linear_bf16_to_f32(cublas_, last_row, weights_->d_lm_head, d_logits_slice_, 1, V, H);
+            }
             h_last_logits_out.resize(V);
             CUDA_CHECK(cudaMemcpyAsync(h_last_logits_out.data(), d_logits_slice_,
                                        static_cast<size_t>(V) * sizeof(float), cudaMemcpyDeviceToHost, compute_stream_));

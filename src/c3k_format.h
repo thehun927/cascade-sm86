@@ -44,6 +44,9 @@ static constexpr int8_t kIq4NlValues[16] = {
     -127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113
 };
 
+// Canonical 32-wide Q8_0 symmetric block quantization (identical to GGML Q8_0, SoA layout).
+static constexpr int kQ80BlockSize = 32;
+
 inline constexpr size_t iq4_nl_qs_bytes(int N, int K) {
     return static_cast<size_t>(N) * static_cast<size_t>(K / kIq4NlBlockSize) * 16ULL;
 }
@@ -54,6 +57,18 @@ inline constexpr size_t iq4_nl_scales_bytes(int N, int K) {
 
 inline constexpr size_t iq4_nl_matrix_bytes(int N, int K) {
     return iq4_nl_qs_bytes(N, K) + iq4_nl_scales_bytes(N, K);
+}
+
+inline constexpr size_t q8_0_qs_bytes(int N, int K) {
+    return static_cast<size_t>(N) * static_cast<size_t>(K);
+}
+
+inline constexpr size_t q8_0_scales_bytes(int N, int K) {
+    return static_cast<size_t>(N) * static_cast<size_t>(K / kQ80BlockSize) * 2ULL;
+}
+
+inline constexpr size_t q8_0_matrix_bytes(int N, int K) {
+    return q8_0_qs_bytes(N, K) + q8_0_scales_bytes(N, K);
 }
 
 inline constexpr uint64_t align_up(uint64_t val, uint64_t align) {
@@ -277,6 +292,75 @@ inline void dequantize_matrix_iq4_nl_soa32(const uint8_t* qs_src, const uint16_t
             for (int j = 0; j < 16; ++j) {
                 out[j] = d * static_cast<float>(kIq4NlValues[q[j] & 0x0Fu]);
                 out[j + 16] = d * static_cast<float>(kIq4NlValues[q[j] >> 4]);
+            }
+        }
+    }
+}
+
+// Quantizes one 32-element block using canonical symmetric Q8_0 (FP16 scale, int8 [-127..127]).
+inline void quantize_block_q8_0(const float xb[32], int8_t qs[32], uint16_t& d_f16) {
+    float amax = 0.0f;
+    for (int j = 0; j < 32; ++j) {
+        const float ax = std::fabs(xb[j]);
+        if (ax > amax) amax = ax;
+    }
+    const float d = amax / 127.0f;
+    d_f16 = f32_to_f16_bits(d);
+    const float d_eff = f16_bits_to_f32(d_f16);
+    if (d_eff == 0.0f) {
+        std::memset(qs, 0, 32);
+        return;
+    }
+    const float inv_d = 1.0f / d_eff;
+    for (int j = 0; j < 32; ++j) {
+        const long v = std::lround(xb[j] * inv_d);
+        const long clamped = (v < -127) ? -127 : ((v > 127) ? 127 : v);
+        qs[j] = static_cast<int8_t>(clamped);
+    }
+}
+
+// Quantizes BF16 row-major matrix [N, K] into Q8_0_SOA32 layout:
+//   qs_dst     : [N, K/32, 32] int8
+//   scales_dst : [N, K/32] uint16 (IEEE FP16)
+// Returns count of non-finite source elements encountered (must be 0).
+inline size_t quantize_bf16_matrix_q8_0_soa32(const uint16_t* bf16_src, int N, int K,
+                                              int8_t* qs_dst, uint16_t* scales_dst) {
+    if ((K % kQ80BlockSize) != 0) {
+        throw std::runtime_error("quantize_bf16_matrix_q8_0_soa32: K must be divisible by 32");
+    }
+    const int nb = K / kQ80BlockSize;
+    size_t non_finite = 0;
+    float xb[32];
+    for (int row = 0; row < N; ++row) {
+        const uint16_t* src_row = bf16_src + static_cast<size_t>(row) * K;
+        int8_t* qs_row = qs_dst + static_cast<size_t>(row) * K;
+        uint16_t* sc_row = scales_dst + static_cast<size_t>(row) * nb;
+        for (int b = 0; b < nb; ++b) {
+            const uint16_t* sblk = src_row + static_cast<size_t>(b) * 32ULL;
+            for (int j = 0; j < 32; ++j) {
+                const float v = bf16_to_f32_host(sblk[j]);
+                if (!std::isfinite(v)) ++non_finite;
+                xb[j] = v;
+            }
+            quantize_block_q8_0(xb, qs_row + static_cast<size_t>(b) * 32ULL, sc_row[b]);
+        }
+    }
+    return non_finite;
+}
+
+inline void dequantize_matrix_q8_0_soa32(const int8_t* qs_src, const uint16_t* scales_src,
+                                         int N, int K, float* f32_dst) {
+    const int nb = K / kQ80BlockSize;
+    for (int row = 0; row < N; ++row) {
+        const int8_t* qs_row = qs_src + static_cast<size_t>(row) * K;
+        const uint16_t* sc_row = scales_src + static_cast<size_t>(row) * nb;
+        float* dst_row = f32_dst + static_cast<size_t>(row) * K;
+        for (int b = 0; b < nb; ++b) {
+            const float d = f16_bits_to_f32(sc_row[b]);
+            const int8_t* q = qs_row + static_cast<size_t>(b) * 32ULL;
+            float* out = dst_row + static_cast<size_t>(b) * 32ULL;
+            for (int j = 0; j < 32; ++j) {
+                out[j] = d * static_cast<float>(q[j]);
             }
         }
     }

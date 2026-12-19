@@ -182,6 +182,10 @@ void linear_bf16_to_f32(cublasHandle_t handle, const bf16_t* x, const bf16_t* w,
 
 // Row-major Y_f32[T, N] = X_f32[T, K] @ W_f32[N, K]^T (exact FP32 for MoE router)
 void linear_f32(cublasHandle_t handle, const float* x, const float* w, float* y, int T, int N, int K) {
+    linear_f32_ldc(handle, x, w, y, T, N, K, N);
+}
+
+void linear_f32_ldc(cublasHandle_t handle, const float* x, const float* w, float* y, int T, int N, int K, int ldc) {
     const float alpha = 1.0f;
     const float beta = 0.0f;
     CUBLAS_CHECK(cublasSgemm(
@@ -192,7 +196,7 @@ void linear_f32(cublasHandle_t handle, const float* x, const float* w, float* y,
         w, K,
         x, K,
         &beta,
-        y, N));
+        y, ldc));
 }
 
 void gemv_bf16_sm86(const bf16_t* x, const bf16_t* w, bf16_t* y, int N, int K,

@@ -180,7 +180,7 @@ int run_verify(const std::string& c3k_path) {
     return 0;
 }
 
-int run_pack(const std::string& model_dir, const std::string& out_path) {
+int run_pack(const std::string& model_dir, const std::string& out_path, bool quant_core) {
     cascade::Sha256::self_test();
     const auto t_start = std::chrono::steady_clock::now();
 
@@ -254,46 +254,58 @@ int run_pack(const std::string& model_dir, const std::string& out_path) {
         return it->second;
     };
 
-    // 2. Build ordered list of all 355 non-expert core tensors (strictly BF16/F32, un-permuted Q/K)
+    // 2. Build ordered list of all 355 non-expert core tensors.
+    //    - BF16-core mode (v1): all 355 tensors stay raw BF16/F32.
+    //    - Quantized-core mode (Step 5, approved 2026-12-19 per Phase 1 GGUF map):
+    //        shared_experts -> IQ4_NL_SOA32 (32-wide)
+    //        attention Q/K/V/O -> IQ4_NL_SOA32 (32-wide, Q/K strictly UN-PERMUTED)
+    //        lm_head -> Q8_0_SOA32 (32-wide symmetric)
+    //        ALL Mamba-2 tensors (Rule 3), embeddings, routers, and norms stay strictly BF16/F32!
     struct CoreSpec {
         std::string name;
-        std::string dtype;
+        std::string src_dtype;
+        std::string dst_dtype;
         std::vector<int64_t> shape;
     };
     std::vector<CoreSpec> core_specs;
     core_specs.reserve(355);
 
-    core_specs.push_back({"backbone.embeddings.weight", "BF16", {cfg.vocab_size, cfg.hidden_size}});
-    core_specs.push_back({"backbone.norm_f.weight", "BF16", {cfg.hidden_size}});
-    core_specs.push_back({"lm_head.weight", "BF16", {cfg.vocab_size, cfg.hidden_size}});
+    const std::string q_attn = quant_core ? "IQ4_NL_SOA32" : "BF16";
+    const std::string q_sh   = quant_core ? "IQ4_NL_SOA32" : "BF16";
+    const std::string q_lm   = quant_core ? "Q8_0_SOA32"   : "BF16";
+
+    core_specs.push_back({"backbone.embeddings.weight", "BF16", "BF16", {cfg.vocab_size, cfg.hidden_size}});
+    core_specs.push_back({"backbone.norm_f.weight", "BF16", "BF16", {cfg.hidden_size}});
+    core_specs.push_back({"lm_head.weight", "BF16", q_lm, {cfg.vocab_size, cfg.hidden_size}});
 
     std::vector<int> moe_layer_indices;
     for (int l = 0; l < cfg.num_hidden_layers; ++l) {
         const std::string pfx = "backbone.layers." + std::to_string(l) + ".";
-        core_specs.push_back({pfx + "norm.weight", "BF16", {cfg.hidden_size}});
+        core_specs.push_back({pfx + "norm.weight", "BF16", "BF16", {cfg.hidden_size}});
         const auto lt = cfg.layer_types[l];
         if (lt == cascade::LayerType::Attention) {
             const int q_dim = cfg.num_attention_heads * cfg.head_dim;
             const int kv_dim = cfg.num_key_value_heads * cfg.head_dim;
-            core_specs.push_back({pfx + "mixer.q_proj.weight", "BF16", {q_dim, cfg.hidden_size}});
-            core_specs.push_back({pfx + "mixer.k_proj.weight", "BF16", {kv_dim, cfg.hidden_size}});
-            core_specs.push_back({pfx + "mixer.v_proj.weight", "BF16", {kv_dim, cfg.hidden_size}});
-            core_specs.push_back({pfx + "mixer.o_proj.weight", "BF16", {cfg.hidden_size, q_dim}});
+            core_specs.push_back({pfx + "mixer.q_proj.weight", "BF16", q_attn, {q_dim, cfg.hidden_size}});
+            core_specs.push_back({pfx + "mixer.k_proj.weight", "BF16", q_attn, {kv_dim, cfg.hidden_size}});
+            core_specs.push_back({pfx + "mixer.v_proj.weight", "BF16", q_attn, {kv_dim, cfg.hidden_size}});
+            core_specs.push_back({pfx + "mixer.o_proj.weight", "BF16", q_attn, {cfg.hidden_size, q_dim}});
         } else if (lt == cascade::LayerType::MoE) {
             moe_layer_indices.push_back(l);
-            core_specs.push_back({pfx + "mixer.gate.weight", "BF16", {cfg.n_routed_experts, cfg.hidden_size}});
-            core_specs.push_back({pfx + "mixer.gate.e_score_correction_bias", "F32", {cfg.n_routed_experts}});
-            core_specs.push_back({pfx + "mixer.shared_experts.up_proj.weight", "BF16", {cfg.moe_shared_expert_intermediate_size, cfg.hidden_size}});
-            core_specs.push_back({pfx + "mixer.shared_experts.down_proj.weight", "BF16", {cfg.hidden_size, cfg.moe_shared_expert_intermediate_size}});
+            core_specs.push_back({pfx + "mixer.gate.weight", "BF16", "BF16", {cfg.n_routed_experts, cfg.hidden_size}});
+            core_specs.push_back({pfx + "mixer.gate.e_score_correction_bias", "F32", "F32", {cfg.n_routed_experts}});
+            core_specs.push_back({pfx + "mixer.shared_experts.up_proj.weight", "BF16", q_sh, {cfg.moe_shared_expert_intermediate_size, cfg.hidden_size}});
+            core_specs.push_back({pfx + "mixer.shared_experts.down_proj.weight", "BF16", q_sh, {cfg.hidden_size, cfg.moe_shared_expert_intermediate_size}});
         } else {
-            core_specs.push_back({pfx + "mixer.in_proj.weight", "BF16", {cfg.mamba_in_proj_dim, cfg.hidden_size}});
-            core_specs.push_back({pfx + "mixer.conv1d.weight", "BF16", {cfg.mamba_conv_dim, 1, cfg.conv_kernel}});
-            core_specs.push_back({pfx + "mixer.conv1d.bias", "BF16", {cfg.mamba_conv_dim}});
-            core_specs.push_back({pfx + "mixer.dt_bias", "BF16", {cfg.mamba_num_heads}});
-            core_specs.push_back({pfx + "mixer.A_log", "BF16", {cfg.mamba_num_heads}});
-            core_specs.push_back({pfx + "mixer.D", "BF16", {cfg.mamba_num_heads}});
-            core_specs.push_back({pfx + "mixer.norm.weight", "BF16", {cfg.mamba_d_inner}});
-            core_specs.push_back({pfx + "mixer.out_proj.weight", "BF16", {cfg.hidden_size, cfg.mamba_d_inner}});
+            // Rule 3: Mamba-2 weights ALWAYS stay strictly BF16!
+            core_specs.push_back({pfx + "mixer.in_proj.weight", "BF16", "BF16", {cfg.mamba_in_proj_dim, cfg.hidden_size}});
+            core_specs.push_back({pfx + "mixer.conv1d.weight", "BF16", "BF16", {cfg.mamba_conv_dim, 1, cfg.conv_kernel}});
+            core_specs.push_back({pfx + "mixer.conv1d.bias", "BF16", "BF16", {cfg.mamba_conv_dim}});
+            core_specs.push_back({pfx + "mixer.dt_bias", "BF16", "BF16", {cfg.mamba_num_heads}});
+            core_specs.push_back({pfx + "mixer.A_log", "BF16", "BF16", {cfg.mamba_num_heads}});
+            core_specs.push_back({pfx + "mixer.D", "BF16", "BF16", {cfg.mamba_num_heads}});
+            core_specs.push_back({pfx + "mixer.norm.weight", "BF16", "BF16", {cfg.mamba_d_inner}});
+            core_specs.push_back({pfx + "mixer.out_proj.weight", "BF16", "BF16", {cfg.hidden_size, cfg.mamba_d_inner}});
         }
     }
 
@@ -308,37 +320,92 @@ int run_pack(const std::string& model_dir, const std::string& out_path) {
     const uint64_t core_data_offset = cascade::kC3kReservedManifestRegion;
     write_zeros_fd(out_fd, static_cast<size_t>(core_data_offset));
 
-    // Precompute core tensor offsets, validate finiteness & compute SHA-256 in parallel
+    // Precompute core tensor offsets, quantize non-Mamba dense core if enabled, validate finiteness & compute SHA-256
     std::vector<PackedTensorMeta> all_meta;
     all_meta.reserve(6243);
 
     std::vector<const SrcTensor*> core_srcs(core_specs.size(), nullptr);
+    std::vector<std::vector<uint8_t>> core_qbufs(core_specs.size());
     std::vector<PackedTensorMeta> core_meta(core_specs.size());
     uint64_t cur_off = core_data_offset;
     for (size_t i = 0; i < core_specs.size(); ++i) {
         cur_off = cascade::align_up(cur_off, cascade::kC3kTensorAlign);
-        const SrcTensor& st = get_checked(core_specs[i].name, core_specs[i].dtype, core_specs[i].shape);
+        const SrcTensor& st = get_checked(core_specs[i].name, core_specs[i].src_dtype, core_specs[i].shape);
         core_srcs[i] = &st;
+        uint64_t out_nb = st.nbytes;
+        if (core_specs[i].dst_dtype == "IQ4_NL_SOA32") {
+            const int N = static_cast<int>(st.shape[0]);
+            const int K = static_cast<int>(st.shape[1]);
+            out_nb = cascade::iq4_nl_matrix_bytes(N, K);
+            core_qbufs[i].resize(out_nb);
+        } else if (core_specs[i].dst_dtype == "Q8_0_SOA32") {
+            const int N = static_cast<int>(st.shape[0]);
+            const int K = static_cast<int>(st.shape[1]);
+            out_nb = cascade::q8_0_matrix_bytes(N, K);
+            core_qbufs[i].resize(out_nb);
+        }
         core_meta[i].name = core_specs[i].name;
         core_meta[i].section = "core";
-        core_meta[i].dtype = st.dtype;
+        core_meta[i].dtype = core_specs[i].dst_dtype;
         core_meta[i].shape = st.shape;
         core_meta[i].offset = cur_off;
-        core_meta[i].nbytes = st.nbytes;
-        cur_off += st.nbytes;
+        core_meta[i].nbytes = out_nb;
+        cur_off += out_nb;
     }
     const uint64_t core_data_bytes = cur_off - core_data_offset;
     const uint64_t experts_data_offset = cascade::align_up(cur_off, cascade::kC3kPageAlign);
 
-    std::printf("[pack] Validating & hashing 355 non-expert core tensors (%.3f GiB BF16/F32)...\n",
-                static_cast<double>(core_data_bytes) / (1024.0 * 1024.0 * 1024.0));
+    std::printf("[pack] Processing & hashing 355 non-expert core tensors (%.3f GiB, profile=%s)...\n",
+                static_cast<double>(core_data_bytes) / (1024.0 * 1024.0 * 1024.0),
+                quant_core ? "iq4nl_q8lm_ssmbf16" : "bf16_core");
     std::fflush(stdout);
 
     size_t core_non_finite = 0;
-#pragma omp parallel for schedule(dynamic, 4) reduction(+ : core_non_finite)
+    // Handle Q8_0_SOA32 (lm_head: 131,072 rows) with row-level OpenMP parallelism first
     for (size_t i = 0; i < core_specs.size(); ++i) {
-        core_non_finite += check_source_finite(core_srcs[i]->ptr, core_srcs[i]->nbytes, core_srcs[i]->dtype);
-        core_meta[i].sha256 = cascade::Sha256::hex(core_srcs[i]->ptr, core_srcs[i]->nbytes);
+        if (core_specs[i].dst_dtype != "Q8_0_SOA32") continue;
+        const int N = static_cast<int>(core_srcs[i]->shape[0]);
+        const int K = static_cast<int>(core_srcs[i]->shape[1]);
+        const int nb = K / cascade::kQ80BlockSize;
+        const auto* src_bf16 = static_cast<const uint16_t*>(core_srcs[i]->ptr);
+        auto* qs_base = reinterpret_cast<int8_t*>(core_qbufs[i].data());
+        auto* sc_base = reinterpret_cast<uint16_t*>(core_qbufs[i].data() + cascade::q8_0_qs_bytes(N, K));
+        size_t q8_nf = 0;
+#pragma omp parallel for schedule(static) reduction(+ : q8_nf)
+        for (int row = 0; row < N; ++row) {
+            const uint16_t* srow = src_bf16 + static_cast<size_t>(row) * K;
+            int8_t* qrow = qs_base + static_cast<size_t>(row) * K;
+            uint16_t* scrow = sc_base + static_cast<size_t>(row) * nb;
+            float xb[32];
+            for (int b = 0; b < nb; ++b) {
+                const uint16_t* sblk = srow + static_cast<size_t>(b) * 32ULL;
+                for (int j = 0; j < 32; ++j) {
+                    const float v = cascade::bf16_to_f32_host(sblk[j]);
+                    if (!std::isfinite(v)) ++q8_nf;
+                    xb[j] = v;
+                }
+                cascade::quantize_block_q8_0(xb, qrow + static_cast<size_t>(b) * 32ULL, scrow[b]);
+            }
+        }
+        core_non_finite += q8_nf;
+        core_meta[i].sha256 = cascade::Sha256::hex(core_qbufs[i].data(), core_qbufs[i].size());
+    }
+
+#pragma omp parallel for schedule(dynamic, 1) reduction(+ : core_non_finite)
+    for (size_t i = 0; i < core_specs.size(); ++i) {
+        if (core_specs[i].dst_dtype == "Q8_0_SOA32") continue;
+        if (core_specs[i].dst_dtype == "IQ4_NL_SOA32") {
+            const int N = static_cast<int>(core_srcs[i]->shape[0]);
+            const int K = static_cast<int>(core_srcs[i]->shape[1]);
+            uint8_t* qs = core_qbufs[i].data();
+            auto* sc = reinterpret_cast<uint16_t*>(core_qbufs[i].data() + cascade::iq4_nl_qs_bytes(N, K));
+            core_non_finite += cascade::quantize_bf16_matrix_iq4_nl_soa32(
+                static_cast<const uint16_t*>(core_srcs[i]->ptr), N, K, qs, sc);
+            core_meta[i].sha256 = cascade::Sha256::hex(core_qbufs[i].data(), core_qbufs[i].size());
+        } else {
+            core_non_finite += check_source_finite(core_srcs[i]->ptr, core_srcs[i]->nbytes, core_srcs[i]->dtype);
+            core_meta[i].sha256 = cascade::Sha256::hex(core_srcs[i]->ptr, core_srcs[i]->nbytes);
+        }
     }
     if (core_non_finite != 0) {
         throw std::runtime_error("Found non-finite values in non-expert core tensors: " + std::to_string(core_non_finite));
@@ -351,8 +418,12 @@ int run_pack(const std::string& model_dir, const std::string& out_path) {
             write_zeros_fd(out_fd, static_cast<size_t>(core_meta[i].offset - file_pos));
             file_pos = core_meta[i].offset;
         }
-        write_all_fd(out_fd, core_srcs[i]->ptr, core_srcs[i]->nbytes);
-        file_pos += core_srcs[i]->nbytes;
+        const void* wptr = core_qbufs[i].empty() ? core_srcs[i]->ptr : core_qbufs[i].data();
+        const size_t wnb = core_qbufs[i].empty() ? core_srcs[i]->nbytes : core_qbufs[i].size();
+        write_all_fd(out_fd, wptr, wnb);
+        file_pos += wnb;
+        core_qbufs[i].clear();
+        core_qbufs[i].shrink_to_fit();
         all_meta.push_back(core_meta[i]);
     }
     if (experts_data_offset > file_pos) {
@@ -456,6 +527,7 @@ int run_pack(const std::string& model_dir, const std::string& out_path) {
     js << "  \"version\": " << cascade::kC3kVersion << ",\n";
     js << "  \"model_id\": \"nvidia/Nemotron-Labs-Cascade-3-30B-A3B\",\n";
     js << "  \"source_dir\": \"" << json_escape(model_dir) << "\",\n";
+    js << "  \"core_quant_profile\": \"" << (quant_core ? "iq4nl_q8lm_ssmbf16" : "bf16_core") << "\",\n";
     js << "  \"q_k_permuted\": false,\n";
     js << "  \"mamba_quantized\": false,\n";
     js << "  \"total_tensors\": " << all_meta.size() << ",\n";
@@ -518,6 +590,13 @@ int run_pack(const std::string& model_dir, const std::string& out_path) {
     }
     js << "]\n";
     js << "  },\n";
+    if (quant_core) {
+        js << "  \"q8_0_spec\": {\n";
+        js << "    \"block_size\": " << cascade::kQ80BlockSize << ",\n";
+        js << "    \"layout\": \"soa_i8_then_fp16_scales\",\n";
+        js << "    \"quantizer\": \"ggml_q8_0_sym127\"\n";
+        js << "  },\n";
+    }
     js << "  \"tensors\": [\n";
     for (size_t i = 0; i < all_meta.size(); ++i) {
         const auto& m = all_meta[i];
@@ -591,14 +670,18 @@ int run_pack(const std::string& model_dir, const std::string& out_path) {
 int main(int argc, char** argv) {
     try {
         if (argc == 4 && std::strcmp(argv[1], "--pack") == 0) {
-            return run_pack(argv[2], argv[3]);
+            return run_pack(argv[2], argv[3], /*quant_core=*/false);
+        }
+        if (argc == 4 && std::strcmp(argv[1], "--pack-qcore") == 0) {
+            return run_pack(argv[2], argv[3], /*quant_core=*/true);
         }
         if (argc == 3 && std::strcmp(argv[1], "--verify") == 0) {
             return run_verify(argv[2]);
         }
         std::printf("cascade_pack (Cascade-3 .c3k container packer & verifier)\n");
         std::printf("Usage:\n");
-        std::printf("  %s --pack <hf_model_dir> <out.c3k>\n", argv[0]);
+        std::printf("  %s --pack <hf_model_dir> <out.c3k>        (BF16 core + IQ4_NL experts)\n", argv[0]);
+        std::printf("  %s --pack-qcore <hf_model_dir> <out.c3k>  (IQ4_NL attn/shared + Q8_0 lm_head + BF16 Mamba)\n", argv[0]);
         std::printf("  %s --verify <in.c3k>\n", argv[0]);
         return 0;
     } catch (const std::exception& e) {

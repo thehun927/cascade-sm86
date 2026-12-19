@@ -109,6 +109,9 @@ private:
     void init_decode_graphs();
     void destroy_decode_graphs();
     void forward_moe_decode_streaming(int layer_idx, int eslot, const bf16_t* d_x_in, bf16_t* d_x_out);
+    void launch_iq4_linear_bf16(const bf16_t* d_x, const Iq4DeviceMatrix& w, bf16_t* d_y,
+                                int T, int N, int K, bool fuse_relu2 = false, const bf16_t* residual = nullptr);
+    void launch_q8_lm_head_f32(const bf16_t* d_x, float* d_logits, int T);
 
     const ModelWeights* weights_ = nullptr;
     EngineOptions opts_{};

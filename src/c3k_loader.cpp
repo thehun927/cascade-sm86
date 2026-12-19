@@ -81,6 +81,11 @@ void ModelWeights::load_c3k(const std::string& c3k_path, const LoadOptions& opts
     if (mdoc.at("mamba_quantized").bool_val) {
         throw std::runtime_error("Refusing .c3k container violating Rule 3 (Mamba weights must stay BF16)!");
     }
+    if (mdoc.has("core_quant_profile")) {
+        core_quant_profile_ = mdoc.at("core_quant_profile").str_val;
+    } else {
+        core_quant_profile_ = "bf16_core";
+    }
 
     cfg_ = parse_model_config_json(mdoc.at("config"));
 
@@ -158,6 +163,49 @@ void ModelWeights::load_c3k(const std::string& c3k_path, const LoadOptions& opts
         return static_cast<bf16_t*>(d_ptr);
     };
 
+    auto upload_iq4_matrix = [&](const std::string& name, const std::vector<int64_t>& exp_shape) -> Iq4DeviceMatrix {
+        const TensorSlice& sl = get_slice(name, /*check_sha=*/true);
+        check_dtype_c3k(name, sl, "IQ4_NL_SOA32");
+        check_shape_c3k(name, sl, exp_shape);
+        const int N = static_cast<int>(exp_shape[0]);
+        const int K = static_cast<int>(exp_shape[1]);
+        const size_t qs_b = iq4_nl_qs_bytes(N, K);
+        const size_t exp_nb = iq4_nl_matrix_bytes(N, K);
+        if (sl.nbytes != exp_nb) {
+            throw std::runtime_error("C3K IQ4_NL_SOA32 nbytes mismatch for " + name);
+        }
+        void* d_ptr = nullptr;
+        CUDA_CHECK(cudaMalloc(&d_ptr, sl.nbytes));
+        CUDA_CHECK(cudaMemcpy(d_ptr, sl.host_ptr, sl.nbytes, cudaMemcpyHostToDevice));
+        gpu_allocs_.push_back(d_ptr);
+        vram_bytes_ += sl.nbytes;
+        has_quantized_core_ = true;
+        const auto* base_u8 = static_cast<const uint8_t*>(d_ptr);
+        return Iq4DeviceMatrix{base_u8, reinterpret_cast<const uint16_t*>(base_u8 + qs_b)};
+    };
+
+    auto upload_q8_matrix = [&](const std::string& name, const std::vector<int64_t>& exp_shape) -> Q8DeviceMatrix {
+        const TensorSlice& sl = get_slice(name, /*check_sha=*/true);
+        check_dtype_c3k(name, sl, "Q8_0_SOA32");
+        check_shape_c3k(name, sl, exp_shape);
+        const int N = static_cast<int>(exp_shape[0]);
+        const int K = static_cast<int>(exp_shape[1]);
+        const size_t qs_b = q8_0_qs_bytes(N, K);
+        const size_t exp_nb = q8_0_matrix_bytes(N, K);
+        if (sl.nbytes != exp_nb) {
+            throw std::runtime_error("C3K Q8_0_SOA32 nbytes mismatch for " + name);
+        }
+        void* d_ptr = nullptr;
+        CUDA_CHECK(cudaMalloc(&d_ptr, sl.nbytes));
+        CUDA_CHECK(cudaMemcpy(d_ptr, sl.host_ptr, sl.nbytes, cudaMemcpyHostToDevice));
+        gpu_allocs_.push_back(d_ptr);
+        vram_bytes_ += sl.nbytes;
+        has_quantized_core_ = true;
+        const auto* base_u8 = static_cast<const uint8_t*>(d_ptr);
+        return Q8DeviceMatrix{reinterpret_cast<const int8_t*>(base_u8),
+                              reinterpret_cast<const uint16_t*>(base_u8 + qs_b)};
+    };
+
     auto upload_as_f32 = [&](const std::string& name, const std::vector<int64_t>& exp_shape,
                              const std::string& exp_disk_dtype, bool neg_exp_transform = false) -> float* {
         const TensorSlice& sl = get_slice(name, /*check_sha=*/true);
@@ -210,7 +258,12 @@ void ModelWeights::load_c3k(const std::string& c3k_path, const LoadOptions& opts
     }
     if (opts.load_lm_head) {
         d_norm_f = upload_as_f32("backbone.norm_f.weight", {cfg_.hidden_size}, "BF16");
-        d_lm_head = upload_bf16("lm_head.weight", {cfg_.vocab_size, cfg_.hidden_size});
+        const TensorSlice& lm_sl = get_slice("lm_head.weight", /*check_sha=*/false);
+        if (lm_sl.dtype == "Q8_0_SOA32") {
+            d_lm_head_q8 = upload_q8_matrix("lm_head.weight", {cfg_.vocab_size, cfg_.hidden_size});
+        } else {
+            d_lm_head = upload_bf16("lm_head.weight", {cfg_.vocab_size, cfg_.hidden_size});
+        }
     }
 
     std::unordered_set<int> wanted;
@@ -258,16 +311,32 @@ void ModelWeights::load_c3k(const std::string& c3k_path, const LoadOptions& opts
         if (lw.type == LayerType::Attention) {
             const int q_dim = cfg_.num_attention_heads * cfg_.head_dim;
             const int kv_dim = cfg_.num_key_value_heads * cfg_.head_dim;
-            lw.d_q_proj = upload_bf16(pfx + "mixer.q_proj.weight", {q_dim, cfg_.hidden_size});
-            lw.d_k_proj = upload_bf16(pfx + "mixer.k_proj.weight", {kv_dim, cfg_.hidden_size});
-            lw.d_v_proj = upload_bf16(pfx + "mixer.v_proj.weight", {kv_dim, cfg_.hidden_size});
-            lw.d_o_proj = upload_bf16(pfx + "mixer.o_proj.weight", {cfg_.hidden_size, q_dim});
+            const TensorSlice& q_sl = get_slice(pfx + "mixer.q_proj.weight", /*check_sha=*/false);
+            if (q_sl.dtype == "IQ4_NL_SOA32") {
+                lw.attn_is_iq4 = true;
+                lw.d_q_proj_iq4 = upload_iq4_matrix(pfx + "mixer.q_proj.weight", {q_dim, cfg_.hidden_size});
+                lw.d_k_proj_iq4 = upload_iq4_matrix(pfx + "mixer.k_proj.weight", {kv_dim, cfg_.hidden_size});
+                lw.d_v_proj_iq4 = upload_iq4_matrix(pfx + "mixer.v_proj.weight", {kv_dim, cfg_.hidden_size});
+                lw.d_o_proj_iq4 = upload_iq4_matrix(pfx + "mixer.o_proj.weight", {cfg_.hidden_size, q_dim});
+            } else {
+                lw.d_q_proj = upload_bf16(pfx + "mixer.q_proj.weight", {q_dim, cfg_.hidden_size});
+                lw.d_k_proj = upload_bf16(pfx + "mixer.k_proj.weight", {kv_dim, cfg_.hidden_size});
+                lw.d_v_proj = upload_bf16(pfx + "mixer.v_proj.weight", {kv_dim, cfg_.hidden_size});
+                lw.d_o_proj = upload_bf16(pfx + "mixer.o_proj.weight", {cfg_.hidden_size, q_dim});
+            }
         } else if (lw.type == LayerType::MoE) {
             const int mslot = cfg_.layer_type_slot[i];
             lw.d_gate_weight = upload_as_f32(pfx + "mixer.gate.weight", {cfg_.n_routed_experts, cfg_.hidden_size}, "BF16");
             lw.d_e_score_correction_bias = upload_as_f32(pfx + "mixer.gate.e_score_correction_bias", {cfg_.n_routed_experts}, "F32");
-            lw.d_shared_up = upload_bf16(pfx + "mixer.shared_experts.up_proj.weight", {cfg_.moe_shared_expert_intermediate_size, cfg_.hidden_size});
-            lw.d_shared_down = upload_bf16(pfx + "mixer.shared_experts.down_proj.weight", {cfg_.hidden_size, cfg_.moe_shared_expert_intermediate_size});
+            const TensorSlice& su_sl = get_slice(pfx + "mixer.shared_experts.up_proj.weight", /*check_sha=*/false);
+            if (su_sl.dtype == "IQ4_NL_SOA32") {
+                lw.shared_is_iq4 = true;
+                lw.d_shared_up_iq4 = upload_iq4_matrix(pfx + "mixer.shared_experts.up_proj.weight", {cfg_.moe_shared_expert_intermediate_size, cfg_.hidden_size});
+                lw.d_shared_down_iq4 = upload_iq4_matrix(pfx + "mixer.shared_experts.down_proj.weight", {cfg_.hidden_size, cfg_.moe_shared_expert_intermediate_size});
+            } else {
+                lw.d_shared_up = upload_bf16(pfx + "mixer.shared_experts.up_proj.weight", {cfg_.moe_shared_expert_intermediate_size, cfg_.hidden_size});
+                lw.d_shared_down = upload_bf16(pfx + "mixer.shared_experts.down_proj.weight", {cfg_.hidden_size, cfg_.moe_shared_expert_intermediate_size});
+            }
 
             lw.h_expert_iq4.resize(cfg_.n_routed_experts, nullptr);
             for (int e = 0; e < cfg_.n_routed_experts; ++e) {

@@ -82,3 +82,16 @@
   - Numbers reproduce our Python FP32-accum audit (`tools/audit_phase2.py`) to 8 decimal places.
 - **Result:** PASS.
 - **Next action:** Step 4d — Full non-Mamba stack verification (chaining Attention -> MoE -> ... -> `layer_51_moe` -> `norm_f` -> `lm_head` directly on GPU with Mamba outputs injected from oracle checkpoints, confirming clean multi-layer GPU handoff before touching Mamba-2).
+
+### [2026-12-19T06:17:38-05:00] Step 4d — Full Non-Mamba Stack Verification (COMPLETE — PASS)
+- Loaded all 29 non-Mamba layers (6 Attention + 23 MoE) + Embeddings + `norm_f` + `lm_head` simultaneously in VRAM (`2,517.69 MiB` core, `4,619.9 MiB` free out of `7,853.6 MiB`; `nvidia-smi` clean: `400 MiB` used / `7454 MiB` free).
+- **Verified results (`tests/test_phase2_bringup.py --stage 4d`, ALL PASS against frozen `tests/golden_ref/micro_oracle.npz`):**
+  - Direct GPU-chained `L5 (Attn) -> L6 (MoE)` (prefill + cached decode1, zero host round-trip):
+    - `prefill`: L5 `cos = 0.99999999` -> L6 `cos = 0.99996670`, `topk_set_match = True`
+    - `decode1`: L5 `cos = 0.99999906` -> L6 `cos = 0.99999481`, `topk_set_match = True`
+  - Direct GPU-chained `L51 (MoE) -> norm_f -> lm_head` (prefill + decode1):
+    - `prefill`: L51 `cos = 0.99999877` -> `norm_f cos = 0.99999943` -> `logits cos = 0.99999854`, `top5_cos = 0.99999965`, exact argmax `6993`
+    - `decode1`: L51 `cos = 0.99999965` -> `norm_f cos = 0.99999977` -> `logits cos = 0.99999833`, `top5_cos = 0.99999928`, exact argmax `2613`
+  - All-29 non-Mamba sequential smoke pass: finite (`0` NaN/Inf, norm `1409.26`).
+- **Result:** PASS. Non-Mamba stack is solid end-to-end.
+- **Next action:** Step 4e — Bring up Mamba-2 layers LAST (`kernels/mamba2.cu`, `forward_mamba_layer`: `in_proj`, causal `conv1d`+SiLU + 4-slot `conv_state`, unified FP32 selective scan + FP32 `ssm_state`, gated group RMSNorm with gate BEFORE norm, `out_proj`), verify Layer 0 & Layer 2 against frozen `tests/golden_ref/micro_oracle.npz` (and un-aliased prefill `ssm_state` in `tests/phase2_layer_inputs.npz`), plus a multi-chunk (`T = 210 > 128`) prefill verification against PyTorch.

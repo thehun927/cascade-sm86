@@ -170,9 +170,65 @@ def run_moe(bin_path: Path, model_dir: Path) -> bool:
     return ok
 
 
+def run_non_mamba(bin_path: Path, model_dir: Path) -> bool:
+    print("=== Step 4d: Full Non-Mamba Stack (Chained L5->L6, L51->norm_f->lm_head, all 29 non-Mamba layers) ===")
+    frozen = np.load("tests/golden_ref/micro_oracle.npz")
+    fixture = np.load("tests/phase2_layer_inputs.npz")
+    meta = json.loads(Path("tests/golden_ref/micro_oracle_meta.json").read_text())
+
+    io_dir = Path("/tmp/opencode/phase2_4d")
+    io_dir.mkdir(parents=True, exist_ok=True)
+
+    np.array(meta["input_ids"], dtype=np.int32).tofile(io_dir / "prefill_input_ids.bin")
+    for tag in ("prefill", "decode1"):
+        fixture[f"{tag}__layer_04_mamba"].astype(np.float32).tofile(io_dir / f"{tag}_layer04_in.bin")
+        fixture[f"{tag}__layer_50_mamba"].astype(np.float32).tofile(io_dir / f"{tag}_layer50_in.bin")
+
+    subprocess.run([str(bin_path), "--test-non-mamba", str(model_dir), str(io_dir)], check=True)
+
+    ok = True
+    for tag in ("prefill", "decode1"):
+        ref5 = frozen[f"{tag}__layer_05_attention"]
+        got5 = np.fromfile(io_dir / f"{tag}_chain_l5_out.bin", dtype=np.float32).reshape(ref5.shape)
+        ok &= check_tensor(f"{tag} chain L5 (Attn)", got5, ref5, min_cos=0.9999, max_rel_l2=1e-2)
+
+        ref6 = frozen[f"{tag}__layer_06_moe"]
+        got6 = np.fromfile(io_dir / f"{tag}_chain_l6_out.bin", dtype=np.float32).reshape(ref6.shape)
+        ok &= check_tensor(f"{tag} chain L5->L6 (MoE)", got6, ref6, min_cos=0.9999, max_rel_l2=1e-2)
+        ref_idx6 = frozen[f"{tag}__layer_06_moe_topk_indices"]
+        got_idx6 = np.fromfile(io_dir / f"{tag}_chain_l6_topk_indices.bin", dtype=np.int32).reshape(ref_idx6.shape)
+        set_ok = all(set(got_idx6[t].tolist()) == set(ref_idx6[t].tolist()) for t in range(ref_idx6.shape[0]))
+        print(f"       {tag} chain L5->L6 topk_set_match={set_ok}")
+        ok &= set_ok
+
+        ref51 = frozen[f"{tag}__layer_51_moe"]
+        got51 = np.fromfile(io_dir / f"{tag}_chain_l51_out.bin", dtype=np.float32).reshape(ref51.shape)
+        ok &= check_tensor(f"{tag} chain L51 (MoE)", got51, ref51, min_cos=0.9999, max_rel_l2=1e-2)
+
+        ref_nf = frozen[f"{tag}__norm_f"]
+        got_nf = np.fromfile(io_dir / f"{tag}_chain_norm_f_out.bin", dtype=np.float32).reshape(ref_nf.shape)
+        ok &= check_tensor(f"{tag} chain L51->norm_f", got_nf, ref_nf, min_cos=0.9999, max_rel_l2=1e-2)
+
+        ref_lg = frozen[f"{tag}__last_logits"]
+        got_lg = np.fromfile(io_dir / f"{tag}_chain_logits_out.bin", dtype=np.float32).reshape(ref_lg.shape)
+        ok &= check_tensor(f"{tag} chain L51->logits", got_lg, ref_lg, min_cos=0.9999, max_rel_l2=1e-2)
+        t5_cos, got_top5, ref_top5 = topk_cosine(got_lg, ref_lg, k=5)
+        arg_ok = got_top5[0] == ref_top5[0]
+        print(f"       {tag} chain L51->logits top5_cos={t5_cos:.8f} argmax={got_top5[0]} (ref={ref_top5[0]})")
+        ok &= arg_ok and (t5_cos >= 0.9999)
+
+    smoke = np.fromfile(io_dir / "smoke_all29_logits.bin", dtype=np.float32)
+    smoke_ok = (smoke.size == 131072) and bool(np.all(np.isfinite(smoke))) and (float(np.linalg.norm(smoke)) > 0.0)
+    print(f"  [{'PASS' if smoke_ok else 'FAIL'}] all-29 non-Mamba smoke pass: finite={np.all(np.isfinite(smoke))}, norm={np.linalg.norm(smoke):.2f}")
+    ok &= smoke_ok
+
+    print(f"Step 4d verdict: {'PASS' if ok else 'FAIL'}")
+    return ok
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="Phase 2 Step 4 bring-up tests")
-    parser.add_argument("--stage", choices=["4a", "4b", "4c"], required=True)
+    parser.add_argument("--stage", choices=["4a", "4b", "4c", "4d"], required=True)
     parser.add_argument("--bin", type=Path, default=Path("build/cascade_engine"))
     parser.add_argument("--model-dir", type=Path, default=Path("models/Nemotron-Labs-Cascade-3-30B-A3B"))
     parser.add_argument("--all-core", action="store_true")
@@ -184,6 +240,8 @@ def main() -> int:
         return 0 if run_attention(args.bin, args.model_dir) else 1
     if args.stage == "4c":
         return 0 if run_moe(args.bin, args.model_dir) else 1
+    if args.stage == "4d":
+        return 0 if run_non_mamba(args.bin, args.model_dir) else 1
     return 1
 
 

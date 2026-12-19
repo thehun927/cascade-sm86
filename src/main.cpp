@@ -262,6 +262,126 @@ int run_test_moe(const std::string& model_dir, const std::string& io_dir) {
     return 0;
 }
 
+// Step 4d: full non-Mamba stack (all 6 Attention + all 23 MoE + Embeddings + norm_f + lm_head)
+// loaded together in VRAM; verifies direct GPU-chained L5(Attn)->L6(MoE), L51(MoE)->norm_f->lm_head,
+// and executes all 29 non-Mamba layers cleanly with zero NaN/Inf.
+int run_test_non_mamba(const std::string& model_dir, const std::string& io_dir) {
+    const auto cfg = cascade::load_model_config(model_dir);
+    std::vector<int> non_mamba_layers;
+    for (int i = 0; i < cfg.num_hidden_layers; ++i) {
+        if (cfg.layer_types[i] != cascade::LayerType::Mamba2) {
+            non_mamba_layers.push_back(i);
+        }
+    }
+
+    cascade::LoadOptions opts;
+    opts.load_embeddings = true;
+    opts.load_lm_head = true;
+    opts.load_all_layers = false;
+    opts.only_layers = non_mamba_layers;
+
+    cascade::ModelWeights weights;
+    weights.load_safetensors(model_dir, cfg, opts);
+    cascade::CascadeEngine engine;
+    engine.init(weights, /*max_seq_len=*/256, /*max_chunk_tokens=*/64);
+
+    size_t free_b = 0, total_b = 0;
+    CUDA_CHECK(cudaMemGetInfo(&free_b, &total_b));
+    std::printf("[4d] Loaded all %zu non-Mamba layers + emb + lm_head: core=%.2f MiB, VRAM free=%.1f / %.1f MiB\n",
+                non_mamba_layers.size(),
+                static_cast<double>(weights.vram_bytes()) / (1024.0 * 1024.0),
+                static_cast<double>(free_b) / (1024.0 * 1024.0),
+                static_cast<double>(total_b) / (1024.0 * 1024.0));
+
+    // 1. Direct GPU-chained L5 (Attention) -> L6 (MoE), prefill + cached decode1
+    engine.reset_state();
+    for (const std::string& tag : {std::string("prefill"), std::string("decode1")}) {
+        const auto h_in = cascade::read_raw_file<float>(io_dir + "/" + tag + "_layer04_in.bin");
+        const int T = static_cast<int>(h_in.size()) / cfg.hidden_size;
+        cascade::bf16_t *d_a = nullptr, *d_b = nullptr, *d_c = nullptr;
+        CUDA_CHECK(cudaMalloc(&d_a, h_in.size() * sizeof(cascade::bf16_t)));
+        CUDA_CHECK(cudaMalloc(&d_b, h_in.size() * sizeof(cascade::bf16_t)));
+        CUDA_CHECK(cudaMalloc(&d_c, h_in.size() * sizeof(cascade::bf16_t)));
+        upload_f32_as_bf16(h_in, d_a);
+
+        engine.forward_attention_layer(5, d_a, T, d_b);
+        cascade::MoeDebugOut dbg6;
+        engine.forward_moe_layer(6, d_b, T, d_c, &dbg6);
+        CUDA_CHECK(cudaDeviceSynchronize());
+
+        auto h_l5 = download_bf16_as_f32(d_b, h_in.size());
+        auto h_l6 = download_bf16_as_f32(d_c, h_in.size());
+        cascade::write_raw_file(io_dir + "/" + tag + "_chain_l5_out.bin", h_l5.data(), h_l5.size());
+        cascade::write_raw_file(io_dir + "/" + tag + "_chain_l6_out.bin", h_l6.data(), h_l6.size());
+        cascade::write_raw_file(io_dir + "/" + tag + "_chain_l6_topk_indices.bin", dbg6.topk_indices.data(), dbg6.topk_indices.size());
+        CUDA_CHECK(cudaFree(d_a));
+        CUDA_CHECK(cudaFree(d_b));
+        CUDA_CHECK(cudaFree(d_c));
+    }
+
+    // 2. Direct GPU-chained L51 (MoE) -> norm_f -> lm_head, prefill + decode1
+    for (const std::string& tag : {std::string("prefill"), std::string("decode1")}) {
+        const auto h_in = cascade::read_raw_file<float>(io_dir + "/" + tag + "_layer50_in.bin");
+        const int T = static_cast<int>(h_in.size()) / cfg.hidden_size;
+        cascade::bf16_t *d_a = nullptr, *d_b = nullptr, *d_nf = nullptr;
+        float* d_logits = nullptr;
+        CUDA_CHECK(cudaMalloc(&d_a, h_in.size() * sizeof(cascade::bf16_t)));
+        CUDA_CHECK(cudaMalloc(&d_b, h_in.size() * sizeof(cascade::bf16_t)));
+        CUDA_CHECK(cudaMalloc(&d_nf, h_in.size() * sizeof(cascade::bf16_t)));
+        CUDA_CHECK(cudaMalloc(&d_logits, static_cast<size_t>(cfg.vocab_size) * sizeof(float)));
+        upload_f32_as_bf16(h_in, d_a);
+
+        engine.forward_moe_layer(51, d_a, T, d_b);
+        engine.forward_lm_head(d_b, T, /*last_only=*/true, d_nf, d_logits);
+        CUDA_CHECK(cudaDeviceSynchronize());
+
+        auto h_l51 = download_bf16_as_f32(d_b, h_in.size());
+        auto h_nf = download_bf16_as_f32(d_nf, h_in.size());
+        std::vector<float> h_lg(cfg.vocab_size);
+        CUDA_CHECK(cudaMemcpy(h_lg.data(), d_logits, h_lg.size() * sizeof(float), cudaMemcpyDeviceToHost));
+        cascade::write_raw_file(io_dir + "/" + tag + "_chain_l51_out.bin", h_l51.data(), h_l51.size());
+        cascade::write_raw_file(io_dir + "/" + tag + "_chain_norm_f_out.bin", h_nf.data(), h_nf.size());
+        cascade::write_raw_file(io_dir + "/" + tag + "_chain_logits_out.bin", h_lg.data(), h_lg.size());
+        CUDA_CHECK(cudaFree(d_a));
+        CUDA_CHECK(cudaFree(d_b));
+        CUDA_CHECK(cudaFree(d_nf));
+        CUDA_CHECK(cudaFree(d_logits));
+    }
+
+    // 3. Smoke pass through ALL 29 non-Mamba layers in order (Mamba skipped as identity)
+    //    verifying every single Attention and MoE layer runs cleanly with finite outputs.
+    engine.reset_state();
+    const auto ids = cascade::read_raw_file<int32_t>(io_dir + "/prefill_input_ids.bin");
+    const int T = static_cast<int>(ids.size());
+    const size_t h_elems = static_cast<size_t>(T) * cfg.hidden_size;
+    cascade::bf16_t *d_cur = nullptr, *d_nxt = nullptr;
+    float* d_logits = nullptr;
+    CUDA_CHECK(cudaMalloc(&d_cur, h_elems * sizeof(cascade::bf16_t)));
+    CUDA_CHECK(cudaMalloc(&d_nxt, h_elems * sizeof(cascade::bf16_t)));
+    CUDA_CHECK(cudaMalloc(&d_logits, static_cast<size_t>(cfg.vocab_size) * sizeof(float)));
+
+    engine.forward_embeddings(ids.data(), T, d_cur);
+    for (int lidx : non_mamba_layers) {
+        if (cfg.layer_types[lidx] == cascade::LayerType::Attention) {
+            engine.forward_attention_layer(lidx, d_cur, T, d_nxt);
+        } else {
+            engine.forward_moe_layer(lidx, d_cur, T, d_nxt);
+        }
+        std::swap(d_cur, d_nxt);
+    }
+    engine.forward_lm_head(d_cur, T, /*last_only=*/true, nullptr, d_logits);
+    CUDA_CHECK(cudaDeviceSynchronize());
+    std::vector<float> h_smoke(cfg.vocab_size);
+    CUDA_CHECK(cudaMemcpy(h_smoke.data(), d_logits, h_smoke.size() * sizeof(float), cudaMemcpyDeviceToHost));
+    cascade::write_raw_file(io_dir + "/smoke_all29_logits.bin", h_smoke.data(), h_smoke.size());
+    CUDA_CHECK(cudaFree(d_cur));
+    CUDA_CHECK(cudaFree(d_nxt));
+    CUDA_CHECK(cudaFree(d_logits));
+
+    std::printf("[4d] Full non-Mamba stack outputs written to %s\n", io_dir.c_str());
+    return 0;
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -279,12 +399,16 @@ int main(int argc, char** argv) {
         if (argc >= 4 && std::strcmp(argv[1], "--test-moe") == 0) {
             return run_test_moe(argv[2], argv[3]);
         }
+        if (argc >= 4 && std::strcmp(argv[1], "--test-non-mamba") == 0) {
+            return run_test_non_mamba(argv[2], argv[3]);
+        }
         std::printf("cascade_engine (Cascade-Mabel Phase 2 sm_86 correctness skeleton)\n");
         std::printf("Usage:\n");
         std::printf("  %s --self-test-empty\n", argv[0]);
         std::printf("  %s --test-foundation <model_dir> <io_dir> [--all-core]\n", argv[0]);
         std::printf("  %s --test-attention <model_dir> <io_dir>\n", argv[0]);
         std::printf("  %s --test-moe <model_dir> <io_dir>\n", argv[0]);
+        std::printf("  %s --test-non-mamba <model_dir> <io_dir>\n", argv[0]);
         return 0;
     } catch (const std::exception& e) {
         std::fprintf(stderr, "FATAL: %s\n", e.what());

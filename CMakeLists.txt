@@ -13,6 +13,7 @@ set(CMAKE_CUDA_EXTENSIONS OFF)
 set(CMAKE_CUDA_ARCHITECTURES 86 CACHE STRING "Target CUDA architecture (sm_86 only)" FORCE)
 
 find_package(CUDAToolkit REQUIRED)
+find_package(OpenMP REQUIRED)
 
 add_library(cascade_kernels STATIC
     kernels/linear.cu
@@ -65,4 +66,22 @@ add_executable(cascade_engine
 
 target_link_libraries(cascade_engine PRIVATE
     cascade_core
+)
+
+add_executable(cascade_pack
+    tools/pack_c3k.cpp
+    src/json_min.cpp
+    src/model_config.cpp
+)
+
+target_include_directories(cascade_pack PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/src
+)
+
+target_compile_options(cascade_pack PRIVATE
+    -O3 -march=native -Wall -Wextra -Wno-unused-parameter
+)
+
+target_link_libraries(cascade_pack PRIVATE
+    OpenMP::OpenMP_CXX
 )

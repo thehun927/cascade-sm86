@@ -117,7 +117,7 @@ def run_attention(bin_path: Path, model_dir: Path) -> bool:
 
 
 def run_moe(bin_path: Path, model_dir: Path) -> bool:
-    print("=== Step 4c: MoE Layers {1, 6, 51} (FP32 routed-expert accumulation) ===")
+    print("=== Step 4c: MoE Layers {1, 6, 51} (HF-exact BF16 index_add_ routed-expert accumulation) ===")
     frozen = np.load("tests/golden_ref/micro_oracle.npz")
     fixture = np.load("tests/phase2_layer_inputs.npz")
 

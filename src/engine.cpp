@@ -55,7 +55,6 @@ void CascadeEngine::init(const ModelWeights& weights, int max_seq_len, int max_c
     alloc(&d_exp_in_, static_cast<size_t>(max_chunk_tokens_) * H);
     alloc(&d_exp_mid_, static_cast<size_t>(max_chunk_tokens_) * cfg.moe_intermediate_size);
     alloc(&d_exp_out_, static_cast<size_t>(max_chunk_tokens_) * H);
-    alloc(&d_routed_f32_, static_cast<size_t>(max_chunk_tokens_) * H);
     alloc(&d_exp_tok_idx_, static_cast<size_t>(max_chunk_tokens_));
     alloc(&d_exp_tok_w_, static_cast<size_t>(max_chunk_tokens_));
     alloc(&d_shared_mid_, static_cast<size_t>(max_chunk_tokens_) * cfg.moe_shared_expert_intermediate_size);
@@ -95,7 +94,6 @@ void CascadeEngine::release() {
     free_ptr(d_exp_in_);
     free_ptr(d_exp_mid_);
     free_ptr(d_exp_out_);
-    free_ptr(d_routed_f32_);
     free_ptr(d_exp_tok_idx_);
     free_ptr(d_exp_tok_w_);
     free_ptr(d_shared_mid_);
@@ -221,7 +219,7 @@ void CascadeEngine::forward_moe_layer(int layer_idx, const bf16_t* d_x_in, int T
         }
     }
 
-    CUDA_CHECK(cudaMemset(d_routed_f32_, 0, static_cast<size_t>(T) * H * sizeof(float)));
+    CUDA_CHECK(cudaMemset(d_mixer_out_, 0, static_cast<size_t>(T) * H * sizeof(bf16_t)));
     const size_t exp_w_bytes = static_cast<size_t>(I_exp) * H * sizeof(bf16_t);
 
     for (int e = 0; e < E; ++e) {
@@ -237,10 +235,8 @@ void CascadeEngine::forward_moe_layer(int layer_idx, const bf16_t* d_x_in, int T
         kernels::linear_bf16(cublas_, d_exp_in_, d_exp_w_up_, d_exp_mid_, M, I_exp, H);
         kernels::relu2_bf16_inplace(d_exp_mid_, static_cast<int64_t>(M) * I_exp);
         kernels::linear_bf16(cublas_, d_exp_mid_, d_exp_w_down_, d_exp_out_, M, H, I_exp);
-        kernels::moe_scatter_weighted_add_bf16_to_f32(d_exp_out_, d_exp_tok_idx_, d_exp_tok_w_, d_routed_f32_, M, H);
+        kernels::moe_scatter_weighted_add_bf16(d_exp_out_, d_exp_tok_idx_, d_exp_tok_w_, d_mixer_out_, M, H);
     }
-
-    kernels::cast_f32_to_bf16(d_routed_f32_, d_mixer_out_, static_cast<int64_t>(T) * H);
 
     // 4. Shared expert (always active, non-gated relu2, scale 1.0)
     kernels::linear_bf16(cublas_, d_norm_buf_, lw.d_shared_up, d_shared_mid_, T, I_sh, H);

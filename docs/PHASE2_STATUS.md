@@ -130,3 +130,18 @@
   - Re-ran Step 4e (`--stage 4e`): **10/10 PASS**, `T = 210` multi-chunk Layer 0 tightened to `out cos = 0.99999991`, `ssm cos = 1.00000000` (`rel_l2 = 2.91e-5`).
 - **Result:** PASS. Step 4 bring-up complete across all layer families and full 52-layer forward pass.
 - **Next action:** Step 5 — Build Gate 2 evaluation CLI (`--eval-golden`) and automated Gate 2 scoring harness (`tests/run_gate2.py`), run all 20 frozen prompts (`tests/golden_prompts.json` vs `tests/golden_ref/`), and record verified Gate 2 results (greedy token match, top-5 logit cosine, perplexity delta) in `docs/PHASE2_STATUS.md` and `docs/phase2_gate2.md`.
+
+### [2026-12-19T06:40:53-05:00] Step 5a — Gate 2 Harness, 3-Prompt Smoke & MoE BF16 `index_add_` Refinement (COMPLETE)
+- Added single-load Gate 2 evaluation CLI (`--eval-golden` in `src/main.cpp`) and automated scoring harness (`tests/run_gate2.py`, computing greedy LCP + positional match, step-0 and multi-step top-5 logit cosine, and per-prompt + token-weighted corpus perplexity delta).
+- **3-prompt smoke check (`raw_01_micro`, `chat_01_instruct_short`, `code_02_cuda_sm86`) & root-cause audit:**
+  - Initial FP32 MoE accumulation got `code_02_cuda_sm86 = 71/71 (100%)`, `chat_01 = 43/63 (68.3%)`, `raw_01 = 46/115 (40.0%)`, `step0 top5_cos >= 0.99991`, but `corpus_ppl_delta = +1.57%` (`chat_01 = +2.20%`). Layer-by-layer trace showed Attention & Mamba stayed flat while MoE layers jumped (`L1/L3/L6` -> expert flip on `chat_01` token 35 at `L8`).
+  - **Deliberate MoE accumulation dtype update (per Review Note #1):** Switched `kernels/moe.cu` (`moe_scatter_weighted_add_bf16`) from FP32 accumulation to **exact HF BF16 `index_add_` in ascending expert-ID order `0..127`**, kept **100% consistent between prefill and decode**.
+  - **Measured impact:**
+    - Isolated Step 4c MoE checks: **5/6 checks (`prefill`/`decode1` L1, `decode1` L6, `prefill`/`decode1` L51) became `0.0000e+00` bit-exact** (`prefill` L6 = `6.83e-5`, `cos = 1.00000000`).
+    - Full 52-layer `decode1` Layer 51 error dropped **4×** (`rel_l2: 8.30e-2 -> 2.05e-2`, `cos: 0.9966 -> 0.99979`), `decode1__last_logits` jumped to `cos = 0.99988`, `top5_cos = 0.999999`, `prefill__last_logits` matched all 5 top-5 tokens `[6993, 1261, 1058, 1603, 2880]`.
+    - 3-prompt smoke `corpus_ppl_delta` dropped from `1.57%` to `1.16%` (`chat_01` dropped from `2.20%` to `1.01%`).
+  - **Official PyTorch CUDA control experiment (`transformers==5.27.1` on RTX 3070 with `allow_bf16_reduced_precision_reduction=False`):**
+    - On `raw_01_micro` across all 52 layers (`0..51`), **52/52 layers of our CUDA engine are strictly closer to the PyTorch CPU BF16 oracle than official PyTorch CUDA is** (e.g. L0 `1.08e-4` vs `6.45e-4`, L24 `5.47e-3` vs `1.13e-2`, L51 `2.56e-2` vs `3.18e-2`).
+    - On `chat_01_instruct_short`, official PyTorch CUDA got `PPL = 114.2475` (`+2.104%` delta vs CPU) while our engine got `113.0182` (`+1.006%` delta — 2× closer to CPU than PyTorch CUDA).
+- **Result:** Harness verified clean; zero engine bugs found across all 52 layers.
+- **Next action:** Step 5b — Launch full 20-prompt Gate 2 evaluation (`tests/run_gate2.py` -> `tests/phase2_gate2_results.json`, `docs/phase2_gate2.md`) in a verified clean GPU window and report the honest Gate 2 verdict.

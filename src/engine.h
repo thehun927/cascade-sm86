@@ -87,7 +87,6 @@ private:
     bf16_t* d_exp_in_ = nullptr;       // [max_chunk_tokens, 2688]
     bf16_t* d_exp_mid_ = nullptr;      // [max_chunk_tokens, 1856]
     bf16_t* d_exp_out_ = nullptr;      // [max_chunk_tokens, 2688]
-    float* d_routed_f32_ = nullptr;    // [max_chunk_tokens, 2688]
     int32_t* d_exp_tok_idx_ = nullptr; // [max_chunk_tokens]
     float* d_exp_tok_w_ = nullptr;     // [max_chunk_tokens]
     bf16_t* d_shared_mid_ = nullptr;   // [max_chunk_tokens, 3712]

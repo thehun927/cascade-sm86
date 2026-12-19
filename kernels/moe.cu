@@ -86,19 +86,26 @@ __global__ void moe_gather_tokens_bf16_kernel(const bf16_t* __restrict__ src,
     }
 }
 
-// Each tok_indices[m] within a single expert bucket is unique -> race-free FP32 accumulation.
-__global__ void moe_scatter_weighted_add_kernel(const bf16_t* __restrict__ src,
-                                                const int32_t* __restrict__ tok_indices,
-                                                const float* __restrict__ tok_weights,
-                                                float* __restrict__ dst_f32,
-                                                int M, int hidden_size) {
+// Matches HF MmapNemotronHExperts.forward (modeling_nemotron_h.py:809-810):
+//   weighted = bf16(float(src) * w)
+//   dst_bf16[tok] = bf16(float(dst_bf16[tok]) + float(weighted))
+// Called in ascending expert-ID order (0..127), identical in prefill and decode.
+// Each tok_indices[m] within a single expert bucket is unique -> race-free.
+__global__ void moe_scatter_weighted_add_bf16_kernel(const bf16_t* __restrict__ src,
+                                                     const int32_t* __restrict__ tok_indices,
+                                                     const float* __restrict__ tok_weights,
+                                                     bf16_t* __restrict__ dst_bf16,
+                                                     int M, int hidden_size) {
     const int m = blockIdx.y;
     const int d = blockIdx.x * blockDim.x + threadIdx.x;
     if (m < M && d < hidden_size) {
         const int tok = tok_indices[m];
         const float w = tok_weights[m];
         const float val = __bfloat162float(src[static_cast<int64_t>(m) * hidden_size + d]);
-        dst_f32[static_cast<int64_t>(tok) * hidden_size + d] += w * val;
+        const float term_bf16 = __bfloat162float(__float2bfloat16(w * val));
+        const int64_t dst_idx = static_cast<int64_t>(tok) * hidden_size + d;
+        const float cur = __bfloat162float(dst_bf16[dst_idx]);
+        dst_bf16[dst_idx] = __float2bfloat16(cur + term_bf16);
     }
 }
 
@@ -128,11 +135,11 @@ void moe_gather_tokens_bf16(const bf16_t* src, const int32_t* tok_indices, bf16_
     CUDA_CHECK(cudaGetLastError());
 }
 
-void moe_scatter_weighted_add_bf16_to_f32(const bf16_t* src, const int32_t* tok_indices, const float* tok_weights,
-                                          float* dst_f32, int M, int hidden_size) {
+void moe_scatter_weighted_add_bf16(const bf16_t* src, const int32_t* tok_indices, const float* tok_weights,
+                                   bf16_t* dst_bf16, int M, int hidden_size) {
     dim3 block(256);
     dim3 grid((hidden_size + 255) / 256, M);
-    moe_scatter_weighted_add_kernel<<<grid, block>>>(src, tok_indices, tok_weights, dst_f32, M, hidden_size);
+    moe_scatter_weighted_add_bf16_kernel<<<grid, block>>>(src, tok_indices, tok_weights, dst_bf16, M, hidden_size);
     CUDA_CHECK(cudaGetLastError());
 }
 

@@ -1,13 +1,18 @@
 #include "common.h"
 #include "engine.h"
+#include "json_min.h"
 #include "kernels.h"
 #include "model_config.h"
 #include "safetensors_loader.h"
 
+#include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <fstream>
 #include <iostream>
+#include <numeric>
 #include <string>
 #include <vector>
 
@@ -576,6 +581,230 @@ int run_test_full52(const std::string& model_dir, const std::string& io_dir) {
     return 0;
 }
 
+struct TopKRecord {
+    std::vector<int32_t> ids;
+    std::vector<float> vals;
+};
+
+TopKRecord extract_topk(const std::vector<float>& logits, int k) {
+    std::vector<int32_t> order(logits.size());
+    std::iota(order.begin(), order.end(), 0);
+    std::partial_sort(order.begin(), order.begin() + k, order.end(),
+                      [&](int32_t a, int32_t b) { return logits[a] > logits[b]; });
+    TopKRecord rec;
+    rec.ids.resize(k);
+    rec.vals.resize(k);
+    for (int i = 0; i < k; ++i) {
+        rec.ids[i] = order[i];
+        rec.vals[i] = logits[order[i]];
+    }
+    return rec;
+}
+
+// Step 5: Run Gate 2 golden prompt suite in a single model load.
+// Reads tasks JSON (from tests/run_gate2.py) and writes per-prompt JSON results to out_dir.
+int run_eval_golden(const std::string& model_dir, const std::string& tasks_json_path, const std::string& out_dir) {
+    const auto cfg = cascade::load_model_config(model_dir);
+    const auto tasks_doc = cascade::parse_json_file(tasks_json_path);
+    const int max_seq_len = static_cast<int>(tasks_doc.at("max_seq_len").int_val);
+    const int max_chunk = static_cast<int>(tasks_doc.at("max_chunk_tokens").int_val);
+    const auto& eos_arr = tasks_doc.at("eos_token_ids").arr_val;
+    std::vector<int32_t> eos_ids;
+    for (const auto& v : eos_arr) eos_ids.push_back(static_cast<int32_t>(v.int_val));
+    auto is_eos = [&](int32_t tok) {
+        for (int32_t e : eos_ids) if (tok == e) return true;
+        return false;
+    };
+
+    const auto t_load0 = std::chrono::steady_clock::now();
+    cascade::LoadOptions opts;
+    opts.load_embeddings = true;
+    opts.load_lm_head = true;
+    opts.load_all_layers = true;
+
+    cascade::ModelWeights weights;
+    weights.load_safetensors(model_dir, cfg, opts);
+    cascade::CascadeEngine engine;
+    engine.init(weights, max_seq_len, max_chunk);
+    const double load_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_load0).count();
+
+    size_t free_b = 0, total_b = 0;
+    CUDA_CHECK(cudaMemGetInfo(&free_b, &total_b));
+    std::printf("[gate2] Model loaded in %.2fs | core=%.1f MiB state=%.1f MiB ws=%.1f MiB | VRAM free=%.1f / %.1f MiB\n",
+                load_s,
+                static_cast<double>(weights.vram_bytes()) / (1024.0 * 1024.0),
+                static_cast<double>(engine.state().vram_bytes()) / (1024.0 * 1024.0),
+                static_cast<double>(engine.workspace_vram_bytes()) / (1024.0 * 1024.0),
+                static_cast<double>(free_b) / (1024.0 * 1024.0),
+                static_cast<double>(total_b) / (1024.0 * 1024.0));
+    std::fflush(stdout);
+
+    const auto& prompts = tasks_doc.at("prompts").arr_val;
+    const size_t n_prompts = prompts.size();
+
+    for (size_t pi = 0; pi < n_prompts; ++pi) {
+        const auto& p = prompts[pi];
+        const std::string pid = p.at("id").str_val;
+        const int max_new = static_cast<int>(p.at("max_new_tokens").int_val);
+        const bool compute_ppl = p.at("compute_ppl").bool_val;
+        const auto& ids_json = p.at("input_ids").arr_val;
+        std::vector<int32_t> input_ids;
+        input_ids.reserve(ids_json.size());
+        for (const auto& x : ids_json) input_ids.push_back(static_cast<int32_t>(x.int_val));
+
+        // Optional reference top-5 token IDs per step (for exact logit-vector comparison at reference top-5 indices)
+        std::vector<std::vector<int32_t>> ref_step_top5_ids;
+        if (p.has("ref_first_steps_top5_ids")) {
+            for (const auto& step_arr : p.at("ref_first_steps_top5_ids").arr_val) {
+                std::vector<int32_t> sids;
+                for (const auto& tid : step_arr.arr_val) sids.push_back(static_cast<int32_t>(tid.int_val));
+                ref_step_top5_ids.push_back(std::move(sids));
+            }
+        }
+
+        engine.reset_state();
+        std::vector<float> logits;
+        double mean_nll = 0.0;
+
+        const auto t_pf0 = std::chrono::steady_clock::now();
+        engine.forward_tokens(input_ids.data(), static_cast<int>(input_ids.size()),
+                              logits, compute_ppl ? &mean_nll : nullptr, nullptr);
+        const double pf_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_pf0).count();
+
+        TopKRecord prompt_top64 = extract_topk(logits, 64);
+        std::vector<TopKRecord> step_top5;
+        std::vector<std::vector<float>> got_at_ref_top5;
+
+        auto record_step_logits = [&](size_t step_idx, const std::vector<float>& lg) {
+            if (step_idx < 16) {
+                step_top5.push_back(extract_topk(lg, 5));
+            }
+            if (step_idx < ref_step_top5_ids.size()) {
+                std::vector<float> vals;
+                vals.reserve(ref_step_top5_ids[step_idx].size());
+                for (int32_t tid : ref_step_top5_ids[step_idx]) {
+                    vals.push_back(lg[tid]);
+                }
+                got_at_ref_top5.push_back(std::move(vals));
+            }
+        };
+
+        record_step_logits(0, logits);
+        int32_t next_tok = prompt_top64.ids[0];
+        std::vector<int32_t> gen_ids;
+        gen_ids.reserve(max_new);
+        gen_ids.push_back(next_tok);
+
+        std::string stop_reason = "max_new_tokens";
+        int32_t eos_hit = -1;
+        if (is_eos(next_tok)) {
+            stop_reason = "eos";
+            eos_hit = next_tok;
+        }
+
+        const auto t_dec0 = std::chrono::steady_clock::now();
+        int dec_steps = 0;
+        while (static_cast<int>(gen_ids.size()) < max_new && stop_reason != "eos") {
+            engine.forward_tokens(&next_tok, 1, logits, nullptr, nullptr);
+            ++dec_steps;
+            const size_t step_idx = gen_ids.size();
+            record_step_logits(step_idx, logits);
+
+            int32_t best = 0;
+            float best_v = logits[0];
+            for (int v = 1; v < cfg.vocab_size; ++v) {
+                if (logits[v] > best_v) {
+                    best_v = logits[v];
+                    best = v;
+                }
+            }
+            next_tok = best;
+            gen_ids.push_back(next_tok);
+            if (is_eos(next_tok)) {
+                stop_reason = "eos";
+                eos_hit = next_tok;
+                break;
+            }
+        }
+        const double dec_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_dec0).count();
+        const double dec_tps = (dec_steps > 0 && dec_s > 0.0) ? (static_cast<double>(dec_steps) / dec_s) : 0.0;
+
+        // Write per-prompt JSON result
+        const std::string out_path = out_dir + "/" + pid + ".json";
+        std::ofstream ofs(out_path);
+        if (!ofs) throw std::runtime_error("Failed to open output file: " + out_path);
+
+        auto write_i32_arr = [&](const std::vector<int32_t>& a) {
+            ofs << "[";
+            for (size_t i = 0; i < a.size(); ++i) {
+                if (i) ofs << ",";
+                ofs << a[i];
+            }
+            ofs << "]";
+        };
+        auto write_f32_arr = [&](const std::vector<float>& a) {
+            ofs << "[";
+            for (size_t i = 0; i < a.size(); ++i) {
+                if (i) ofs << ",";
+                char buf[32];
+                std::snprintf(buf, sizeof(buf), "%.6f", static_cast<double>(a[i]));
+                ofs << buf;
+            }
+            ofs << "]";
+        };
+
+        ofs << "{\n";
+        ofs << "  \"id\": \"" << pid << "\",\n";
+        ofs << "  \"prompt_tokens\": " << input_ids.size() << ",\n";
+        ofs << "  \"max_new_tokens\": " << max_new << ",\n";
+        ofs << "  \"generated_tokens\": " << gen_ids.size() << ",\n";
+        ofs << "  \"stop_reason\": \"" << stop_reason << "\",\n";
+        if (eos_hit >= 0) ofs << "  \"eos_token_hit\": " << eos_hit << ",\n";
+        else ofs << "  \"eos_token_hit\": null,\n";
+        if (compute_ppl) {
+            char b1[32], b2[32];
+            std::snprintf(b1, sizeof(b1), "%.6f", mean_nll);
+            std::snprintf(b2, sizeof(b2), "%.6f", std::exp(mean_nll));
+            ofs << "  \"prompt_mean_nll\": " << b1 << ",\n";
+            ofs << "  \"prompt_ppl\": " << b2 << ",\n";
+        } else {
+            ofs << "  \"prompt_mean_nll\": null,\n";
+            ofs << "  \"prompt_ppl\": null,\n";
+        }
+        ofs << "  \"prefill_s\": " << pf_s << ",\n";
+        ofs << "  \"decode_s\": " << dec_s << ",\n";
+        ofs << "  \"decode_tok_per_s\": " << dec_tps << ",\n";
+        ofs << "  \"generated_ids\": "; write_i32_arr(gen_ids); ofs << ",\n";
+        ofs << "  \"prompt_last_top64\": {\"token_ids\": "; write_i32_arr(prompt_top64.ids);
+        ofs << ", \"logits\": "; write_f32_arr(prompt_top64.vals); ofs << "},\n";
+        ofs << "  \"first_steps_top5\": [\n";
+        for (size_t i = 0; i < step_top5.size(); ++i) {
+            ofs << "    {\"token_ids\": "; write_i32_arr(step_top5[i].ids);
+            ofs << ", \"logits\": "; write_f32_arr(step_top5[i].vals); ofs << "}";
+            if (i + 1 < step_top5.size()) ofs << ",";
+            ofs << "\n";
+        }
+        ofs << "  ],\n";
+        ofs << "  \"got_logits_at_ref_top5\": [\n";
+        for (size_t i = 0; i < got_at_ref_top5.size(); ++i) {
+            ofs << "    "; write_f32_arr(got_at_ref_top5[i]);
+            if (i + 1 < got_at_ref_top5.size()) ofs << ",";
+            ofs << "\n";
+        }
+        ofs << "  ]\n";
+        ofs << "}\n";
+        ofs.close();
+
+        std::printf("[%02zu/%02zu] %-26s prompt=%4zu gen=%3zu (%-14s) pf=%.2fs dec=%.2fs (%.2f t/s) ppl=%s\n",
+                    pi + 1, n_prompts, pid.c_str(), input_ids.size(), gen_ids.size(), stop_reason.c_str(),
+                    pf_s, dec_s, dec_tps,
+                    compute_ppl ? std::to_string(std::exp(mean_nll)).c_str() : "null");
+        std::fflush(stdout);
+    }
+
+    return 0;
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -602,6 +831,9 @@ int main(int argc, char** argv) {
         if (argc >= 4 && std::strcmp(argv[1], "--test-full52") == 0) {
             return run_test_full52(argv[2], argv[3]);
         }
+        if (argc >= 5 && std::strcmp(argv[1], "--eval-golden") == 0) {
+            return run_eval_golden(argv[2], argv[3], argv[4]);
+        }
         std::printf("cascade_engine (Cascade-Mabel Phase 2 sm_86 correctness skeleton)\n");
         std::printf("Usage:\n");
         std::printf("  %s --self-test-empty\n", argv[0]);
@@ -611,6 +843,7 @@ int main(int argc, char** argv) {
         std::printf("  %s --test-non-mamba <model_dir> <io_dir>\n", argv[0]);
         std::printf("  %s --test-mamba <model_dir> <io_dir>\n", argv[0]);
         std::printf("  %s --test-full52 <model_dir> <io_dir>\n", argv[0]);
+        std::printf("  %s --eval-golden <model_dir> <tasks_json> <out_dir>\n", argv[0]);
         return 0;
     } catch (const std::exception& e) {
         std::fprintf(stderr, "FATAL: %s\n", e.what());

@@ -1,6 +1,7 @@
-# Phase 3 Execution Status — KING-Specific Engine (`sm_86`, IQ4_NL Experts + BF16 Core)
+# Phase 3 Execution Status — KING-Specific Engine (`sm_86`, IQ4_NL Experts + Quantized Non-Mamba Core) — **PHASE 3 COMPLETE (AWAITING ATTILA'S GATE 3 RULING)**
 
 **Branch:** `phase3-king-engine` (branched from `phase2-correctness-skeleton` tip `c92cb32`)
+**Status:** **PHASE 3 COMPLETE** — All Steps 0–6c and the full formal Gate 3 qualification protocol (§4.1–§4.6) are complete and committed; stopped for Mabel's review and Attila's Gate 3 ruling.
 **Model:** `nvidia/Nemotron-Labs-Cascade-3-30B-A3B` (`NemotronHForCausalLM`, 52 layers: 23 Mamba-2 + 23 MoE + 6 NoPE GQA Attention)
 **Target Hardware:** KING — RTX 3070 (`sm_86`, 8 GiB VRAM), Ryzen 7 7800X3D, 61 GiB RAM, PCIe Gen 4 x16, NVMe
 **Frozen Correctness Baseline (Carbon's Camouflage Rule):** `tests/bf16_baseline/` (`manifest.json`, commit `a640d6a`; corpus BF16 PPL `35.070062`, `4,165` TF steps, `4,072` AR tokens). All Phase 3 IQ4/kernel correctness checks compare DIRECTLY against `tests/bf16_baseline/` (never against the CPU oracle).
@@ -8,9 +9,9 @@
 - Decode `>= 1.5x` Phase 1 stock `llama.cpp` baseline at `128k` headline context (`59.22–63.18 tok/s` -> **`88.8–94.8 tok/s`**, stretch `2x` `~118–126 tok/s`; `32k` reference `>= 93.3 tok/s`; report `4k / 32k / 128k / 256k`).
 - Stable over a **30-minute soak**, VRAM `<= 7.5 GiB`, no RAM growth, clean GPU window (`mabel-voice` and `ComfyUI` stopped), plus long-horizon Mamba-2 FP32 SSM drift and KV integrity checks + IQ4 quality parity vs `tests/bf16_baseline/`.
 
-## Active Work Order (Step 6c Finalization + Formal Gate 3 Protocol)
-- **Step 6c Finalization (Attila's ruling, `2026-12-19`):** Make `max_bg_promos_per_tok = 0` (`bg=0`) the default configuration (retaining all async background-promotion machinery disabled by default behind `--max-bg-promos N`), commit Step 6c on `phase3-king-engine`, and record both the `bg=12` checkpoint miss, full `bg={0,4,8,12}` sweep evidence, and final `bg=0` numbers honestly.
-- **Formal Gate 3 Protocol (`docs/phase3_step6_optimization_plan.md` §4):** Run on the finalized `bg=0` build in a clean GPU window — pre-flight checksums, full correctness re-verification vs frozen `tests/bf16_baseline/` (never CPU oracle), `4k / 32k / 128k / 256k` benchmark matrix, single-process 30-minute continuous `128k` soak, long-horizon Mamba-2 FP32 SSM drift + `f16` KV integrity checks, VRAM `<= 7.5 GiB` and no-RAM-growth criteria. Score strictly as written in `docs/TEST_PLAN.md` (`88.8 tok/s` headline at `128k`, `93.3 tok/s` at `32k`) without re-scoping, update status to Phase 3 COMPLETE, commit, and STOP for Mabel's review and Attila's Gate 3 ruling.
+## Active Work Order — COMPLETE (Stopped for Mabel's Review & Attila's Gate 3 Ruling)
+- **Step 6c Finalization (`f232845`):** `max_bg_promos_per_tok = 0` set as default (async promotion machinery retained behind `--max-bg-promos N`), verified, and committed.
+- **Formal Gate 3 Qualification Protocol (`docs/phase3_gate3_report.md`, `bench/phase3_gate3_results.json`, `tests/phase3_gate3_correctness.json`):** Completed in full (`§4.1` pre-flight, `§4.2` correctness vs `tests/bf16_baseline/`, `§4.3` `4k/32k/128k/256k` matrix, `§4.4` single-process 31.6-min continuous `128k` soak, `§4.5` Mamba-2 FP32 SSM drift + `f16` KV integrity & `10/10` passkey retrieval). Scored strictly per `docs/TEST_PLAN.md`: **NOT MET at the `128k` headline throughput bar (`68.70 tok/s` formal matrix / `71.44 tok/s` `344 MiB` window vs `88.8 tok/s` `1.5x` stock / `94.8 tok/s` tuned bar; `32k` `83.23 tok/s` vs `93.3 tok/s`); ALL correctness, Rule 3 bit-exact, VRAM/RAM, 30-min soak, Mamba drift, and KV integrity checks PASS.** Stopped per `AGENTS.md` Rule 6 for Mabel's review and Attila's ruling.
 
 ## Progress Log
 
@@ -186,3 +187,39 @@
     - **Throughput checkpoint MET across all three tiers:** **`4k` `85.99 tok/s`** (`>= 82.5`), **`32k` `81.65 tok/s`** (`>= 74.5`), **`128k` `71.44 tok/s`** (`>= 70.5`, inside Carbon's revised `71–74 tok/s` causal band and `+1.96 tok/s` over Step 6b `69.48 tok/s`).
     - **Sub-bar metric recorded honestly as MISSED:** `128k` hit rate **`60.72%`** vs the `63.5–67.0%` predicted band (`>= 63.0%` floor; `4k` `65.91% >= 65.0%` and `32k` `64.40% >= 58.0%` passed). The sweep proved hit rate and throughput conflict through GDDR6/PCIe bus contention at `128k`, and Attila explicitly accepted `bg=0` on the throughput result.
 - **Next action:** Execute the formal Gate 3 qualification protocol (`docs/phase3_step6_optimization_plan.md` §4) on the finalized `bg=0` build.
+
+### [2026-12-20T01:35:00-05:00] Formal Gate 3 Qualification Protocol (`docs/phase3_step6_optimization_plan.md` §4) — **PHASE 3 COMPLETE (STOPPED FOR MABEL'S REVIEW & ATTILA'S RULING)**
+- **Evidence packet:** `docs/phase3_gate3_report.md`, `bench/phase3_gate3_results.json`, `tests/phase3_gate3_correctness.json`.
+- **Clean GPU window:** `mabel-voice` and `ComfyUI` stopped throughout (`0%` idle GPU util, `kwin_wayland` `69 MiB` only; desktop baseline VRAM `433 MiB`, logged before and after every stage).
+- **§4.1 Pre-Flight Integrity — PASS:**
+  - `./build/cascade_pack --verify models/cascade3_iq4nl_qcore.c3k`: **`6,243 / 6,243` SHA-256 PASS** (`5.94s`); BF16-core `.c3k` v1 and QCore `.c3k` untouched.
+  - `tests/bf16_baseline/manifest.json`: **`20 / 20` SHA-256 PASS**.
+  - Phase 1 prompt bins verified: `prompt_4k.bin` (`3,835`), `prompt_32k.bin` (`32,251`), `prompt_128k.bin` (`130,554`), `prompt_256k.bin` (`261,627`).
+- **§4.2 Full Correctness Directly vs Frozen `tests/bf16_baseline/` (Carbon's Camouflage Rule; CPU oracle NOT used) — PASS (9/9):**
+  - Unit suites: `--test-iq4-gemv` `20/20` PASS, `--test-qcore-gemv` `11/11` PASS, `--test-cpu-iq4 8` `9/9` PASS.
+  - Isolated layer invariance vs Phase 2 BF16 safetensors: **Mamba-2 `10/10` BIT-EXACT (`0.00e+00`, Rule 3)**; **Embeddings & `norm_f` BIT-EXACT**; **MoE Router `6/6` BIT-EXACT**; `lm_head` Q8_0 `cos >= 0.999983`; Attention IQ4_NL `12/12` `out_cos_min = 0.993721`, `0` NaN.
+  - Full 20-prompt / `4,165`-step TF + 18-prompt (`1,727` shift tok) PPL on finalized `bg=0` streaming/graphed build:
+    - Non-finite logits: **`0 / 545,914,880`**.
+    - TF next-token match vs `bf16_argmax_ids`: **`3,970 / 4,165` (`95.32%`)** (`>= 95.0%` PASS; `+2` tokens over Step 5's `95.27%`).
+    - 4,165-step TF top-5 cosine: **`mean = 0.999240`**, **`p01 = 0.994536`** (`>= 0.9990 / 0.9940` PASS); Step-0 top-5 / top-64: **`0.999570 / 0.998589`** (`>= 0.9995 / 0.9985` PASS).
+    - Corpus PPL vs frozen BF16 (`35.070062`): **`35.166029` (`+0.2736%`)** (`<= 1.0%` PASS, bit-identical to Step 5).
+- **§4.3 Multi-Tier Throughput Matrix (`4k / 32k / 128k / 256k`, `--gen 256`, finalized `bg=0`, 3-rep medians at `4k/32k/128k`):**
+  - **`4k`** (`774` slots, `chunk=1024`): **`83.66 tok/s`** (`[83.63..83.67]`, `11.95 ms`, `63.22%` hit, `gpu_only 55.18`, peak VRAM `7,542 MiB`) — **`1.22x`** Phase 1 (`68.58`); `344 MiB` desktop window (`791` slots): **`85.99 tok/s` (`1.25x`)**.
+  - **`32k`** (`743` slots, `chunk=1024`): **`83.23 tok/s`** (`[83.10..83.30]`, `12.02 ms`, `65.86%` hit, `gpu_only 48.69`, peak VRAM `7,544 MiB`) — **`1.34x`** Phase 1 (`62.19`, vs `1.5x` `93.3` bar).
+  - **`128k` (Headline)** (`635` slots, `chunk=1024`): **`68.70 tok/s`** (`[68.69..68.83]`, `14.56 ms`, `56.00%` hit, `gpu_only 48.65`, peak VRAM `7,550 MiB`) — **`1.16x`** stock (`59.22`) / **`1.09x`** tuned (`63.18`); `344 MiB` desktop window (`652` slots): **`71.44 tok/s` (`1.21x` stock / `1.13x` tuned)** vs `1.5x` Gate 3 bar **`88.8 / 94.8 tok/s`**.
+  - **`256k`** (`505` slots, `chunk=512`): **`60.06 tok/s`** (`16.65 ms`, `54.32%` hit, `attn=4.279 ms`, peak VRAM `7,547 MiB`, `7,554 MiB` profiled) — **`1.15x`** Phase 1 (`52.18`).
+- **§4.4 Single-Process 30-Minute Continuous `128k` Soak (`--soak --ctx 131072`) — PASS (all 4 criteria):**
+  - Duration **`1,897.4s` (`31.6 min`)**, `14` continuous mixed episodes (`8k / 16k / 32k / 124k->128,095`, live LRFU preserved via `reset_state(false)`), `49,138` decode tokens, `377` telemetry samples (`5s` cadence).
+  - Faults / non-finite: **`0` faults**, **`0 / 6,442,450,944` non-finite logits**.
+  - VRAM: peak **`7,554 MiB <= 7,680 MiB`** (`7.50 GiB`, `0` spikes), post-warmup growth `[2m, end]` **`+0 MiB`**.
+  - Host RAM: `VmRSS` delta `[2m, end]` **`+12.67 MiB <= +16.0 MiB`**, OLS slope **`+0.3790 MiB/min <= +0.50 MiB/min`**.
+  - Sustained speed: **`99.71%`** retention (`79.50 -> 79.27 tok/s` rolling 30s median `[1m, 6m]` vs final 5m, `>= 97.0%`; per-depth retention `99.88%` @ `8k`, `99.72%` @ `16k`, `99.84%` @ `124k->128k`).
+- **§4.5 Mamba-2 FP32 SSM Drift & `f16` KV Integrity — PASS:**
+  - **SSM Drift M1 (`4,096` tok):** `0` NaN/Inf; isolated 23-layer Mamba-2 recurrence **`min_cos = 0.9999999992`** (`rel_l2` median `5.21e-6`, max `4.00e-5`); full-52L E2E `L00` **`cos = 1.0000000000`, `rel_l2 = 2.294e-6`** (also caught & fixed a legacy-stream `cudaMemset` vs `cudaStreamNonBlocking` sync hazard in `src/runtime_state.cpp`).
+  - **SSM Drift M2 (`16k..128k+4096` & `256k+1024`):** `0` NaN/Inf across all 15 snapshots (`~181M` FP32 state elements), `global_max_abs = 5,805.16 < 1.0e4`, steady-state norm ratios **`[0.7690, 1.3855]`** at `128k+4096` and **`[0.8113, 1.0570]`** at `256k+1024` (strictly inside `[0.50, 2.00]`).
+  - **KV Integrity K1 (`128k` & `256k`, `0x7BFF` canary + `512` graphed decode steps):** **`valid_nf=0`, `canary_bad=0`, `boundary_mm=0`, `recompute_mm=0`** (`0.00e+00` bit-exact across all `6L x 2H x 128D` through `262,138` positions).
+  - **KV Integrity K2 (multi-split 6-char passkey retrieval across `32k / 128k / 256k`):** **`10 / 10` exact greedy matches** (`K7M9Q2`, `R4X8T5`, `V2N6W9`, `P8D3J7`, `H5B9C4`, `Z3L7F2`, `M6G4Y8`, `T9W2K5`, `N4Q8R6`, `D7J3X9`, each followed directly by EOS `<|im_end|>`).
+- **Strict Gate 3 Ruling Escalation (`AGENTS.md` Rule 6):**
+  - **Headline Gate 3 throughput bar (`>= 1.5x` Phase 1 at `128k` = `88.8 tok/s` stock / `94.8 tok/s` tuned; `32k` `>= 93.3 tok/s`) is NOT MET** (`68.70 tok/s` formal matrix / `71.44 tok/s` `344 MiB` window at `128k`, `83.23 tok/s` at `32k`) due to KING's physical GDDR6 (`370 GB/s`) + single-CCD FCLK/DDR5 (`61.3 GB/s`) roofline under BF16 Mamba-2 (Rule 3), `f16` KV, and `4.5 bpw` `IQ4_NL` routed experts.
+  - **All other Gate 3 protocol checks (correctness vs `bf16_baseline`, Rule 3 bit-exactness, `<= 7.5 GiB` VRAM, no RAM growth, 30-min soak, Mamba drift, KV canary/readback, `10/10` passkey retrieval through `256k`) PASS cleanly.**
+- **Status:** **PHASE 3 COMPLETE — STOPPING HERE FOR MABEL'S REVIEW AND ATTILA'S GATE 3 RULING.**

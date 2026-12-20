@@ -47,6 +47,27 @@ static constexpr int8_t kIq4NlValues[16] = {
 // Canonical 32-wide Q8_0 symmetric block quantization (identical to GGML Q8_0, SoA layout).
 static constexpr int kQ80BlockSize = 32;
 
+// Tinker Lever 1c: 32-wide Lloyd-Max non-linear 3-bit (Q3_NL, 3.50 bpw) and 2-bit (Q2_NL, 2.50 bpw) LUTs
+static constexpr int8_t kQ3NlValues[16] = {
+    -127, -77, -42, -14, 14, 42, 77, 127, 0, 0, 0, 0, 0, 0, 0, 0
+};
+static constexpr int8_t kQ2NlValues[16] = {
+    -127, -38, 38, 127, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0
+};
+
+inline constexpr size_t q3_nl_qs_bytes(int N, int K) {
+    return static_cast<size_t>(N) * static_cast<size_t>(K / 32) * 12ULL;
+}
+inline constexpr size_t q3_nl_matrix_bytes(int N, int K) {
+    return q3_nl_qs_bytes(N, K) + static_cast<size_t>(N) * static_cast<size_t>(K / 32) * 2ULL;
+}
+inline constexpr size_t q2_nl_qs_bytes(int N, int K) {
+    return static_cast<size_t>(N) * static_cast<size_t>(K / 32) * 8ULL;
+}
+inline constexpr size_t q2_nl_matrix_bytes(int N, int K) {
+    return q2_nl_qs_bytes(N, K) + static_cast<size_t>(N) * static_cast<size_t>(K / 32) * 2ULL;
+}
+
 inline constexpr size_t iq4_nl_qs_bytes(int N, int K) {
     return static_cast<size_t>(N) * static_cast<size_t>(K / kIq4NlBlockSize) * 16ULL;
 }
@@ -362,6 +383,99 @@ inline void dequantize_matrix_q8_0_soa32(const int8_t* qs_src, const uint16_t* s
             for (int j = 0; j < 32; ++j) {
                 out[j] = d * static_cast<float>(q[j]);
             }
+        }
+    }
+}
+
+// Quantizes a 32-element float block into Q3_NL (3.50 bpw: 8B lo2 + 4B hi1 + 2B fp16 scale)
+// or Q2_NL (2.50 bpw: 8B lo2 + 2B fp16 scale) with 2-step least-squares optimal scale fitting.
+inline void quantize_block_qnl(const float xb[32], int bits, uint8_t* qs_out, uint16_t& d_f16) {
+    const int n_lvl = (bits == 3) ? 8 : 4;
+    const int8_t* lut = (bits == 3) ? kQ3NlValues : kQ2NlValues;
+    float sum_sq = 0.0f, amax = 0.0f;
+    for (int j = 0; j < 32; ++j) {
+        sum_sq += xb[j] * xb[j];
+        const float ax = std::fabs(xb[j]);
+        if (ax > amax) amax = ax;
+    }
+    if (amax == 0.0f) {
+        d_f16 = 0;
+        std::memset(qs_out, 0, (bits == 3) ? 12 : 8);
+        return;
+    }
+    const float rms = std::sqrt(sum_sq / 32.0f);
+    float d = std::max(amax / 160.0f, (rms * 1.45f) / 127.0f);
+    uint8_t idx[32];
+    for (int it = 0; it < 2; ++it) {
+        const float inv_d = 1.0f / std::max(d, 1e-12f);
+        float num = 0.0f, den = 0.0f;
+        for (int j = 0; j < 32; ++j) {
+            const float v = xb[j] * inv_d;
+            int best = 0;
+            float best_err = std::fabs(v - static_cast<float>(lut[0]));
+            for (int l = 1; l < n_lvl; ++l) {
+                const float err = std::fabs(v - static_cast<float>(lut[l]));
+                if (err < best_err) { best_err = err; best = l; }
+            }
+            idx[j] = static_cast<uint8_t>(best);
+            const float qv = static_cast<float>(lut[best]);
+            num += xb[j] * qv;
+            den += qv * qv;
+        }
+        if (den > 0.0f && num > 0.0f) d = num / den;
+    }
+    d_f16 = f32_to_f16_bits(d);
+    const float d_eff = f16_bits_to_f32(d_f16);
+    if (d_eff <= 0.0f) {
+        std::memset(qs_out, 0, (bits == 3) ? 12 : 8);
+        return;
+    }
+    const float inv_d = 1.0f / d_eff;
+    for (int j = 0; j < 32; ++j) {
+        const float v = xb[j] * inv_d;
+        int best = 0;
+        float best_err = std::fabs(v - static_cast<float>(lut[0]));
+        for (int l = 1; l < n_lvl; ++l) {
+            const float err = std::fabs(v - static_cast<float>(lut[l]));
+            if (err < best_err) { best_err = err; best = l; }
+        }
+        idx[j] = static_cast<uint8_t>(best);
+    }
+    for (int i = 0; i < 8; ++i) {
+        qs_out[i] = static_cast<uint8_t>(
+            (idx[i] & 3u) |
+            ((idx[i + 8] & 3u) << 2) |
+            ((idx[i + 16] & 3u) << 4) |
+            ((idx[i + 24] & 3u) << 6));
+    }
+    if (bits == 3) {
+        uint32_t hi32 = 0;
+        for (int j = 0; j < 32; ++j) {
+            if (idx[j] & 4u) hi32 |= (1u << j);
+        }
+        std::memcpy(qs_out + 8, &hi32, 4);
+    }
+}
+
+inline void requantize_iq4_matrix_to_qnl(const uint8_t* iq4_qs, const uint16_t* iq4_sc,
+                                         int N, int K, int bits,
+                                         uint8_t* dst_qs, uint16_t* dst_sc) {
+    const int nb = K / 32;
+    const size_t blk_qs_bytes = (bits == 3) ? 12ULL : 8ULL;
+    float xb[32];
+    for (int row = 0; row < N; ++row) {
+        const uint8_t* sq = iq4_qs + static_cast<size_t>(row) * nb * 16ULL;
+        const uint16_t* ss = iq4_sc + static_cast<size_t>(row) * nb;
+        uint8_t* dq = dst_qs + static_cast<size_t>(row) * nb * blk_qs_bytes;
+        uint16_t* ds = dst_sc + static_cast<size_t>(row) * nb;
+        for (int b = 0; b < nb; ++b) {
+            const float d = f16_bits_to_f32(ss[b]);
+            const uint8_t* q = sq + static_cast<size_t>(b) * 16ULL;
+            for (int j = 0; j < 16; ++j) {
+                xb[j] = d * static_cast<float>(kIq4NlValues[q[j] & 0x0Fu]);
+                xb[j + 16] = d * static_cast<float>(kIq4NlValues[q[j] >> 4]);
+            }
+            quantize_block_qnl(xb, bits, dq + static_cast<size_t>(b) * blk_qs_bytes, ds[b]);
         }
     }
 }

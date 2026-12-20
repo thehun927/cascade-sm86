@@ -83,6 +83,110 @@ inline void iq4_nl_dot_2rows_avx512(const float* __restrict__ x_f32,
     out0 = _mm512_reduce_add_ps(acc0);
     out1 = _mm512_reduce_add_ps(acc1);
 }
+
+// Tinker Lever 1c: AVX-512 2-row Q3_NL_SOA32 (3.50 bpw: 8B lo2 + 4B hi1 + 2B fp16 scale = 14 B/32)
+inline void q3_nl_dot_2rows_avx512(const float* __restrict__ x_f32,
+                                   const uint8_t* __restrict__ qs0, const uint16_t* __restrict__ sc0,
+                                   const uint8_t* __restrict__ qs1, const uint16_t* __restrict__ sc1,
+                                   int nb, float& out0, float& out1) {
+    const __m128i lut = _mm_loadu_si128(reinterpret_cast<const __m128i*>(kQ3NlValues));
+    const __m128i mask03 = _mm_set1_epi8(0x03);
+
+    __m512 acc0 = _mm512_setzero_ps();
+    __m512 acc1 = _mm512_setzero_ps();
+    alignas(32) float d0_arr[8];
+    alignas(32) float d1_arr[8];
+
+    auto decode_q3_block = [&](const uint8_t* qptr, __m512& w_lo, __m512& w_hi) {
+        const __m128i raw8 = _mm_loadl_epi64(reinterpret_cast<const __m128i*>(qptr));
+        const __m128i b0 = _mm_and_si128(raw8, mask03);
+        const __m128i b1 = _mm_and_si128(_mm_srli_epi16(raw8, 2), mask03);
+        const __m128i b2 = _mm_and_si128(_mm_srli_epi16(raw8, 4), mask03);
+        const __m128i b3 = _mm_and_si128(_mm_srli_epi16(raw8, 6), mask03);
+        const __m128i lo2_0 = _mm_unpacklo_epi64(b0, b1);
+        const __m128i lo2_1 = _mm_unpacklo_epi64(b2, b3);
+        uint32_t hi32 = 0;
+        std::memcpy(&hi32, qptr + 8, 4);
+        const __m128i hi_0 = _mm_maskz_set1_epi8(static_cast<__mmask16>(hi32 & 0xFFFFu), 4);
+        const __m128i hi_1 = _mm_maskz_set1_epi8(static_cast<__mmask16>(hi32 >> 16), 4);
+        w_lo = _mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(_mm_shuffle_epi8(lut, _mm_or_si128(lo2_0, hi_0))));
+        w_hi = _mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(_mm_shuffle_epi8(lut, _mm_or_si128(lo2_1, hi_1))));
+    };
+
+    for (int b0 = 0; b0 < nb; b0 += 8) {
+        const int rem = std::min(8, nb - b0);
+        if (rem == 8) {
+            _mm256_store_ps(d0_arr, _mm256_cvtph_ps(_mm_loadu_si128(reinterpret_cast<const __m128i*>(sc0 + b0))));
+            _mm256_store_ps(d1_arr, _mm256_cvtph_ps(_mm_loadu_si128(reinterpret_cast<const __m128i*>(sc1 + b0))));
+        } else {
+            for (int k = 0; k < rem; ++k) {
+                d0_arr[k] = _cvtsh_ss(sc0[b0 + k]);
+                d1_arr[k] = _cvtsh_ss(sc1[b0 + k]);
+            }
+        }
+        for (int k = 0; k < rem; ++k) {
+            const int b = b0 + k;
+            const __m512 x_lo = _mm512_loadu_ps(x_f32 + b * 32);
+            const __m512 x_hi = _mm512_loadu_ps(x_f32 + b * 32 + 16);
+            __m512 w_lo, w_hi;
+            decode_q3_block(qs0 + b * 12, w_lo, w_hi);
+            acc0 = _mm512_fmadd_ps(_mm512_set1_ps(d0_arr[k]), _mm512_fmadd_ps(w_hi, x_hi, _mm512_mul_ps(w_lo, x_lo)), acc0);
+            decode_q3_block(qs1 + b * 12, w_lo, w_hi);
+            acc1 = _mm512_fmadd_ps(_mm512_set1_ps(d1_arr[k]), _mm512_fmadd_ps(w_hi, x_hi, _mm512_mul_ps(w_lo, x_lo)), acc1);
+        }
+    }
+    out0 = _mm512_reduce_add_ps(acc0);
+    out1 = _mm512_reduce_add_ps(acc1);
+}
+
+// Tinker Lever 1c: AVX-512 2-row Q2_NL_SOA32 (2.50 bpw: 8B lo2 + 2B fp16 scale = 10 B/32)
+inline void q2_nl_dot_2rows_avx512(const float* __restrict__ x_f32,
+                                   const uint8_t* __restrict__ qs0, const uint16_t* __restrict__ sc0,
+                                   const uint8_t* __restrict__ qs1, const uint16_t* __restrict__ sc1,
+                                   int nb, float& out0, float& out1) {
+    const __m128i lut = _mm_loadu_si128(reinterpret_cast<const __m128i*>(kQ2NlValues));
+    const __m128i mask03 = _mm_set1_epi8(0x03);
+
+    __m512 acc0 = _mm512_setzero_ps();
+    __m512 acc1 = _mm512_setzero_ps();
+    alignas(32) float d0_arr[8];
+    alignas(32) float d1_arr[8];
+
+    auto decode_q2_block = [&](const uint8_t* qptr, __m512& w_lo, __m512& w_hi) {
+        const __m128i raw8 = _mm_loadl_epi64(reinterpret_cast<const __m128i*>(qptr));
+        const __m128i b0 = _mm_and_si128(raw8, mask03);
+        const __m128i b1 = _mm_and_si128(_mm_srli_epi16(raw8, 2), mask03);
+        const __m128i b2 = _mm_and_si128(_mm_srli_epi16(raw8, 4), mask03);
+        const __m128i b3 = _mm_and_si128(_mm_srli_epi16(raw8, 6), mask03);
+        w_lo = _mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(_mm_shuffle_epi8(lut, _mm_unpacklo_epi64(b0, b1))));
+        w_hi = _mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(_mm_shuffle_epi8(lut, _mm_unpacklo_epi64(b2, b3))));
+    };
+
+    for (int b0 = 0; b0 < nb; b0 += 8) {
+        const int rem = std::min(8, nb - b0);
+        if (rem == 8) {
+            _mm256_store_ps(d0_arr, _mm256_cvtph_ps(_mm_loadu_si128(reinterpret_cast<const __m128i*>(sc0 + b0))));
+            _mm256_store_ps(d1_arr, _mm256_cvtph_ps(_mm_loadu_si128(reinterpret_cast<const __m128i*>(sc1 + b0))));
+        } else {
+            for (int k = 0; k < rem; ++k) {
+                d0_arr[k] = _cvtsh_ss(sc0[b0 + k]);
+                d1_arr[k] = _cvtsh_ss(sc1[b0 + k]);
+            }
+        }
+        for (int k = 0; k < rem; ++k) {
+            const int b = b0 + k;
+            const __m512 x_lo = _mm512_loadu_ps(x_f32 + b * 32);
+            const __m512 x_hi = _mm512_loadu_ps(x_f32 + b * 32 + 16);
+            __m512 w_lo, w_hi;
+            decode_q2_block(qs0 + b * 8, w_lo, w_hi);
+            acc0 = _mm512_fmadd_ps(_mm512_set1_ps(d0_arr[k]), _mm512_fmadd_ps(w_hi, x_hi, _mm512_mul_ps(w_lo, x_lo)), acc0);
+            decode_q2_block(qs1 + b * 8, w_lo, w_hi);
+            acc1 = _mm512_fmadd_ps(_mm512_set1_ps(d1_arr[k]), _mm512_fmadd_ps(w_hi, x_hi, _mm512_mul_ps(w_lo, x_lo)), acc1);
+        }
+    }
+    out0 = _mm512_reduce_add_ps(acc0);
+    out1 = _mm512_reduce_add_ps(acc1);
+}
 #else
 inline float iq4_nl_dot_1row_avx512(const float* __restrict__ x_f32,
                                     const uint8_t* __restrict__ qs, const uint16_t* __restrict__ sc,
@@ -117,9 +221,11 @@ CpuIq4WorkerPool::~CpuIq4WorkerPool() {
 }
 
 void CpuIq4WorkerPool::init(int num_threads, int hidden_size, int moe_intermediate_size,
-                            size_t up_qs_bytes, size_t up_bytes, size_t dn_qs_bytes) {
+                            size_t up_qs_bytes, size_t up_bytes, size_t dn_qs_bytes,
+                            int quant_bits) {
     shutdown();
     num_threads_ = std::max(1, num_threads);
+    quant_bits_ = quant_bits;
     H_ = hidden_size;
     I_exp_ = moe_intermediate_size;
     nb_up_ = H_ / kIq4NlBlockSize;
@@ -251,7 +357,23 @@ void CpuIq4WorkerPool::run_phase_work() {
     constexpr int chunk_dn = 32;
     const int total_up = n_t * I_exp_;
     const float* x_ptr = x_f32_.data();
-    const size_t up_row_qs = static_cast<size_t>(nb_up_) * 16ULL;
+    const size_t blk_qs_b = (quant_bits_ == 3) ? 12ULL : ((quant_bits_ == 2) ? 8ULL : 16ULL);
+    const size_t up_row_qs = static_cast<size_t>(nb_up_) * blk_qs_b;
+
+    auto dot2 = [&](const float* x, const uint8_t* q0, const uint16_t* s0,
+                    const uint8_t* q1, const uint16_t* s1, int nb, float& v0, float& v1) {
+#if defined(__AVX512F__) && defined(__AVX512BW__) && defined(__F16C__)
+        if (quant_bits_ == 3) {
+            q3_nl_dot_2rows_avx512(x, q0, s0, q1, s1, nb, v0, v1);
+            return;
+        }
+        if (quant_bits_ == 2) {
+            q2_nl_dot_2rows_avx512(x, q0, s0, q1, s1, nb, v0, v1);
+            return;
+        }
+#endif
+        iq4_nl_dot_2rows_avx512(x, q0, s0, q1, s1, nb, v0, v1);
+    };
 
     // Phase 1: dynamic chunk stealing across up_proj + fused exact BF16 relu2
     while (true) {
@@ -266,11 +388,10 @@ void CpuIq4WorkerPool::run_phase_work() {
 
         for (int row = r0; row < r0 + chunk_up; row += 2) {
             float v0, v1;
-            iq4_nl_dot_2rows_avx512(
-                x_ptr,
-                qs_base + static_cast<size_t>(row) * up_row_qs, sc_base + static_cast<size_t>(row) * nb_up_,
-                qs_base + static_cast<size_t>(row + 1) * up_row_qs, sc_base + static_cast<size_t>(row + 1) * nb_up_,
-                nb_up_, v0, v1);
+            dot2(x_ptr,
+                 qs_base + static_cast<size_t>(row) * up_row_qs, sc_base + static_cast<size_t>(row) * nb_up_,
+                 qs_base + static_cast<size_t>(row + 1) * up_row_qs, sc_base + static_cast<size_t>(row + 1) * nb_up_,
+                 nb_up_, v0, v1);
             const float b0 = round_f32_to_bf16_f32(v0);
             const float b1 = round_f32_to_bf16_f32(v1);
             mid_dst[row + 0] = round_f32_to_bf16_f32(b0 > 0.0f ? (b0 * b0) : 0.0f);
@@ -285,7 +406,7 @@ void CpuIq4WorkerPool::run_phase_work() {
 
     // Phase 2: dynamic chunk stealing across down_proj -> BF16
     const int total_dn = n_t * H_;
-    const size_t dn_row_qs = static_cast<size_t>(nb_dn_) * 16ULL;
+    const size_t dn_row_qs = static_cast<size_t>(nb_dn_) * blk_qs_b;
 
     while (true) {
         const int idx = next_dn_row_.fetch_add(chunk_dn, std::memory_order_relaxed);
@@ -300,11 +421,10 @@ void CpuIq4WorkerPool::run_phase_work() {
 
         for (int row = r0; row < r0 + chunk_dn; row += 2) {
             float v0, v1;
-            iq4_nl_dot_2rows_avx512(
-                mid_src,
-                qs_base + static_cast<size_t>(row) * dn_row_qs, sc_base + static_cast<size_t>(row) * nb_dn_,
-                qs_base + static_cast<size_t>(row + 1) * dn_row_qs, sc_base + static_cast<size_t>(row + 1) * nb_dn_,
-                nb_dn_, v0, v1);
+            dot2(mid_src,
+                 qs_base + static_cast<size_t>(row) * dn_row_qs, sc_base + static_cast<size_t>(row) * nb_dn_,
+                 qs_base + static_cast<size_t>(row + 1) * dn_row_qs, sc_base + static_cast<size_t>(row + 1) * nb_dn_,
+                 nb_dn_, v0, v1);
             out_dst[row + 0] = f32_to_bf16_rne(v0);
             out_dst[row + 1] = f32_to_bf16_rne(v1);
         }

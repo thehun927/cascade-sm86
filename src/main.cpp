@@ -820,7 +820,9 @@ int run_eval_golden(const std::string& model_dir, const std::string& tasks_json_
 // Teacher-forced evaluation + optional prompt NLL/PPL (used in Phase 2 diagnostics and Phase 3 Step 2/3/4 vs bf16_baseline).
 // Feeds input_ids on s=0 and feed_ids[s-1] on s>=1, scoring argmax against target_ids[s] (defaults to feed_ids[s]).
 int run_eval_teacher_forced(const std::string& model_dir, const std::string& tasks_json_path, const std::string& out_dir,
-                            const cascade::EngineOptions& eopts = {}, bool pin_experts = false, bool pin_emb = false) {
+                            const cascade::EngineOptions& eopts = {}, bool pin_experts = false, bool pin_emb = false,
+                            bool tinker_mamba_q8 = false, int tinker_cpu_shadow_bits = 0,
+                            const std::string& tinker_dump_dir = "") {
     const auto tasks_doc = cascade::parse_json_file(tasks_json_path);
     const int max_seq_len = static_cast<int>(tasks_doc.at("max_seq_len").int_val);
     const int max_chunk = static_cast<int>(tasks_doc.at("max_chunk_tokens").int_val);
@@ -832,11 +834,15 @@ int run_eval_teacher_forced(const std::string& model_dir, const std::string& tas
     opts.load_all_layers = true;
     opts.pin_experts_host = pin_experts;
     opts.pin_embeddings_host = pin_emb;
+    opts.tinker_mamba_q8 = tinker_mamba_q8;
+    opts.tinker_cpu_shadow_bits = tinker_cpu_shadow_bits;
 
     cascade::ModelWeights weights;
     const auto cfg = load_model_auto(model_dir, weights, opts);
+    cascade::EngineOptions eopts_use = eopts;
+    if (!tinker_dump_dir.empty()) eopts_use.tinker_dump_routing = true;
     cascade::CascadeEngine engine;
-    engine.init(weights, max_seq_len, max_chunk, eopts);
+    engine.init(weights, max_seq_len, max_chunk, eopts_use);
     const double load_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_load0).count();
 
     size_t free_b = 0, total_b = 0;
@@ -901,6 +907,7 @@ int run_eval_teacher_forced(const std::string& model_dir, const std::string& tas
         cand_argmax_ids.reserve(target_ids.size());
 
         engine.reset_state();
+        if (!tinker_dump_dir.empty()) engine.reset_tinker_routing();
         std::vector<float> logits;
         double mean_nll = 0.0;
         double prefill_s = 0.0;
@@ -1043,6 +1050,24 @@ int run_eval_teacher_forced(const std::string& model_dir, const std::string& tas
         }
         ofs << "}\n";
         ofs.close();
+
+        if (!tinker_dump_dir.empty()) {
+            const auto& pfc = engine.tinker_pf_counts();
+            const auto& dec = engine.tinker_dec_counts();
+            const auto& tw = engine.tinker_top6_weights();
+            {
+                std::ofstream f(tinker_dump_dir + "/" + pid + "_pf_counts.bin", std::ios::binary);
+                f.write(reinterpret_cast<const char*>(pfc.data()), static_cast<std::streamsize>(pfc.size() * sizeof(uint64_t)));
+            }
+            {
+                std::ofstream f(tinker_dump_dir + "/" + pid + "_dec_counts.bin", std::ios::binary);
+                f.write(reinterpret_cast<const char*>(dec.data()), static_cast<std::streamsize>(dec.size() * sizeof(uint64_t)));
+            }
+            {
+                std::ofstream f(tinker_dump_dir + "/" + pid + "_top6_weights.bin", std::ios::binary);
+                f.write(reinterpret_cast<const char*>(tw.data()), static_cast<std::streamsize>(tw.size() * sizeof(float)));
+            }
+        }
 
         std::printf("[%02zu/%02zu] %-26s TF=%3d/%3zu (%6.2f%%) mm=%2zu nan=%lld ppl=%s pf=%.2fs dec=%.2fs (%.2f t/s)\n",
                     pi + 1, n_prompts, pid.c_str(), matches, target_ids.size(),
@@ -1500,6 +1525,85 @@ int run_test_cpu_iq4(const std::string& c3k_path, int cpu_threads) {
     return all_pass ? 0 : 1;
 }
 
+// Tinker Lever 1c: Pure CPU-only accuracy & cold-DDR5 bandwidth verification for Q3_NL (3.50 bpw) & Q2_NL (2.50 bpw)
+int run_test_cpu_shadow(const std::string& c3k_path, int bits, int cpu_threads) {
+    cascade::LoadOptions opts;
+    opts.load_embeddings = false;
+    opts.load_lm_head = false;
+    opts.load_all_layers = true;
+    opts.pin_experts_host = false;
+    opts.tinker_cpu_shadow_bits = bits;
+
+    const auto t_l0 = std::chrono::steady_clock::now();
+    cascade::ModelWeights weights;
+    const auto cfg = load_model_auto(c3k_path, weights, opts, /*verify_c3k_core=*/false);
+    const double load_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_l0).count();
+    const int H = cfg.hidden_size;
+    const int I_exp = cfg.moe_intermediate_size;
+    std::printf("[cpu-shadow bits=%d] Built 2944 host shadow experts in %.2fs | stride=%zu B (%.3f MB/exp, %.2f GiB total)\n",
+                bits, load_s, weights.shadow_stride_bytes(),
+                static_cast<double>(weights.shadow_stride_bytes()) / 1e6,
+                static_cast<double>(weights.shadow_stride_bytes()) * 2944.0 / (1024.0 * 1024.0 * 1024.0));
+
+    cascade::CpuIq4WorkerPool pool_iq4, pool_sh;
+    pool_iq4.init(cpu_threads, H, I_exp, weights.expert_up_qs_bytes(), weights.expert_up_bytes(), weights.expert_dn_qs_bytes(), 4);
+    pool_sh.init(cpu_threads, H, I_exp, weights.shadow_up_qs_bytes(), weights.shadow_up_bytes(), weights.shadow_dn_qs_bytes(), bits);
+
+    std::vector<uint16_t> h_x_bf16(H);
+    uint32_t s = 123456789u;
+    for (int i = 0; i < H; ++i) {
+        s = s * 1664525u + 1013904223u;
+        const float u = (static_cast<float>(s >> 8) / static_cast<float>(1 << 24)) * 2.0f - 1.0f;
+        uint32_t b = 0;
+        std::memcpy(&b, &u, 4);
+        b = (b + 0x7FFFu + ((b >> 16) & 1u)) & 0xFFFF0000u;
+        h_x_bf16[i] = static_cast<uint16_t>(b >> 16);
+    }
+
+    // 1. Accuracy vs IQ4_NL output on L01/L20/L51 E0/E42/E127
+    std::vector<uint16_t> out_iq4(H), out_sh(H);
+    for (int lidx : {1, 20, 51}) {
+        cascade::CpuExpertTask ti = {weights.layers[lidx].h_expert_iq4[42], out_iq4.data()};
+        cascade::CpuExpertTask ts = {weights.layers[lidx].h_expert_shadow[42], out_sh.data()};
+        pool_iq4.run_sync(h_x_bf16.data(), &ti, 1);
+        pool_sh.run_sync(h_x_bf16.data(), &ts, 1);
+        double dot = 0, na = 0, nb = 0, diff2 = 0;
+        for (int i = 0; i < H; ++i) {
+            const double a = cascade::bf16_to_f32_host(out_iq4[i]);
+            const double b = cascade::bf16_to_f32_host(out_sh[i]);
+            dot += a * b; na += a * a; nb += b * b; diff2 += (a - b) * (a - b);
+        }
+        const double cos = (na > 0 && nb > 0) ? (dot / std::sqrt(na * nb)) : 1.0;
+        const double rl2 = (na > 0) ? std::sqrt(diff2 / na) : 0.0;
+        std::printf("  [L%02d E042 Q%d_NL vs IQ4_NL] cos=%.6f rel_l2=%.4f\n", lidx, bits, cos, rl2);
+    }
+
+    // 2. Cold DDR5 bandwidth test cycling across 64 distinct experts (~200-280 MB >> 96 MiB L3!)
+    std::vector<const uint8_t*> slabs64;
+    for (int e = 0; e < 64; ++e) slabs64.push_back(weights.layers[20].h_expert_shadow[e]);
+    std::vector<uint16_t> out_batch(4ULL * H);
+    for (int n_batch : {1, 2, 3, 4}) {
+        for (int it = 0; it < 4; ++it) {
+            cascade::CpuExpertTask ts[4];
+            for (int b = 0; b < n_batch; ++b) ts[b] = {slabs64[(it * n_batch + b) % 64], out_batch.data() + static_cast<size_t>(b) * H};
+            pool_sh.run_sync(h_x_bf16.data(), ts, n_batch);
+        }
+        constexpr int kIters = 64;
+        const auto t0 = std::chrono::steady_clock::now();
+        for (int it = 0; it < kIters; ++it) {
+            cascade::CpuExpertTask ts[4];
+            for (int b = 0; b < n_batch; ++b) ts[b] = {slabs64[(it * n_batch + b) % 64], out_batch.data() + static_cast<size_t>(b) * H};
+            pool_sh.run_sync(h_x_bf16.data(), ts, n_batch);
+        }
+        const double us_total = std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count() / kIters;
+        const double us_exp = us_total / n_batch;
+        const double gb_s = (static_cast<double>(weights.shadow_stride_bytes()) * n_batch / (us_total * 1e-6)) / 1e9;
+        std::printf("[cpu-shadow-bench bits=%d t=%d] batch=%d: %.1f us/call (%.1f us/expert, %.1f GB/s cold DDR5)\n",
+                    bits, cpu_threads, n_batch, us_total, us_exp, gb_s);
+    }
+    return 0;
+}
+
 // Phase 3 Step 3-4 Benchmark CLI: matches Phase 1 measurement shape (prefill prompt_ids + N greedy decode steps
 // ignoring EOS), with full built-in counters (hit rate, PCIe MB/tok, optional per-layer-family ms breakdown).
 int run_bench(int argc, char** argv) {
@@ -1512,6 +1616,8 @@ int run_bench(int argc, char** argv) {
     int gen_tokens = 256;
     int max_chunk = 512;
     bool pin_emb = true;
+    bool tinker_mamba_q8 = false;
+    int tinker_cpu_shadow_bits = 0;
     std::string out_json_path;
     cascade::EngineOptions eopts;
     // Step 6c defaults: deadline-aware dynamic partition (CPU+GPU) + recency-weighted auto-seeding
@@ -1535,6 +1641,11 @@ int run_bench(int argc, char** argv) {
         else if (std::strcmp(argv[i], "--max-bg-promos") == 0 && i + 1 < argc) eopts.max_bg_promos_per_tok = std::atoi(argv[++i]);
         else if (std::strcmp(argv[i], "--profile") == 0) eopts.enable_profile_timing = true;
         else if (std::strcmp(argv[i], "--out") == 0 && i + 1 < argc) out_json_path = argv[++i];
+        else if (std::strcmp(argv[i], "--tinker-mamba-q8") == 0) tinker_mamba_q8 = true;
+        else if (std::strcmp(argv[i], "--tinker-cpu-shadow-bits") == 0 && i + 1 < argc) tinker_cpu_shadow_bits = std::atoi(argv[++i]);
+        else if (std::strcmp(argv[i], "--tinker-k4-mask") == 0 && i + 1 < argc) eopts.tinker_k4_mask = static_cast<uint32_t>(std::strtoul(argv[++i], nullptr, 0));
+        else if (std::strcmp(argv[i], "--tinker-k4-renorm") == 0) eopts.tinker_k4_renorm = true;
+        else if (std::strcmp(argv[i], "--tinker-dynamic-tau") == 0 && i + 1 < argc) eopts.tinker_dynamic_tau = std::strtof(argv[++i], nullptr);
     }
     const bool seed_cache = eopts.auto_seed_cache;
 
@@ -1550,6 +1661,8 @@ int run_bench(int argc, char** argv) {
     lopts.load_all_layers = true;
     lopts.pin_experts_host = true;
     lopts.pin_embeddings_host = pin_emb;
+    lopts.tinker_mamba_q8 = tinker_mamba_q8;
+    lopts.tinker_cpu_shadow_bits = tinker_cpu_shadow_bits;
 
     cascade::ModelWeights weights;
     const auto cfg = load_model_auto(model_path, weights, lopts, /*verify_c3k_core=*/false);
@@ -2548,9 +2661,13 @@ int run_test_ssm_drift(int argc, char** argv) {
     const std::string p256_path = argv[4];
     std::string out_json_path;
     bool m1_only = false;
+    bool skip_256k = false;
+    bool tinker_mamba_q8 = false;
     for (int i = 5; i < argc; ++i) {
         if (std::strcmp(argv[i], "--out") == 0 && i + 1 < argc) out_json_path = argv[++i];
         else if (std::strcmp(argv[i], "--m1-only") == 0) m1_only = true;
+        else if (std::strcmp(argv[i], "--skip-256k") == 0) skip_256k = true;
+        else if (std::strcmp(argv[i], "--tinker-mamba-q8") == 0) tinker_mamba_q8 = true;
     }
 
     const auto p128 = cascade::read_raw_file<int32_t>(p128_path);
@@ -2562,6 +2679,7 @@ int run_test_ssm_drift(int argc, char** argv) {
     lopts.load_all_layers = true;
     lopts.pin_experts_host = true;
     lopts.pin_embeddings_host = true;
+    lopts.tinker_mamba_q8 = tinker_mamba_q8;
 
     cascade::ModelWeights weights;
     const auto cfg = load_model_auto(model_path, weights, lopts, /*verify_c3k_core=*/false);
@@ -2828,7 +2946,7 @@ int run_test_ssm_drift(int argc, char** argv) {
     }
 
     // M2b: 256k (261,627) + 1,024 greedy decode steps
-    if (!m1_only) {
+    if (!m1_only && !skip_256k) {
         std::printf("[ssm-drift] Running Check M2b (256k + 1,024 decode)...\n");
         std::fflush(stdout);
         cascade::CascadeEngine eng;
@@ -3358,6 +3476,9 @@ int main(int argc, char** argv) {
             cascade::EngineOptions eopts;
             bool pin_exp = false;
             bool pin_emb = false;
+            bool tinker_mamba_q8 = false;
+            int tinker_cpu_shadow_bits = 0;
+            std::string tinker_dump_dir;
             for (int i = 5; i < argc; ++i) {
                 if (std::strcmp(argv[i], "--moe-cache-mib") == 0 && i + 1 < argc) eopts.moe_cache_mib = std::atoi(argv[++i]);
                 else if (std::strcmp(argv[i], "--cpu-share") == 0 && i + 1 < argc) eopts.cpu_miss_share = std::strtof(argv[++i], nullptr);
@@ -3365,8 +3486,15 @@ int main(int argc, char** argv) {
                 else if (std::strcmp(argv[i], "--no-graphs") == 0) eopts.use_cuda_graphs = false;
                 else if (std::strcmp(argv[i], "--pin-experts") == 0) pin_exp = true;
                 else if (std::strcmp(argv[i], "--pin-emb") == 0) pin_emb = true;
+                else if (std::strcmp(argv[i], "--tinker-mamba-q8") == 0) tinker_mamba_q8 = true;
+                else if (std::strcmp(argv[i], "--tinker-cpu-shadow-bits") == 0 && i + 1 < argc) tinker_cpu_shadow_bits = std::atoi(argv[++i]);
+                else if (std::strcmp(argv[i], "--tinker-k4-mask") == 0 && i + 1 < argc) eopts.tinker_k4_mask = static_cast<uint32_t>(std::strtoul(argv[++i], nullptr, 0));
+                else if (std::strcmp(argv[i], "--tinker-k4-renorm") == 0) eopts.tinker_k4_renorm = true;
+                else if (std::strcmp(argv[i], "--tinker-dynamic-tau") == 0 && i + 1 < argc) eopts.tinker_dynamic_tau = std::strtof(argv[++i], nullptr);
+                else if (std::strcmp(argv[i], "--tinker-dump-routing") == 0 && i + 1 < argc) tinker_dump_dir = argv[++i];
             }
-            return run_eval_teacher_forced(argv[2], argv[3], argv[4], eopts, pin_exp, pin_emb);
+            return run_eval_teacher_forced(argv[2], argv[3], argv[4], eopts, pin_exp, pin_emb,
+                                           tinker_mamba_q8, tinker_cpu_shadow_bits, tinker_dump_dir);
         }
         if (argc >= 2 && std::strcmp(argv[1], "--test-bf16-gemv") == 0) {
             return run_test_bf16_gemv();
@@ -3380,6 +3508,11 @@ int main(int argc, char** argv) {
         if (argc >= 3 && std::strcmp(argv[1], "--test-cpu-iq4") == 0) {
             const int threads = (argc >= 4) ? std::atoi(argv[3]) : 8;
             return run_test_cpu_iq4(argv[2], threads);
+        }
+        if (argc >= 4 && std::strcmp(argv[1], "--test-cpu-shadow") == 0) {
+            const int bits = std::atoi(argv[3]);
+            const int threads = (argc >= 5) ? std::atoi(argv[4]) : 8;
+            return run_test_cpu_shadow(argv[2], bits, threads);
         }
         if (argc >= 4 && std::strcmp(argv[1], "--bench") == 0) {
             return run_bench(argc, argv);

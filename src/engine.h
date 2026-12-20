@@ -40,6 +40,12 @@ struct EngineOptions {
     // Disabled by default (0): empirical bg={0,4,8,12} sweep proved async H2D promotions
     // contend on GDDR6/PCIe at 128k and regress throughput; machinery retained via --max-bg-promos N.
     int max_bg_promos_per_tok = 0;
+
+    // Tinker sandbox probe controls (default OFF -> bit-exact shipped behavior)
+    bool tinker_dump_routing = false;   // record per-expert counts[2944] & top-6 weights across prefill+decode
+    uint32_t tinker_k4_mask = 0;        // bit eslot (0..22): drop ranks 4,5 (K=6->4) on that MoE layer
+    bool tinker_k4_renorm = false;      // true: rescale surviving weights to sum6; false: no-renorm (lower rel_l2!)
+    float tinker_dynamic_tau = 0.0f;    // >0: on eslot>0, drop ranks 4/5 if w_rank / sum6 < tau
 };
 
 struct DecodeStats {
@@ -117,6 +123,21 @@ public:
     const ExpertCache& expert_cache() const { return expert_cache_; }
     const EngineOptions& options() const { return opts_; }
     void set_cpu_miss_share(float s) { opts_.cpu_miss_share = s; }
+
+    // Tinker routing telemetry accessors
+    void reset_tinker_routing() {
+        tinker_pf_counts_.assign(2944, 0);
+        tinker_dec_counts_.assign(2944, 0);
+        tinker_top6_weights_.clear();
+        tinker_kept_experts_sum_ = 0;
+        tinker_kept_layers_sum_ = 0;
+    }
+    const std::vector<uint64_t>& tinker_pf_counts() const { return tinker_pf_counts_; }
+    const std::vector<uint64_t>& tinker_dec_counts() const { return tinker_dec_counts_; }
+    const std::vector<float>& tinker_top6_weights() const { return tinker_top6_weights_; }
+    double tinker_mean_kept_k() const {
+        return tinker_kept_layers_sum_ > 0 ? static_cast<double>(tinker_kept_experts_sum_) / static_cast<double>(tinker_kept_layers_sum_) : 6.0;
+    }
 
     RuntimeState& state() { return state_; }
     const RuntimeState& state() const { return state_; }
@@ -247,6 +268,13 @@ private:
     bf16_t* d_ssm_normed_ = nullptr;   // [max_chunk_tokens, 4096]
 
     size_t workspace_bytes_ = 0;
+
+    // Tinker routing telemetry buffers (only populated when opts_.tinker_dump_routing == true)
+    std::vector<uint64_t> tinker_pf_counts_;
+    std::vector<uint64_t> tinker_dec_counts_;
+    std::vector<float> tinker_top6_weights_;
+    uint64_t tinker_kept_experts_sum_ = 0;
+    uint64_t tinker_kept_layers_sum_ = 0;
 };
 
 } // namespace cascade

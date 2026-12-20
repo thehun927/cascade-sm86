@@ -82,6 +82,13 @@ void ModelWeights::release() {
     expert_up_bytes_ = 0;
     expert_up_qs_bytes_ = 0;
     expert_dn_qs_bytes_ = 0;
+    cpu_shadow_bits_ = 0;
+    shadow_up_qs_bytes_ = 0;
+    shadow_up_bytes_ = 0;
+    shadow_dn_qs_bytes_ = 0;
+    shadow_stride_bytes_ = 0;
+    shadow_host_buf_.clear();
+    shadow_host_buf_.shrink_to_fit();
 }
 
 void ModelWeights::load_safetensors(const std::string& model_dir, const ModelConfig& cfg, const LoadOptions& opts) {

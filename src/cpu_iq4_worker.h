@@ -28,10 +28,12 @@ public:
     CpuIq4WorkerPool& operator=(const CpuIq4WorkerPool&) = delete;
 
     void init(int num_threads, int hidden_size, int moe_intermediate_size,
-              size_t up_qs_bytes, size_t up_bytes, size_t dn_qs_bytes);
+              size_t up_qs_bytes, size_t up_bytes, size_t dn_qs_bytes,
+              int quant_bits = 4);
     void shutdown();
 
     int num_threads() const { return num_threads_; }
+    int quant_bits() const { return quant_bits_; }
 
     // Async dispatch of 1..6 experts on the same input x_bf16[hidden_size].
     // Background workers start immediately; calling thread joins work inside wait().
@@ -48,6 +50,7 @@ private:
     void run_phase_work();
 
     int num_threads_ = 0;
+    int quant_bits_ = 4; // 4=IQ4_NL, 3=Q3_NL, 2=Q2_NL
     int H_ = 0;
     int I_exp_ = 0;
     int nb_up_ = 0;

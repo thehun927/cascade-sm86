@@ -250,15 +250,16 @@ __device__ __forceinline__ float dot_i8x4_f4(uint32_t w, const float4& xv) {
     return s;
 }
 
-// Coalesced sm_86 Q8_0_SOA32 GEMV (T == 1, strict FP32 accumulation -> FP32 logits for lm_head):
+// Coalesced sm_86 Q8_0_SOA32 GEMV (T == 1, strict FP32 accumulation -> FP32 or BF16 + optional residual):
 //   qs: [N, nb, 32] int8 (2 x uint4 per 32-element block), scales: [N, nb] FP16.
 //   8 warps/block x 2 rows/warp = 16 rows/block; stride-36 s_x gives 0 bank conflicts on LDS.128!
-template <int WARPS_PER_BLOCK>
-__global__ void gemv_q8_0_2row_to_f32_kernel(const bf16_t* __restrict__ x,
-                                             const int8_t* __restrict__ qs,
-                                             const uint16_t* __restrict__ scales_u16,
-                                             float* __restrict__ y,
-                                             int N, int K, int nb) {
+template <int WARPS_PER_BLOCK, bool OUT_BF16, bool FUSE_RESIDUAL>
+__global__ void gemv_q8_0_2row_kernel(const bf16_t* __restrict__ x,
+                                      const int8_t* __restrict__ qs,
+                                      const uint16_t* __restrict__ scales_u16,
+                                      const bf16_t* __restrict__ residual,
+                                      void* __restrict__ y_out,
+                                      int N, int K, int nb) {
     extern __shared__ float s_x[]; // [nb * 36]
     for (int idx = threadIdx.x; idx < K; idx += blockDim.x) {
         const int blk = idx >> 5;
@@ -322,8 +323,22 @@ __global__ void gemv_q8_0_2row_to_f32_kernel(const bf16_t* __restrict__ x,
     }
 
     if (lane == 0) {
-        y[row0] = acc0;
-        if (has_r1) y[row1] = acc1;
+        auto write_row = [&](int r, float val) {
+            if constexpr (!OUT_BF16) {
+                static_cast<float*>(y_out)[r] = val;
+            } else {
+                bf16_t* yb = static_cast<bf16_t*>(y_out);
+                if constexpr (FUSE_RESIDUAL) {
+                    const float bf = __bfloat162float(__float2bfloat16(val));
+                    const float res = __bfloat162float(residual[r]);
+                    yb[r] = __float2bfloat16(res + bf);
+                } else {
+                    yb[r] = __float2bfloat16(val);
+                }
+            }
+        };
+        write_row(row0, acc0);
+        if (has_r1) write_row(row1, acc1);
     }
 }
 
@@ -337,6 +352,17 @@ __global__ void dequant_q8_0_to_f32_kernel(const int8_t* __restrict__ qs,
     const int64_t blk = idx >> 5;
     const float d = __half2float(__ldg(reinterpret_cast<const __half*>(scales_u16) + blk));
     out[idx] = d * static_cast<float>(__ldg(qs + idx));
+}
+
+__global__ void dequant_q8_0_to_bf16_kernel(const int8_t* __restrict__ qs,
+                                            const uint16_t* __restrict__ scales_u16,
+                                            bf16_t* __restrict__ out,
+                                            int64_t total_elems) {
+    const int64_t idx = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (idx >= total_elems) return;
+    const int64_t blk = idx >> 5;
+    const float d = __half2float(__ldg(reinterpret_cast<const __half*>(scales_u16) + blk));
+    out[idx] = __float2bfloat16(d * static_cast<float>(__ldg(qs + idx)));
 }
 
 } // namespace
@@ -428,8 +454,29 @@ void gemv_q8_0_to_f32_sm86(const bf16_t* x, const int8_t* qs, const uint16_t* sc
     const size_t smem_bytes = static_cast<size_t>(nb) * 36ULL * sizeof(float);
     dim3 block(kWarpsPerBlock * 32);
     dim3 grid((N + kRowsPerBlock - 1) / kRowsPerBlock);
-    gemv_q8_0_2row_to_f32_kernel<kWarpsPerBlock><<<grid, block, smem_bytes, stream>>>(
-        x, qs, scales_u16, y, N, K, nb);
+    gemv_q8_0_2row_kernel<kWarpsPerBlock, false, false><<<grid, block, smem_bytes, stream>>>(
+        x, qs, scales_u16, nullptr, y, N, K, nb);
+    CUDA_CHECK(cudaGetLastError());
+}
+
+void gemv_q8_0_to_bf16_sm86(const bf16_t* x, const int8_t* qs, const uint16_t* scales_u16,
+                            bf16_t* y, int N, int K, const bf16_t* residual, cudaStream_t stream) {
+    if (N <= 0 || K <= 0 || (K % 32) != 0) {
+        throw std::runtime_error("gemv_q8_0_to_bf16_sm86: invalid dimensions");
+    }
+    constexpr int kWarpsPerBlock = 8;
+    constexpr int kRowsPerBlock = kWarpsPerBlock * 2;
+    const int nb = K / 32;
+    const size_t smem_bytes = static_cast<size_t>(nb) * 36ULL * sizeof(float);
+    dim3 block(kWarpsPerBlock * 32);
+    dim3 grid((N + kRowsPerBlock - 1) / kRowsPerBlock);
+    if (residual != nullptr) {
+        gemv_q8_0_2row_kernel<kWarpsPerBlock, true, true><<<grid, block, smem_bytes, stream>>>(
+            x, qs, scales_u16, residual, y, N, K, nb);
+    } else {
+        gemv_q8_0_2row_kernel<kWarpsPerBlock, true, false><<<grid, block, smem_bytes, stream>>>(
+            x, qs, scales_u16, nullptr, y, N, K, nb);
+    }
     CUDA_CHECK(cudaGetLastError());
 }
 
@@ -442,6 +489,18 @@ void dequant_q8_0_to_f32(const int8_t* qs, const uint16_t* scales_u16,
     const int threads = 256;
     const int blocks = static_cast<int>((total_elems + threads - 1) / threads);
     dequant_q8_0_to_f32_kernel<<<blocks, threads, 0, stream>>>(qs, scales_u16, out, total_elems);
+    CUDA_CHECK(cudaGetLastError());
+}
+
+void dequant_q8_0_to_bf16(const int8_t* qs, const uint16_t* scales_u16,
+                          bf16_t* out, int N, int K, cudaStream_t stream) {
+    if (N <= 0 || K <= 0 || (K % 32) != 0) {
+        throw std::runtime_error("dequant_q8_0_to_bf16: invalid dimensions");
+    }
+    const int64_t total_elems = static_cast<int64_t>(N) * K;
+    const int threads = 256;
+    const int blocks = static_cast<int>((total_elems + threads - 1) / threads);
+    dequant_q8_0_to_bf16_kernel<<<blocks, threads, 0, stream>>>(qs, scales_u16, out, total_elems);
     CUDA_CHECK(cudaGetLastError());
 }
 

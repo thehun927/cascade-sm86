@@ -362,18 +362,108 @@ void ModelWeights::load_c3k(const std::string& c3k_path, const LoadOptions& opts
                 all_h_expert_iq4[static_cast<size_t>(mslot) * cfg_.n_routed_experts + e] = ptr;
             }
         } else if (lw.type == LayerType::Mamba2) {
-            lw.d_ssm_in = upload_bf16(pfx + "mixer.in_proj.weight", {cfg_.mamba_in_proj_dim, cfg_.hidden_size});
+            if (opts.tinker_mamba_q8) {
+                lw.mamba_is_q8 = true;
+                auto upload_bf16_as_q8 = [&](const std::string& name, int N, int K) -> Q8DeviceMatrix {
+                    const TensorSlice& sl = get_slice(name, /*check_sha=*/true);
+                    check_dtype_c3k(name, sl, "BF16");
+                    check_shape_c3k(name, sl, {N, K});
+                    const size_t qs_b = q8_0_qs_bytes(N, K);
+                    const size_t tot_b = q8_0_matrix_bytes(N, K);
+                    std::vector<uint8_t> buf(tot_b);
+                    auto* qs_dst = reinterpret_cast<int8_t*>(buf.data());
+                    auto* sc_dst = reinterpret_cast<uint16_t*>(buf.data() + qs_b);
+                    const auto* src_bf16 = static_cast<const uint16_t*>(sl.host_ptr);
+                    const int nb = K / kQ80BlockSize;
+                    #pragma omp parallel for schedule(static)
+                    for (int row = 0; row < N; ++row) {
+                        float xb[32];
+                        const uint16_t* sr = src_bf16 + static_cast<size_t>(row) * K;
+                        int8_t* qr = qs_dst + static_cast<size_t>(row) * K;
+                        uint16_t* sc = sc_dst + static_cast<size_t>(row) * nb;
+                        for (int b = 0; b < nb; ++b) {
+                            for (int j = 0; j < 32; ++j) xb[j] = bf16_to_f32_host(sr[static_cast<size_t>(b) * 32 + j]);
+                            quantize_block_q8_0(xb, qr + static_cast<size_t>(b) * 32, sc[b]);
+                        }
+                    }
+                    void* d_ptr = nullptr;
+                    CUDA_CHECK(cudaMalloc(&d_ptr, tot_b));
+                    CUDA_CHECK(cudaMemcpy(d_ptr, buf.data(), tot_b, cudaMemcpyHostToDevice));
+                    gpu_allocs_.push_back(d_ptr);
+                    vram_bytes_ += tot_b;
+                    const auto* base_u8 = static_cast<const uint8_t*>(d_ptr);
+                    return Q8DeviceMatrix{reinterpret_cast<const int8_t*>(base_u8),
+                                          reinterpret_cast<const uint16_t*>(base_u8 + qs_b)};
+                };
+                lw.d_ssm_in_q8 = upload_bf16_as_q8(pfx + "mixer.in_proj.weight", cfg_.mamba_in_proj_dim, cfg_.hidden_size);
+                if (opts.tinker_mamba_keep_dt_bf16) {
+                    const TensorSlice& sl = get_slice(pfx + "mixer.in_proj.weight", /*check_sha=*/false);
+                    const int dt_row0 = cfg_.mamba_d_inner + cfg_.mamba_conv_dim; // 10240
+                    const size_t dt_bytes = static_cast<size_t>(cfg_.mamba_num_heads) * cfg_.hidden_size * sizeof(uint16_t);
+                    const auto* src_dt = static_cast<const uint16_t*>(sl.host_ptr) + static_cast<size_t>(dt_row0) * cfg_.hidden_size;
+                    void* d_dt = nullptr;
+                    CUDA_CHECK(cudaMalloc(&d_dt, dt_bytes));
+                    CUDA_CHECK(cudaMemcpy(d_dt, src_dt, dt_bytes, cudaMemcpyHostToDevice));
+                    gpu_allocs_.push_back(d_dt);
+                    vram_bytes_ += dt_bytes;
+                    lw.d_ssm_in_dt_bf16 = static_cast<bf16_t*>(d_dt);
+                }
+                lw.d_ssm_out_q8 = upload_bf16_as_q8(pfx + "mixer.out_proj.weight", cfg_.hidden_size, cfg_.mamba_d_inner);
+            } else {
+                lw.d_ssm_in = upload_bf16(pfx + "mixer.in_proj.weight", {cfg_.mamba_in_proj_dim, cfg_.hidden_size});
+                lw.d_ssm_out = upload_bf16(pfx + "mixer.out_proj.weight", {cfg_.hidden_size, cfg_.mamba_d_inner});
+            }
             lw.d_conv1d_w = upload_as_f32(pfx + "mixer.conv1d.weight", {cfg_.mamba_conv_dim, 1, cfg_.conv_kernel}, "BF16");
             lw.d_conv1d_b = upload_as_f32(pfx + "mixer.conv1d.bias", {cfg_.mamba_conv_dim}, "BF16");
             lw.d_dt_bias = upload_as_f32(pfx + "mixer.dt_bias", {cfg_.mamba_num_heads}, "BF16");
             lw.d_ssm_a = upload_as_f32(pfx + "mixer.A_log", {cfg_.mamba_num_heads}, "BF16", /*neg_exp_transform=*/true);
             lw.d_ssm_d = upload_as_f32(pfx + "mixer.D", {cfg_.mamba_num_heads}, "BF16");
             lw.d_ssm_norm = upload_as_f32(pfx + "mixer.norm.weight", {cfg_.mamba_d_inner}, "BF16");
-            lw.d_ssm_out = upload_bf16(pfx + "mixer.out_proj.weight", {cfg_.hidden_size, cfg_.mamba_d_inner});
         }
     }
 
     experts_are_iq4_ = true;
+
+    // Optional Tinker Lever 1c: Build Dual-Resolution Host Shadow (Q3_NL 3.50 bpw or Q2_NL 2.50 bpw)
+    // strictly for CPU-served misses; GPU VRAM cache & h_expert_iq4 stay 100% untouched IQ4_NL!
+    if ((opts.tinker_cpu_shadow_bits == 3 || opts.tinker_cpu_shadow_bits == 2) && opts.load_all_layers) {
+        cpu_shadow_bits_ = opts.tinker_cpu_shadow_bits;
+        const int H = cfg_.hidden_size;
+        const int I_exp = cfg_.moe_intermediate_size;
+        shadow_up_qs_bytes_ = (cpu_shadow_bits_ == 3) ? q3_nl_qs_bytes(I_exp, H) : q2_nl_qs_bytes(I_exp, H);
+        shadow_up_bytes_ = (cpu_shadow_bits_ == 3) ? q3_nl_matrix_bytes(I_exp, H) : q2_nl_matrix_bytes(I_exp, H);
+        shadow_dn_qs_bytes_ = (cpu_shadow_bits_ == 3) ? q3_nl_qs_bytes(H, I_exp) : q2_nl_qs_bytes(H, I_exp);
+        const size_t dn_b = (cpu_shadow_bits_ == 3) ? q3_nl_matrix_bytes(H, I_exp) : q2_nl_matrix_bytes(H, I_exp);
+        shadow_stride_bytes_ = align_up(shadow_up_bytes_ + dn_b, 64ULL);
+        const size_t total_keys = static_cast<size_t>(cfg_.num_moe_layers) * cfg_.n_routed_experts;
+        shadow_host_buf_.resize(total_keys * shadow_stride_bytes_);
+
+        std::vector<int> moe_lidx;
+        for (int i = 0; i < cfg_.num_hidden_layers; ++i) {
+            if (layers[i].type == LayerType::MoE) {
+                layers[i].h_expert_shadow.resize(cfg_.n_routed_experts, nullptr);
+                moe_lidx.push_back(i);
+            }
+        }
+        #pragma omp parallel for schedule(static)
+        for (size_t k = 0; k < total_keys; ++k) {
+            const int mslot = static_cast<int>(k / cfg_.n_routed_experts);
+            const int e = static_cast<int>(k % cfg_.n_routed_experts);
+            const uint8_t* src_slab = all_h_expert_iq4[k];
+            uint8_t* dst_slab = shadow_host_buf_.data() + k * shadow_stride_bytes_;
+            requantize_iq4_matrix_to_qnl(
+                src_slab, reinterpret_cast<const uint16_t*>(src_slab + expert_up_qs_bytes_),
+                I_exp, H, cpu_shadow_bits_,
+                dst_slab, reinterpret_cast<uint16_t*>(dst_slab + shadow_up_qs_bytes_));
+            const uint8_t* src_dn = src_slab + expert_up_bytes_;
+            uint8_t* dst_dn = dst_slab + shadow_up_bytes_;
+            requantize_iq4_matrix_to_qnl(
+                src_dn, reinterpret_cast<const uint16_t*>(src_dn + expert_dn_qs_bytes_),
+                H, I_exp, cpu_shadow_bits_,
+                dst_dn, reinterpret_cast<uint16_t*>(dst_dn + shadow_dn_qs_bytes_));
+            layers[moe_lidx[mslot]].h_expert_shadow[e] = dst_slab;
+        }
+    }
 
     // Release file mmap once all core tensors are in VRAM and routed experts are in pinned host RAM
     // so process RSS does not double-count file-backed pages alongside pinned host RAM.

@@ -148,9 +148,13 @@ int scaffold_ping() {
 
 // Row-major Y[T, N] = X[T, K] @ W[N, K]^T
 void linear_bf16(cublasHandle_t handle, const bf16_t* x, const bf16_t* w, bf16_t* y, int T, int N, int K) {
+    linear_bf16_ldc(handle, x, w, y, T, N, K, N);
+}
+
+void linear_bf16_ldc(cublasHandle_t handle, const bf16_t* x, const bf16_t* w, bf16_t* y, int T, int N, int K, int ldc) {
     const float alpha = 1.0f;
     const float beta = 0.0f;
-    CUBLAS_CHECK(cublasGemmEx(
+    const cublasStatus_t st = cublasGemmEx(
         handle,
         CUBLAS_OP_T, CUBLAS_OP_N,
         N, T, K,
@@ -158,9 +162,14 @@ void linear_bf16(cublasHandle_t handle, const bf16_t* x, const bf16_t* w, bf16_t
         w, CUDA_R_16BF, K,
         x, CUDA_R_16BF, K,
         &beta,
-        y, CUDA_R_16BF, N,
+        y, CUDA_R_16BF, ldc,
         CUBLAS_COMPUTE_32F_PEDANTIC,
-        CUBLAS_GEMM_DEFAULT));
+        CUBLAS_GEMM_DEFAULT);
+    if (st != CUBLAS_STATUS_SUCCESS) {
+        std::fprintf(stderr, "linear_bf16_ldc FAILED: st=%d T=%d N=%d K=%d ldc=%d x=%p w=%p y=%p\n",
+                     static_cast<int>(st), T, N, K, ldc, static_cast<const void*>(x), static_cast<const void*>(w), static_cast<void*>(y));
+        CUBLAS_CHECK(st);
+    }
 }
 
 // Row-major Y_f32[T, N] = X_bf16[T, K] @ W_bf16[N, K]^T (FP32 output for LM head)

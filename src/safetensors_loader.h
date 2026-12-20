@@ -62,9 +62,13 @@ struct LayerWeights {
     std::vector<const uint16_t*> h_expert_up;   // [128], host mmap BF16 [1856, 2688]
     std::vector<const uint16_t*> h_expert_down; // [128], host mmap BF16 [2688, 1856]
     std::vector<const uint8_t*> h_expert_iq4;   // [128], host mmap contiguous IQ4_NL_SOA32 [up_proj | down_proj] (5,612,544 B)
+    std::vector<const uint8_t*> h_expert_shadow; // [128], optional tinker host RAM Q3_NL/Q2_NL shadow for CPU misses only
 
     // Mamba-2 (M)
+    bool mamba_is_q8 = false;
     bf16_t* d_ssm_in = nullptr;     // [10304, 2688]
+    Q8DeviceMatrix d_ssm_in_q8{};   // [10304, 2688] Q8_0_SOA32 (tinker probe only)
+    bf16_t* d_ssm_in_dt_bf16 = nullptr; // [64, 2688] BF16 exact dt rows [10240..10303] (tinker probe only)
     float* d_conv1d_w = nullptr;    // [6144, 4] FP32
     float* d_conv1d_b = nullptr;    // [6144] FP32
     float* d_dt_bias = nullptr;     // [64] FP32
@@ -72,6 +76,7 @@ struct LayerWeights {
     float* d_ssm_d = nullptr;       // [64] FP32
     float* d_ssm_norm = nullptr;    // [4096] FP32
     bf16_t* d_ssm_out = nullptr;    // [2688, 4096]
+    Q8DeviceMatrix d_ssm_out_q8{};  // [2688, 4096] Q8_0_SOA32 (tinker probe only)
 };
 
 struct LoadOptions {
@@ -81,6 +86,10 @@ struct LoadOptions {
     std::vector<int> only_layers; // used when load_all_layers == false
     bool pin_experts_host = false;    // allocate 15.39 GiB IQ4 routed-experts slab in CUDA pinned host RAM
     bool pin_embeddings_host = false; // keep 672 MiB embeddings table in pinned host RAM to free VRAM for hot-expert cache
+    // Tinker sandbox probe flags (default OFF -> bit-exact shipped behavior)
+    bool tinker_mamba_q8 = false;      // in-memory Q8_0_SOA32 Mamba probe (leaves .c3k files untouched)
+    bool tinker_mamba_keep_dt_bf16 = true;
+    int tinker_cpu_shadow_bits = 0;    // 0=off, 3=Q3_NL (3.50 bpw), 2=Q2_NL (2.50 bpw) host shadow for CPU misses
 };
 
 class ModelWeights {
@@ -110,6 +119,11 @@ public:
     size_t expert_up_bytes() const { return expert_up_bytes_; }
     size_t expert_up_qs_bytes() const { return expert_up_qs_bytes_; }
     size_t expert_dn_qs_bytes() const { return expert_dn_qs_bytes_; }
+    int cpu_shadow_bits() const { return cpu_shadow_bits_; }
+    size_t shadow_up_qs_bytes() const { return shadow_up_qs_bytes_; }
+    size_t shadow_up_bytes() const { return shadow_up_bytes_; }
+    size_t shadow_dn_qs_bytes() const { return shadow_dn_qs_bytes_; }
+    size_t shadow_stride_bytes() const { return shadow_stride_bytes_; }
 
     bf16_t* d_embeddings = nullptr;        // [131072, 2688] VRAM (if !embeddings_on_host)
     const uint16_t* h_embeddings_pinned = nullptr; // [131072, 2688] pinned host RAM (if embeddings_on_host)
@@ -135,6 +149,12 @@ private:
     size_t expert_up_bytes_ = 0;
     size_t expert_up_qs_bytes_ = 0;
     size_t expert_dn_qs_bytes_ = 0;
+    int cpu_shadow_bits_ = 0;
+    size_t shadow_up_qs_bytes_ = 0;
+    size_t shadow_up_bytes_ = 0;
+    size_t shadow_dn_qs_bytes_ = 0;
+    size_t shadow_stride_bytes_ = 0;
+    std::vector<uint8_t> shadow_host_buf_;
 };
 
 } // namespace cascade

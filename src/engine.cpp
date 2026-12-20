@@ -220,8 +220,19 @@ void CascadeEngine::init(const ModelWeights& weights, int max_seq_len, int max_c
         }
 
         if (opts_.cpu_miss_share > 0.0f) {
-            cpu_pool_.init(opts_.cpu_threads, H, cfg.moe_intermediate_size,
-                           weights_->expert_up_qs_bytes(), weights_->expert_up_bytes(), weights_->expert_dn_qs_bytes());
+            if (weights_->cpu_shadow_bits() == 3 || weights_->cpu_shadow_bits() == 2) {
+                cpu_pool_.init(opts_.cpu_threads, H, cfg.moe_intermediate_size,
+                               weights_->shadow_up_qs_bytes(), weights_->shadow_up_bytes(), weights_->shadow_dn_qs_bytes(),
+                               weights_->cpu_shadow_bits());
+            } else {
+                cpu_pool_.init(opts_.cpu_threads, H, cfg.moe_intermediate_size,
+                               weights_->expert_up_qs_bytes(), weights_->expert_up_bytes(), weights_->expert_dn_qs_bytes(),
+                               4);
+            }
+        }
+        // Ensure d_exp_slot_out_ starts finite/zeroed for safe K<6 tinker probing
+        if (d_exp_slot_out_ != nullptr) {
+            CUDA_CHECK(cudaMemset(d_exp_slot_out_, 0, static_cast<size_t>(cfg.num_experts_per_tok) * H * sizeof(bf16_t)));
         }
 
         if (opts_.use_cuda_graphs) {
@@ -343,7 +354,11 @@ void CascadeEngine::init_decode_graphs() {
     CUDA_CHECK(cudaMemsetAsync(d_hidden_a_, 0, static_cast<size_t>(H) * sizeof(bf16_t), compute_stream_));
     CUDA_CHECK(cudaMemsetAsync(d_norm_f32_, 0, static_cast<size_t>(H) * sizeof(float), compute_stream_));
     CUDA_CHECK(cudaMemsetAsync(d_past_len_, 0, sizeof(int32_t), compute_stream_));
-    kernels::linear_bf16(cublas_, d_hidden_a_, weights_->layers[0].d_ssm_in, d_ssm_proj_, 1, cfg.mamba_in_proj_dim, H);
+    if (weights_->layers[0].d_ssm_in != nullptr) {
+        kernels::linear_bf16(cublas_, d_hidden_a_, weights_->layers[0].d_ssm_in, d_ssm_proj_, 1, cfg.mamba_in_proj_dim, H);
+    } else if (weights_->layers[0].d_ssm_in_dt_bf16 != nullptr) {
+        kernels::linear_bf16(cublas_, d_hidden_a_, weights_->layers[0].d_ssm_in_dt_bf16, d_ssm_proj_, 1, cfg.mamba_num_heads, H);
+    }
     kernels::linear_f32(cublas_, d_norm_f32_, weights_->layers[1].d_gate_weight, d_router_logits_, 1, E, H);
     if (weights_->lm_head_is_q8()) {
         kernels::gemv_q8_0_to_f32_sm86(d_hidden_a_, weights_->d_lm_head_q8.qs, weights_->d_lm_head_q8.scales,
@@ -383,7 +398,17 @@ void CascadeEngine::init_decode_graphs() {
                 if (lw.type == LayerType::Mamba2) {
                     const int mslot = cfg.layer_type_slot[l];
                     kernels::rms_norm_bf16(d_in, lw.d_norm, d_norm_buf_, 1, H, cfg.rms_norm_eps, compute_stream_);
-                    kernels::gemv_bf16_sm86(d_norm_buf_, lw.d_ssm_in, d_ssm_proj_, cfg.mamba_in_proj_dim, H, false, nullptr, compute_stream_);
+                    if (lw.mamba_is_q8) {
+                        kernels::gemv_q8_0_to_bf16_sm86(d_norm_buf_, lw.d_ssm_in_q8.qs, lw.d_ssm_in_q8.scales,
+                                                        d_ssm_proj_, cfg.mamba_in_proj_dim, H, nullptr, compute_stream_);
+                        if (lw.d_ssm_in_dt_bf16 != nullptr) {
+                            const int dt_off = cfg.mamba_d_inner + cfg.mamba_conv_dim;
+                            kernels::gemv_bf16_sm86(d_norm_buf_, lw.d_ssm_in_dt_bf16, d_ssm_proj_ + dt_off,
+                                                    cfg.mamba_num_heads, H, false, nullptr, compute_stream_);
+                        }
+                    } else {
+                        kernels::gemv_bf16_sm86(d_norm_buf_, lw.d_ssm_in, d_ssm_proj_, cfg.mamba_in_proj_dim, H, false, nullptr, compute_stream_);
+                    }
                     kernels::mamba2_conv1d_silu(
                         d_ssm_proj_, lw.d_conv1d_w, lw.d_conv1d_b,
                         state_.d_conv_state[mslot], d_ssm_xbc_,
@@ -396,7 +421,12 @@ void CascadeEngine::init_decode_graphs() {
                     kernels::mamba2_gated_group_rmsnorm(
                         d_ssm_y_, d_ssm_proj_, lw.d_ssm_norm, d_ssm_normed_,
                         1, cfg.mamba_in_proj_dim, cfg.mamba_d_inner, cfg.n_groups, cfg.rms_norm_eps, compute_stream_);
-                    kernels::gemv_bf16_sm86(d_ssm_normed_, lw.d_ssm_out, d_out, H, cfg.mamba_d_inner, false, d_in, compute_stream_);
+                    if (lw.mamba_is_q8) {
+                        kernels::gemv_q8_0_to_bf16_sm86(d_ssm_normed_, lw.d_ssm_out_q8.qs, lw.d_ssm_out_q8.scales,
+                                                        d_out, H, cfg.mamba_d_inner, d_in, compute_stream_);
+                    } else {
+                        kernels::gemv_bf16_sm86(d_ssm_normed_, lw.d_ssm_out, d_out, H, cfg.mamba_d_inner, false, d_in, compute_stream_);
+                    }
                 } else if (lw.type == LayerType::Attention) {
                     const int aslot = cfg.layer_type_slot[l];
                     kernels::rms_norm_bf16(d_in, lw.d_norm, d_norm_buf_, 1, H, cfg.rms_norm_eps, compute_stream_);
@@ -773,13 +803,37 @@ void CascadeEngine::forward_moe_layer(int layer_idx, const bf16_t* d_x_in, int T
         dbg->topk_weights = h_w;
     }
 
+    if (opts_.tinker_dump_routing) {
+        if (tinker_pf_counts_.size() != 2944) tinker_pf_counts_.assign(2944, 0);
+        for (int t = 0; t < T; ++t) {
+            for (int k = 0; k < K; ++k) {
+                ++tinker_pf_counts_[static_cast<size_t>(eslot) * E + h_idx[t * K + k]];
+            }
+        }
+    }
+
+    const bool layer_k4 = ((opts_.tinker_k4_mask >> eslot) & 1u) != 0u;
     std::vector<std::vector<int32_t>> bucket_tok(E);
     std::vector<std::vector<float>> bucket_w(E);
     for (int t = 0; t < T; ++t) {
-        for (int k = 0; k < K; ++k) {
+        int k_keep = layer_k4 ? 4 : K;
+        float sum_all = 0.0f;
+        for (int k = 0; k < K; ++k) sum_all += h_w[t * K + k];
+        if (!layer_k4 && opts_.tinker_dynamic_tau > 0.0f && eslot > 0 && sum_all > 0.0f) {
+            while (k_keep > 4 && (h_w[t * K + (k_keep - 1)] / sum_all) < opts_.tinker_dynamic_tau) {
+                --k_keep;
+            }
+        }
+        float renorm_scale = 1.0f;
+        if (k_keep < K && opts_.tinker_k4_renorm) {
+            float sum_k = 0.0f;
+            for (int k = 0; k < k_keep; ++k) sum_k += h_w[t * K + k];
+            if (sum_k > 1e-12f) renorm_scale = sum_all / sum_k;
+        }
+        for (int k = 0; k < k_keep; ++k) {
             const int e = h_idx[t * K + k];
             bucket_tok[e].push_back(t);
-            bucket_w[e].push_back(h_w[t * K + k]);
+            bucket_w[e].push_back(h_w[t * K + k] * renorm_scale);
         }
     }
 
@@ -973,14 +1027,40 @@ void CascadeEngine::forward_moe_decode_streaming(int layer_idx, int eslot, const
     // 3. Wait for router D2H on d2h_stream_ (~8 us, finishes well before shared expert finishes)
     CUDA_CHECK(cudaEventSynchronize(ev_d2h_done_));
 
-    // Insertion-sort the 6 selected experts in strict ascending expert-ID order (zero allocations)
+    // Tinker routing telemetry & Lever 2 K=6->4 / dynamic tail-drop (before ascending-ID sort!)
+    if (opts_.tinker_dump_routing) {
+        if (tinker_dec_counts_.size() != 2944) tinker_dec_counts_.assign(2944, 0);
+        for (int k = 0; k < 6; ++k) {
+            ++tinker_dec_counts_[static_cast<size_t>(eslot) * E + h_topk_idx_pinned_[k]];
+            tinker_top6_weights_.push_back(h_topk_w_pinned_[k]);
+        }
+    }
+
+    int k_active = (((opts_.tinker_k4_mask >> eslot) & 1u) != 0u) ? 4 : 6;
+    float sum_all_w = 0.0f;
+    for (int k = 0; k < 6; ++k) sum_all_w += h_topk_w_pinned_[k];
+    if (k_active == 6 && opts_.tinker_dynamic_tau > 0.0f && eslot > 0 && sum_all_w > 0.0f) {
+        while (k_active > 4 && (h_topk_w_pinned_[k_active - 1] / sum_all_w) < opts_.tinker_dynamic_tau) {
+            --k_active;
+        }
+    }
+    float k_renorm = 1.0f;
+    if (k_active < 6 && opts_.tinker_k4_renorm) {
+        float sum_k_w = 0.0f;
+        for (int k = 0; k < k_active; ++k) sum_k_w += h_topk_w_pinned_[k];
+        if (sum_k_w > 1e-12f) k_renorm = sum_all_w / sum_k_w;
+    }
+    tinker_kept_experts_sum_ += static_cast<uint64_t>(k_active);
+    ++tinker_kept_layers_sum_;
+
+    // Insertion-sort the k_active selected experts in strict ascending expert-ID order (zero allocations)
     int32_t s_idx[6];
     float s_w[6];
-    for (int k = 0; k < 6; ++k) {
+    for (int k = 0; k < k_active; ++k) {
         s_idx[k] = h_topk_idx_pinned_[k];
-        s_w[k] = h_topk_w_pinned_[k];
+        s_w[k] = h_topk_w_pinned_[k] * k_renorm;
     }
-    for (int i = 1; i < 6; ++i) {
+    for (int i = 1; i < k_active; ++i) {
         const int32_t ki = s_idx[i];
         const float wi = s_w[i];
         int j = i - 1;
@@ -992,7 +1072,8 @@ void CascadeEngine::forward_moe_decode_streaming(int layer_idx, int eslot, const
         s_idx[j + 1] = ki;
         s_w[j + 1] = wi;
     }
-    for (int k = 0; k < 6; ++k) h_sorted_w_pinned_[k] = s_w[k];
+    for (int k = 0; k < k_active; ++k) h_sorted_w_pinned_[k] = s_w[k];
+    for (int k = k_active; k < 6; ++k) h_sorted_w_pinned_[k] = 0.0f;
     CUDA_CHECK(cudaMemcpyAsync(d_sorted_w_, h_sorted_w_pinned_, 6 * sizeof(float), cudaMemcpyHostToDevice, d2h_stream_));
     CUDA_CHECK(cudaEventRecord(ev_w_ready_, d2h_stream_));
 
@@ -1015,7 +1096,7 @@ void CascadeEngine::forward_moe_decode_streaming(int layer_idx, int eslot, const
     int miss_slot_ks[6];
     int miss_es[6];
     int n_total_miss = 0;
-    for (int k = 0; k < 6; ++k) {
+    for (int k = 0; k < k_active; ++k) {
         const int e = s_idx[k];
         const int key = eslot * E + e;
         const int cslot = expert_cache_.lookup_hit(key);
@@ -1084,8 +1165,10 @@ void CascadeEngine::forward_moe_decode_streaming(int layer_idx, int eslot, const
 
         if (m >= target_gpu) {
             cpu_slot_k[n_cpu] = k;
+            const uint8_t* cpu_slab = (!lw.h_expert_shadow.empty() && lw.h_expert_shadow[e] != nullptr)
+                ? lw.h_expert_shadow[e] : lw.h_expert_iq4[e];
             cpu_tasks[n_cpu] = CpuExpertTask{
-                lw.h_expert_iq4[e],
+                cpu_slab,
                 h_cpu_exp_out_pinned_ + static_cast<size_t>(n_cpu) * H
             };
             if (n_tok_cpu_misses_ < 138) {
@@ -1323,7 +1406,7 @@ void CascadeEngine::forward_moe_decode_streaming(int layer_idx, int eslot, const
 void CascadeEngine::forward_mamba_layer(int layer_idx, const bf16_t* d_x_in, int T, bf16_t* d_x_out) {
     const auto& cfg = weights_->config();
     const auto& lw = weights_->layers[layer_idx];
-    if (lw.type != LayerType::Mamba2 || !lw.d_ssm_in) {
+    if (lw.type != LayerType::Mamba2 || (!lw.d_ssm_in && !lw.mamba_is_q8)) {
         throw std::runtime_error("forward_mamba_layer: invalid or unloaded Mamba-2 layer " + std::to_string(layer_idx));
     }
     if (T <= 0 || T > max_chunk_tokens_) {
@@ -1333,8 +1416,40 @@ void CascadeEngine::forward_mamba_layer(int layer_idx, const bf16_t* d_x_in, int
     const int mslot = cfg.layer_type_slot[layer_idx];
     const int H = cfg.hidden_size;
 
+    // Helper for T > 1 Q8_0_SOA32 tiled BF16 dequant + cuBLAS pedantic GEMM using existing d_exp_w_f32_ scratch
+    auto launch_q8_linear_bf16 = [&](const bf16_t* d_x, const Q8DeviceMatrix& wq8, bf16_t* d_y, int N, int K) {
+        bf16_t* d_w_bf16 = reinterpret_cast<bf16_t*>(d_exp_w_f32_);
+        const int max_rows = (K == H) ? 5152 : 2688; // 5152*2688*2 = 27.7 MB <= 44 MB; 2688*4096*2 = 22.0 MB <= 44 MB
+        const int nb = K / 32;
+        for (int r0 = 0; r0 < N; r0 += max_rows) {
+            const int rn = std::min(max_rows, N - r0);
+            kernels::dequant_q8_0_to_bf16(
+                wq8.qs + static_cast<int64_t>(r0) * K,
+                wq8.scales + static_cast<int64_t>(r0) * nb,
+                d_w_bf16, rn, K, compute_stream_);
+            kernels::linear_bf16_ldc(cublas_, d_x, d_w_bf16, d_y + r0, T, rn, K, N);
+        }
+    };
+
     kernels::rms_norm_bf16(d_x_in, lw.d_norm, d_norm_buf_, T, H, cfg.rms_norm_eps, compute_stream_);
-    if (T == 1) {
+    if (lw.mamba_is_q8) {
+        if (T == 1) {
+            kernels::gemv_q8_0_to_bf16_sm86(d_norm_buf_, lw.d_ssm_in_q8.qs, lw.d_ssm_in_q8.scales,
+                                            d_ssm_proj_, cfg.mamba_in_proj_dim, H, nullptr, compute_stream_);
+            if (lw.d_ssm_in_dt_bf16 != nullptr) {
+                const int dt_off = cfg.mamba_d_inner + cfg.mamba_conv_dim;
+                kernels::gemv_bf16_sm86(d_norm_buf_, lw.d_ssm_in_dt_bf16, d_ssm_proj_ + dt_off,
+                                        cfg.mamba_num_heads, H, false, nullptr, compute_stream_);
+            }
+        } else {
+            launch_q8_linear_bf16(d_norm_buf_, lw.d_ssm_in_q8, d_ssm_proj_, cfg.mamba_in_proj_dim, H);
+            if (lw.d_ssm_in_dt_bf16 != nullptr) {
+                const int dt_off = cfg.mamba_d_inner + cfg.mamba_conv_dim;
+                kernels::linear_bf16_ldc(cublas_, d_norm_buf_, lw.d_ssm_in_dt_bf16, d_ssm_proj_ + dt_off,
+                                         T, cfg.mamba_num_heads, H, cfg.mamba_in_proj_dim);
+            }
+        }
+    } else if (T == 1) {
         kernels::gemv_bf16_sm86(d_norm_buf_, lw.d_ssm_in, d_ssm_proj_, cfg.mamba_in_proj_dim, H, false, nullptr, compute_stream_);
     } else {
         kernels::linear_bf16(cublas_, d_norm_buf_, lw.d_ssm_in, d_ssm_proj_, T, cfg.mamba_in_proj_dim, H);
@@ -1352,7 +1467,15 @@ void CascadeEngine::forward_mamba_layer(int layer_idx, const bf16_t* d_x_in, int
     kernels::mamba2_gated_group_rmsnorm(
         d_ssm_y_, d_ssm_proj_, lw.d_ssm_norm, d_ssm_normed_,
         T, cfg.mamba_in_proj_dim, cfg.mamba_d_inner, cfg.n_groups, cfg.rms_norm_eps, compute_stream_);
-    if (T == 1) {
+    if (lw.mamba_is_q8) {
+        if (T == 1) {
+            kernels::gemv_q8_0_to_bf16_sm86(d_ssm_normed_, lw.d_ssm_out_q8.qs, lw.d_ssm_out_q8.scales,
+                                            d_x_out, H, cfg.mamba_d_inner, d_x_in, compute_stream_);
+        } else {
+            launch_q8_linear_bf16(d_ssm_normed_, lw.d_ssm_out_q8, d_mixer_out_, H, cfg.mamba_d_inner);
+            kernels::add_residual_bf16(d_x_in, d_mixer_out_, d_x_out, static_cast<int64_t>(T) * H, compute_stream_);
+        }
+    } else if (T == 1) {
         kernels::gemv_bf16_sm86(d_ssm_normed_, lw.d_ssm_out, d_x_out, H, cfg.mamba_d_inner, false, d_x_in, compute_stream_);
     } else {
         kernels::linear_bf16(cublas_, d_ssm_normed_, lw.d_ssm_out, d_mixer_out_, T, H, cfg.mamba_d_inner);

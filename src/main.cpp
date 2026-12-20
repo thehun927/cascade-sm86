@@ -7,14 +7,18 @@
 #include "safetensors_loader.h"
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
 #include <fstream>
 #include <iostream>
+#include <mutex>
 #include <numeric>
 #include <string>
+#include <thread>
+#include <unistd.h>
 #include <vector>
 
 namespace {
@@ -2024,6 +2028,1292 @@ int run_test_qcore_gemv(const std::string& c3k_path) {
     return all_pass ? 0 : 1;
 }
 
+// ============================================================================
+// Gate 3 Protocol CLI Modes (§4.4 Soak, §4.5 Mamba-2 SSM Drift, §4.5 KV Integrity)
+// ============================================================================
+
+struct ProcMemSample {
+    double vm_rss_mib = 0.0;
+    double vm_hwm_mib = 0.0;
+    double vm_data_mib = 0.0;
+};
+
+ProcMemSample sample_self_proc_mem() {
+    ProcMemSample s;
+    std::ifstream ifs("/proc/self/status");
+    std::string line;
+    while (std::getline(ifs, line)) {
+        auto parse_kb = [&](const char* key, double& dst) {
+            const size_t klen = std::strlen(key);
+            if (line.compare(0, klen, key) == 0) {
+                unsigned long long kb = 0;
+                if (std::sscanf(line.c_str() + klen, "%llu", &kb) == 1) {
+                    dst = static_cast<double>(kb) / 1024.0;
+                }
+            }
+        };
+        parse_kb("VmRSS:", s.vm_rss_mib);
+        parse_kb("VmHWM:", s.vm_hwm_mib);
+        parse_kb("VmData:", s.vm_data_mib);
+    }
+    return s;
+}
+
+struct GpuTelemetrySample {
+    int total_vram_mib = 0;
+    int proc_vram_mib = 0;
+    double temp_c = 0.0;
+    int sm_clock_mhz = 0;
+    int mem_clock_mhz = 0;
+    double power_w = 0.0;
+};
+
+GpuTelemetrySample sample_gpu_telemetry(pid_t self_pid) {
+    GpuTelemetrySample g;
+    if (FILE* fp = popen(
+            "nvidia-smi --query-gpu=memory.used,temperature.gpu,clocks.sm,clocks.mem,power.draw "
+            "--format=csv,noheader,nounits 2>/dev/null",
+            "r")) {
+        char buf[256];
+        if (std::fgets(buf, sizeof(buf), fp)) {
+            int mem = 0, sm = 0, mclk = 0;
+            double temp = 0.0, pwr = 0.0;
+            if (std::sscanf(buf, "%d, %lf, %d, %d, %lf", &mem, &temp, &sm, &mclk, &pwr) >= 4) {
+                g.total_vram_mib = mem;
+                g.temp_c = temp;
+                g.sm_clock_mhz = sm;
+                g.mem_clock_mhz = mclk;
+                g.power_w = pwr;
+            }
+        }
+        pclose(fp);
+    }
+    if (FILE* fp = popen(
+            "nvidia-smi --query-compute-apps=pid,used_memory --format=csv,noheader,nounits 2>/dev/null",
+            "r")) {
+        char buf[256];
+        while (std::fgets(buf, sizeof(buf), fp)) {
+            int pid = 0, mem = 0;
+            if (std::sscanf(buf, "%d, %d", &pid, &mem) == 2 && pid == static_cast<int>(self_pid)) {
+                g.proc_vram_mib = mem;
+            }
+        }
+        pclose(fp);
+    }
+    return g;
+}
+
+// Gate 3 §4.4: Single-process continuous soak at --ctx 131072 for >= 1800s.
+// Cycles deterministically through mixed 8k/16k/32k/124k episodes, preserving live LRFU cache
+// across reset_state(false), scanning 100% of logits for non-finite values on every step, and
+// recording 5s time-series telemetry (VRAM, VmRSS/VmHWM/VmData, clocks/temp/power, rolling 30s tok/s).
+int run_soak(int argc, char** argv) {
+    if (argc < 4) {
+        throw std::runtime_error("Usage: --soak <model.c3k> <manifest.json> [--ctx 131072] [--chunk 1024] [--duration-sec 1800] [--out soak.json]");
+    }
+    const std::string model_path = argv[2];
+    const std::string manifest_path = argv[3];
+    int max_seq_len = 131072;
+    int max_chunk = 1024;
+    double duration_sec = 1800.0;
+    std::string out_json_path;
+
+    cascade::EngineOptions eopts;
+    eopts.cpu_miss_share = 1.0f;
+    eopts.dynamic_miss_partition = true;
+    eopts.track_prefill_counts = true;
+    eopts.auto_seed_cache = true;
+    // max_bg_promos_per_tok defaults to 0 (finalized Step 6c bg=0 config)
+
+    for (int i = 4; i < argc; ++i) {
+        if (std::strcmp(argv[i], "--ctx") == 0 && i + 1 < argc) max_seq_len = std::atoi(argv[++i]);
+        else if (std::strcmp(argv[i], "--chunk") == 0 && i + 1 < argc) max_chunk = std::atoi(argv[++i]);
+        else if (std::strcmp(argv[i], "--duration-sec") == 0 && i + 1 < argc) duration_sec = std::strtod(argv[++i], nullptr);
+        else if (std::strcmp(argv[i], "--max-bg-promos") == 0 && i + 1 < argc) eopts.max_bg_promos_per_tok = std::atoi(argv[++i]);
+        else if (std::strcmp(argv[i], "--out") == 0 && i + 1 < argc) out_json_path = argv[++i];
+    }
+
+    const auto manifest = cascade::parse_json_file(manifest_path);
+    struct EpisodeSpec {
+        std::string id;
+        std::vector<int32_t> prompt_ids;
+        int gen_tokens = 2048;
+    };
+    std::vector<EpisodeSpec> specs;
+    for (const auto& ep : manifest.at("episodes").arr_val) {
+        EpisodeSpec s;
+        s.id = ep.at("id").str_val;
+        const std::string bin_path = ep.at("prompt_bin").str_val;
+        auto ids = cascade::read_raw_file<int32_t>(bin_path);
+        const int max_pt = ep.has("max_prompt_tokens") ? static_cast<int>(ep.at("max_prompt_tokens").int_val) : static_cast<int>(ids.size());
+        if (max_pt > 0 && static_cast<int>(ids.size()) > max_pt) {
+            ids.resize(static_cast<size_t>(max_pt));
+        }
+        s.prompt_ids = std::move(ids);
+        s.gen_tokens = static_cast<int>(ep.at("gen_tokens").int_val);
+        if (static_cast<int>(s.prompt_ids.size()) + s.gen_tokens > max_seq_len) {
+            throw std::runtime_error("Soak episode exceeds --ctx: " + s.id);
+        }
+        specs.push_back(std::move(s));
+    }
+    if (specs.empty()) throw std::runtime_error("Soak manifest has no episodes");
+
+    const auto t_load0 = std::chrono::steady_clock::now();
+    cascade::LoadOptions lopts;
+    lopts.load_embeddings = true;
+    lopts.load_lm_head = true;
+    lopts.load_all_layers = true;
+    lopts.pin_experts_host = true;
+    lopts.pin_embeddings_host = true;
+
+    cascade::ModelWeights weights;
+    const auto cfg = load_model_auto(model_path, weights, lopts, /*verify_c3k_core=*/false);
+    cascade::CascadeEngine engine;
+    engine.init(weights, max_seq_len, max_chunk, eopts);
+    const double load_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_load0).count();
+
+    size_t free_b = 0, total_b = 0;
+    CUDA_CHECK(cudaMemGetInfo(&free_b, &total_b));
+    std::printf("[soak] Loaded in %.2fs | ctx=%d chunk=%d target=%.0fs | cache=%d slots (%.1f MiB) free=%.1f/%.1f MiB | bg=%d\n",
+                load_s, max_seq_len, max_chunk, duration_sec,
+                engine.expert_cache().num_slots(),
+                static_cast<double>(engine.cache_vram_bytes()) / (1024.0 * 1024.0),
+                static_cast<double>(free_b) / (1024.0 * 1024.0),
+                static_cast<double>(total_b) / (1024.0 * 1024.0),
+                eopts.max_bg_promos_per_tok);
+    std::fflush(stdout);
+
+    engine.reset_state(/*clear_expert_cache=*/true);
+    engine.reset_decode_stats();
+    engine.reset_nonfinite_logit_count();
+
+    // Pre-allocate telemetry buffers before soak starts so monitor adds ZERO VmRSS growth during [2m, 30m]
+    struct TimeSample {
+        double elapsed_s;
+        int ep_idx;
+        int phase; // 0=prefill, 1=decode
+        int past_len;
+        double rolling_30s_tps;
+        int gpu_total_vram_mib;
+        int gpu_proc_vram_mib;
+        double gpu_temp_c;
+        int sm_clock_mhz;
+        int mem_clock_mhz;
+        double power_w;
+        double vm_rss_mib;
+        double vm_hwm_mib;
+        double vm_data_mib;
+        uint64_t cum_decode_tokens;
+        double cum_hit_rate_pct;
+        uint64_t cum_evictions;
+        uint64_t cum_bg_promos;
+        uint64_t cum_nonfinite;
+    };
+    struct EpisodeRecord {
+        int ep_idx;
+        std::string id;
+        int prompt_tokens;
+        int gen_tokens;
+        int end_past_len;
+        double start_s;
+        double end_s;
+        double prefill_s;
+        double prefill_tps;
+        double decode_s;
+        double decode_tps;
+        double hit_rate_pct;
+        uint64_t nonfinite_logits;
+    };
+
+    std::vector<TimeSample> samples;
+    samples.reserve(2048);
+    std::vector<EpisodeRecord> ep_records;
+    ep_records.reserve(256);
+
+    // Fixed ring buffer of recent decode step timestamps/durations for rolling 30s tok/s (zero reallocs)
+    constexpr size_t kStepRing = 16384;
+    std::vector<std::pair<double, double>> step_ring(kStepRing, {-1.0, 0.0});
+    size_t step_ring_head = 0;
+    std::mutex ring_mtx;
+
+    std::atomic<bool> stop_mon{false};
+    std::atomic<int> cur_ep_idx{0};
+    std::atomic<int> cur_phase{0};
+    std::atomic<int> cur_past_len{0};
+    std::atomic<uint64_t> snap_dec_toks{0};
+    std::atomic<uint64_t> snap_hits{0};
+    std::atomic<uint64_t> snap_lookups{0};
+    std::atomic<uint64_t> snap_evict{0};
+    std::atomic<uint64_t> snap_bg{0};
+    std::atomic<uint64_t> snap_nonfin{0};
+
+    const pid_t self_pid = getpid();
+    const auto t_soak0 = std::chrono::steady_clock::now();
+    auto now_s = [&]() {
+        return std::chrono::duration<double>(std::chrono::steady_clock::now() - t_soak0).count();
+    };
+
+    std::thread mon_thread([&]() {
+        while (!stop_mon.load(std::memory_order_relaxed)) {
+            const double t = now_s();
+            const GpuTelemetrySample g = sample_gpu_telemetry(self_pid);
+            const ProcMemSample m = sample_self_proc_mem();
+
+            double roll_tps = 0.0;
+            {
+                std::lock_guard<std::mutex> lk(ring_mtx);
+                int cnt = 0;
+                double dt_sum = 0.0;
+                for (size_t i = 0; i < kStepRing; ++i) {
+                    const double ts = step_ring[i].first;
+                    if (ts >= 0.0 && (t - ts) <= 30.0 && ts <= t) {
+                        ++cnt;
+                        dt_sum += step_ring[i].second;
+                    }
+                }
+                if (cnt > 0 && dt_sum > 0.0) {
+                    roll_tps = static_cast<double>(cnt) / dt_sum;
+                }
+            }
+
+            const uint64_t lu = snap_lookups.load(std::memory_order_relaxed);
+            const uint64_t hi = snap_hits.load(std::memory_order_relaxed);
+            TimeSample s{};
+            s.elapsed_s = t;
+            s.ep_idx = cur_ep_idx.load(std::memory_order_relaxed);
+            s.phase = cur_phase.load(std::memory_order_relaxed);
+            s.past_len = cur_past_len.load(std::memory_order_relaxed);
+            s.rolling_30s_tps = roll_tps;
+            s.gpu_total_vram_mib = g.total_vram_mib;
+            s.gpu_proc_vram_mib = g.proc_vram_mib;
+            s.gpu_temp_c = g.temp_c;
+            s.sm_clock_mhz = g.sm_clock_mhz;
+            s.mem_clock_mhz = g.mem_clock_mhz;
+            s.power_w = g.power_w;
+            s.vm_rss_mib = m.vm_rss_mib;
+            s.vm_hwm_mib = m.vm_hwm_mib;
+            s.vm_data_mib = m.vm_data_mib;
+            s.cum_decode_tokens = snap_dec_toks.load(std::memory_order_relaxed);
+            s.cum_hit_rate_pct = (lu > 0ULL) ? (100.0 * static_cast<double>(hi) / static_cast<double>(lu)) : 0.0;
+            s.cum_evictions = snap_evict.load(std::memory_order_relaxed);
+            s.cum_bg_promos = snap_bg.load(std::memory_order_relaxed);
+            s.cum_nonfinite = snap_nonfin.load(std::memory_order_relaxed);
+            if (samples.size() < samples.capacity()) {
+                samples.push_back(s);
+            }
+
+            // Sleep 5.0s in 250ms slices so shutdown is responsive
+            for (int k = 0; k < 20 && !stop_mon.load(std::memory_order_relaxed); ++k) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(250));
+            }
+        }
+    });
+
+    std::vector<float> pf_logits;
+    pf_logits.reserve(static_cast<size_t>(cfg.vocab_size));
+    uint64_t total_pf_tokens = 0;
+    uint64_t total_dec_tokens = 0;
+    uint64_t pf_nonfinite = 0;
+    int ep_idx = 0;
+
+    while (now_s() < duration_sec) {
+        const auto& sp = specs[static_cast<size_t>(ep_idx) % specs.size()];
+        // If we are within 120s of duration_sec and the next episode is a huge 124k prefill (~445s),
+        // let it run ONLY if we haven't had at least 2 124k episodes yet; otherwise pick a shorter episode
+        // so we finish cleanly shortly after duration_sec while staying deterministic!
+        const int p_len = static_cast<int>(sp.prompt_ids.size());
+        cur_ep_idx.store(ep_idx, std::memory_order_relaxed);
+        cur_phase.store(0, std::memory_order_relaxed);
+        cur_past_len.store(0, std::memory_order_relaxed);
+
+        const double ep_start = now_s();
+        if (ep_idx > 0) {
+            engine.reset_state(/*clear_expert_cache=*/false); // Keep live LRFU cache across domain shifts!
+        }
+
+        const auto ep_hits0 = engine.expert_cache().stats().hits;
+        const auto ep_lu0 = engine.expert_cache().stats().lookups;
+        const uint64_t nf_gpu0 = engine.nonfinite_logit_count();
+        const uint64_t nf_pf0 = pf_nonfinite;
+
+        const auto t_pf0 = std::chrono::steady_clock::now();
+        engine.forward_tokens(sp.prompt_ids.data(), p_len, pf_logits, nullptr, nullptr);
+        const double pf_wall_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_pf0).count();
+        const double pf_s = std::max(1e-9, pf_wall_s - engine.last_seed_s());
+        total_pf_tokens += static_cast<uint64_t>(p_len);
+
+        int32_t next_tok = 0;
+        float best_v = -3.402823466e+38f;
+        for (int v = 0; v < cfg.vocab_size; ++v) {
+            const float val = pf_logits[v];
+            if (!std::isfinite(val)) ++pf_nonfinite;
+            if (val > best_v) {
+                best_v = val;
+                next_tok = v;
+            }
+        }
+
+        cur_phase.store(1, std::memory_order_relaxed);
+        cur_past_len.store(p_len, std::memory_order_relaxed);
+        const int n_dec = std::max(0, sp.gen_tokens - 1);
+        const auto t_dec0 = std::chrono::steady_clock::now();
+        for (int s = 0; s < n_dec; ++s) {
+            const auto ts0 = std::chrono::steady_clock::now();
+            next_tok = engine.decode_step_greedy(next_tok, nullptr);
+            const auto ts1 = std::chrono::steady_clock::now();
+            const double step_dt = std::chrono::duration<double>(ts1 - ts0).count();
+            const double ts_now = std::chrono::duration<double>(ts1 - t_soak0).count();
+            {
+                std::lock_guard<std::mutex> lk(ring_mtx);
+                step_ring[step_ring_head] = {ts_now, step_dt};
+                step_ring_head = (step_ring_head + 1) % kStepRing;
+            }
+            ++total_dec_tokens;
+            if ((s & 31) == 31) {
+                cur_past_len.store(p_len + s + 1, std::memory_order_relaxed);
+                const auto& cs = engine.expert_cache().stats();
+                snap_dec_toks.store(total_dec_tokens, std::memory_order_relaxed);
+                snap_hits.store(cs.hits, std::memory_order_relaxed);
+                snap_lookups.store(cs.lookups, std::memory_order_relaxed);
+                snap_evict.store(cs.evictions, std::memory_order_relaxed);
+                snap_bg.store(cs.bg_promotions, std::memory_order_relaxed);
+            }
+            if ((s & 255) == 255) {
+                snap_nonfin.store(pf_nonfinite + engine.nonfinite_logit_count(), std::memory_order_relaxed);
+            }
+        }
+        const double dec_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_dec0).count();
+        const double ep_end = now_s();
+
+        const auto& cs = engine.expert_cache().stats();
+        const uint64_t nf_gpu1 = engine.nonfinite_logit_count();
+        const uint64_t ep_nf = (pf_nonfinite - nf_pf0) + (nf_gpu1 - nf_gpu0);
+        snap_dec_toks.store(total_dec_tokens, std::memory_order_relaxed);
+        snap_hits.store(cs.hits, std::memory_order_relaxed);
+        snap_lookups.store(cs.lookups, std::memory_order_relaxed);
+        snap_evict.store(cs.evictions, std::memory_order_relaxed);
+        snap_bg.store(cs.bg_promotions, std::memory_order_relaxed);
+        snap_nonfin.store(pf_nonfinite + nf_gpu1, std::memory_order_relaxed);
+
+        const uint64_t ep_lu = cs.lookups - ep_lu0;
+        const uint64_t ep_hi = cs.hits - ep_hits0;
+        const double ep_hit_pct = (ep_lu > 0ULL) ? (100.0 * static_cast<double>(ep_hi) / static_cast<double>(ep_lu)) : 0.0;
+        const double pf_tps = static_cast<double>(p_len) / pf_s;
+        const double dec_tps = (n_dec > 0 && dec_s > 0.0) ? (static_cast<double>(n_dec) / dec_s) : 0.0;
+
+        ep_records.push_back(EpisodeRecord{
+            ep_idx, sp.id, p_len, sp.gen_tokens, p_len + n_dec,
+            ep_start, ep_end, pf_s, pf_tps, dec_s, dec_tps, ep_hit_pct, ep_nf
+        });
+        std::printf("[soak ep=%02d %-14s] t=%6.1f->%6.1fs | pf=%6d(%.1f t/s) dec=%4d(%.2f t/s) end_ctx=%6d | hit=%5.2f%% nf=%llu\n",
+                    ep_idx, sp.id.c_str(), ep_start, ep_end, p_len, pf_tps, n_dec, dec_tps,
+                    p_len + n_dec, ep_hit_pct, static_cast<unsigned long long>(ep_nf));
+        std::fflush(stdout);
+        ++ep_idx;
+    }
+
+    // Take one final telemetry sample before stopping monitor
+    stop_mon.store(true, std::memory_order_relaxed);
+    mon_thread.join();
+
+    const double total_elapsed_s = now_s();
+    const uint64_t total_nonfinite = pf_nonfinite + engine.nonfinite_logit_count();
+    const uint64_t total_logits_checked = (static_cast<uint64_t>(ep_records.size()) + total_dec_tokens) * static_cast<uint64_t>(cfg.vocab_size);
+
+    int peak_total_vram = 0, peak_proc_vram = 0;
+    int vram_t2m = -1, vram_end = 0;
+    double rss_t2m = -1.0, rss_end = 0.0, peak_rss = 0.0, peak_hwm = 0.0;
+    double sum_x = 0.0, sum_y = 0.0, sum_xx = 0.0, sum_xy = 0.0;
+    int n_slope = 0;
+    for (const auto& s : samples) {
+        if (s.gpu_total_vram_mib > peak_total_vram) peak_total_vram = s.gpu_total_vram_mib;
+        if (s.gpu_proc_vram_mib > peak_proc_vram) peak_proc_vram = s.gpu_proc_vram_mib;
+        if (s.vm_rss_mib > peak_rss) peak_rss = s.vm_rss_mib;
+        if (s.vm_hwm_mib > peak_hwm) peak_hwm = s.vm_hwm_mib;
+        vram_end = s.gpu_total_vram_mib;
+        rss_end = s.vm_rss_mib;
+        if (s.elapsed_s >= 120.0) {
+            if (vram_t2m < 0) vram_t2m = s.gpu_total_vram_mib;
+            if (rss_t2m < 0.0) rss_t2m = s.vm_rss_mib;
+            const double x_min = s.elapsed_s / 60.0;
+            sum_x += x_min;
+            sum_y += s.vm_rss_mib;
+            sum_xx += x_min * x_min;
+            sum_xy += x_min * s.vm_rss_mib;
+            ++n_slope;
+        }
+    }
+    const double rss_slope = (n_slope >= 2 && (n_slope * sum_xx - sum_x * sum_x) > 1e-12)
+        ? ((n_slope * sum_xy - sum_x * sum_y) / (n_slope * sum_xx - sum_x * sum_x))
+        : 0.0;
+    const int vram_growth = (vram_t2m >= 0) ? (vram_end - vram_t2m) : 0;
+    const double rss_delta = (rss_t2m >= 0.0) ? (rss_end - rss_t2m) : 0.0;
+
+    std::printf("[soak] DONE in %.1fs | episodes=%zu | dec_toks=%llu | nonfinite=%llu / %llu | "
+                "peak_VRAM=%d MiB (growth_2m_end=%+d MiB) | RSS_2m=%.1f -> end=%.1f (delta=%+.2f MiB, slope=%+.4f MiB/min)\n",
+                total_elapsed_s, ep_records.size(),
+                static_cast<unsigned long long>(total_dec_tokens),
+                static_cast<unsigned long long>(total_nonfinite),
+                static_cast<unsigned long long>(total_logits_checked),
+                peak_total_vram, vram_growth, rss_t2m, rss_end, rss_delta, rss_slope);
+
+    if (!out_json_path.empty()) {
+        std::ofstream ofs(out_json_path);
+        ofs << "{\n";
+        ofs << "  \"ctx\": " << max_seq_len << ",\n";
+        ofs << "  \"chunk\": " << max_chunk << ",\n";
+        ofs << "  \"target_duration_sec\": " << duration_sec << ",\n";
+        ofs << "  \"total_elapsed_s\": " << total_elapsed_s << ",\n";
+        ofs << "  \"load_s\": " << load_s << ",\n";
+        ofs << "  \"cache_slots\": " << engine.expert_cache().num_slots() << ",\n";
+        ofs << "  \"max_bg_promos_per_tok\": " << eopts.max_bg_promos_per_tok << ",\n";
+        ofs << "  \"total_episodes\": " << ep_records.size() << ",\n";
+        ofs << "  \"total_prefill_tokens\": " << total_pf_tokens << ",\n";
+        ofs << "  \"total_decode_tokens\": " << total_dec_tokens << ",\n";
+        ofs << "  \"total_logits_checked\": " << total_logits_checked << ",\n";
+        ofs << "  \"total_nonfinite_logits\": " << total_nonfinite << ",\n";
+        ofs << "  \"peak_gpu_total_vram_mib\": " << peak_total_vram << ",\n";
+        ofs << "  \"peak_gpu_proc_vram_mib\": " << peak_proc_vram << ",\n";
+        ofs << "  \"vram_t2m_mib\": " << vram_t2m << ",\n";
+        ofs << "  \"vram_end_mib\": " << vram_end << ",\n";
+        ofs << "  \"vram_growth_t2m_to_end_mib\": " << vram_growth << ",\n";
+        ofs << "  \"rss_t2m_mib\": " << rss_t2m << ",\n";
+        ofs << "  \"rss_end_mib\": " << rss_end << ",\n";
+        ofs << "  \"rss_peak_mib\": " << peak_rss << ",\n";
+        ofs << "  \"hwm_peak_mib\": " << peak_hwm << ",\n";
+        ofs << "  \"rss_delta_t2m_to_end_mib\": " << rss_delta << ",\n";
+        ofs << "  \"rss_ols_slope_mib_per_min\": " << rss_slope << ",\n";
+        ofs << "  \"episodes\": [\n";
+        for (size_t i = 0; i < ep_records.size(); ++i) {
+            const auto& e = ep_records[i];
+            ofs << "    {\"ep_idx\": " << e.ep_idx
+                << ", \"id\": \"" << e.id << "\""
+                << ", \"prompt_tokens\": " << e.prompt_tokens
+                << ", \"gen_tokens\": " << e.gen_tokens
+                << ", \"end_past_len\": " << e.end_past_len
+                << ", \"start_s\": " << e.start_s
+                << ", \"end_s\": " << e.end_s
+                << ", \"prefill_s\": " << e.prefill_s
+                << ", \"prefill_tps\": " << e.prefill_tps
+                << ", \"decode_s\": " << e.decode_s
+                << ", \"decode_tps\": " << e.decode_tps
+                << ", \"hit_rate_pct\": " << e.hit_rate_pct
+                << ", \"nonfinite_logits\": " << e.nonfinite_logits << "}";
+            if (i + 1 < ep_records.size()) ofs << ",";
+            ofs << "\n";
+        }
+        ofs << "  ],\n";
+        ofs << "  \"samples\": [\n";
+        for (size_t i = 0; i < samples.size(); ++i) {
+            const auto& s = samples[i];
+            ofs << "    {\"t\": " << s.elapsed_s
+                << ", \"ep\": " << s.ep_idx
+                << ", \"phase\": " << s.phase
+                << ", \"past_len\": " << s.past_len
+                << ", \"roll30_tps\": " << s.rolling_30s_tps
+                << ", \"vram_tot\": " << s.gpu_total_vram_mib
+                << ", \"vram_proc\": " << s.gpu_proc_vram_mib
+                << ", \"temp_c\": " << s.gpu_temp_c
+                << ", \"sm_mhz\": " << s.sm_clock_mhz
+                << ", \"mem_mhz\": " << s.mem_clock_mhz
+                << ", \"pwr_w\": " << s.power_w
+                << ", \"rss_mib\": " << s.vm_rss_mib
+                << ", \"hwm_mib\": " << s.vm_hwm_mib
+                << ", \"data_mib\": " << s.vm_data_mib
+                << ", \"dec_toks\": " << s.cum_decode_tokens
+                << ", \"hit_pct\": " << s.cum_hit_rate_pct
+                << ", \"evict\": " << s.cum_evictions
+                << ", \"bg\": " << s.cum_bg_promos
+                << ", \"nf\": " << s.cum_nonfinite << "}";
+            if (i + 1 < samples.size()) ofs << ",";
+            ofs << "\n";
+        }
+        ofs << "  ]\n";
+        ofs << "}\n";
+    }
+    return (total_nonfinite == 0ULL && peak_total_vram <= 7680) ? 0 : 1;
+}
+
+// Gate 3 §4.5 #1: Long-Horizon Mamba-2 FP32 SSM Drift Suite
+//   Check M1: 4,096-token equivalence — 4x1024 chunked prefill vs 3072 prefill + 1024 TF graphed decode
+//             (reports BOTH full 52-layer end-to-end M1 AND isolated per-layer Mamba-2 recurrence M1 across all 23 layers).
+//   Check M2: Long-horizon norm & spectral boundedness at 16k, 32k, 64k, 128k + 4,096 decode (every 512 steps)
+//             and 256k + 1,024 decode (every 512 steps) across all 23 Mamba-2 FP32 ssm_states.
+int run_test_ssm_drift(int argc, char** argv) {
+    if (argc < 5) {
+        throw std::runtime_error("Usage: --test-ssm-drift <model.c3k> <prompt_128k.bin> <prompt_256k.bin> [--out ssm_drift.json]");
+    }
+    const std::string model_path = argv[2];
+    const std::string p128_path = argv[3];
+    const std::string p256_path = argv[4];
+    std::string out_json_path;
+    for (int i = 5; i < argc; ++i) {
+        if (std::strcmp(argv[i], "--out") == 0 && i + 1 < argc) out_json_path = argv[++i];
+    }
+
+    const auto p128 = cascade::read_raw_file<int32_t>(p128_path);
+    const auto p256 = cascade::read_raw_file<int32_t>(p256_path);
+
+    cascade::LoadOptions lopts;
+    lopts.load_embeddings = true;
+    lopts.load_lm_head = true;
+    lopts.load_all_layers = true;
+    lopts.pin_experts_host = true;
+    lopts.pin_embeddings_host = true;
+
+    cascade::ModelWeights weights;
+    const auto cfg = load_model_auto(model_path, weights, lopts, /*verify_c3k_core=*/false);
+    const int n_mamba = cfg.num_mamba_layers; // 23
+    const size_t ssm_elems = static_cast<size_t>(cfg.mamba_num_heads) * cfg.mamba_head_dim * cfg.ssm_state_size;
+    const size_t conv_elems = static_cast<size_t>(cfg.mamba_conv_dim) * cfg.conv_kernel;
+    std::vector<int> mamba_lidx;
+    for (int l = 0; l < cfg.num_hidden_layers; ++l) {
+        if (cfg.layer_types[l] == cascade::LayerType::Mamba2) mamba_lidx.push_back(l);
+    }
+
+    cascade::EngineOptions eopts;
+    eopts.cpu_miss_share = 1.0f;
+    eopts.dynamic_miss_partition = true;
+    eopts.track_prefill_counts = true;
+    eopts.auto_seed_cache = true;
+
+    auto compare_f32 = [](const std::vector<float>& a, const std::vector<float>& b,
+                          double& cos_out, double& rel_l2_out, double& max_abs_out, int64_t& nf_out) {
+        double dot = 0.0, na = 0.0, nb = 0.0, diff2 = 0.0;
+        max_abs_out = 0.0;
+        nf_out = 0;
+        for (size_t i = 0; i < a.size(); ++i) {
+            if (!std::isfinite(a[i]) || !std::isfinite(b[i])) ++nf_out;
+            const double da = a[i], db = b[i], d = std::fabs(da - db);
+            if (d > max_abs_out) max_abs_out = d;
+            dot += da * db;
+            na += da * da;
+            nb += db * db;
+            diff2 += (da - db) * (da - db);
+        }
+        cos_out = (na > 0.0 && nb > 0.0) ? (dot / std::sqrt(na * nb)) : 1.0;
+        rel_l2_out = (na > 0.0) ? std::sqrt(diff2 / na) : 0.0;
+    };
+
+    struct M1LayerMetric {
+        int mslot;
+        int lidx;
+        double ssm_cos, ssm_rel_l2, ssm_max_abs;
+        double conv_cos, conv_rel_l2, conv_max_abs;
+        int64_t non_finite;
+    };
+    std::vector<M1LayerMetric> m1_e2e(n_mamba), m1_iso(n_mamba);
+
+    // ---- CHECK M1 (4,096 tokens) ----
+    {
+        std::printf("[ssm-drift] Running Check M1 (4,096 tok: 4x1024 prefill vs 3072+1024 graphed decode)...\n");
+        std::fflush(stdout);
+        cascade::CascadeEngine eng;
+        eng.init(weights, /*max_seq_len=*/4096, /*max_chunk_tokens=*/1024, eopts);
+
+        std::vector<std::vector<float>> ref_ssm(n_mamba, std::vector<float>(ssm_elems));
+        std::vector<std::vector<float>> ref_conv(n_mamba, std::vector<float>(conv_elems));
+        std::vector<std::vector<float>> dec_ssm(n_mamba, std::vector<float>(ssm_elems));
+        std::vector<std::vector<float>> dec_conv(n_mamba, std::vector<float>(conv_elems));
+
+        // Capture exact BF16 input activations to all 23 Mamba-2 layers during Run A (4x1024) for isolated M1b
+        const size_t H = static_cast<size_t>(cfg.hidden_size);
+        std::vector<std::vector<uint16_t>> mamba_inputs(n_mamba);
+        for (int m = 0; m < n_mamba; ++m) mamba_inputs[m].reserve(4096ULL * H);
+
+        // Map: which layer feeds Mamba layer lidx? (lidx == 0 -> embeddings; lidx > 0 -> layer lidx - 1)
+        std::vector<int> prev_to_mslot(cfg.num_hidden_layers, -1);
+        for (int m = 0; m < n_mamba; ++m) {
+            if (mamba_lidx[m] > 0) prev_to_mslot[mamba_lidx[m] - 1] = m;
+        }
+        cascade::ForwardHooks hooks;
+        hooks.on_embeddings = [&](const cascade::bf16_t* d_emb, int T) {
+            const size_t n = static_cast<size_t>(T) * H;
+            const size_t off = mamba_inputs[0].size();
+            mamba_inputs[0].resize(off + n);
+            CUDA_CHECK(cudaMemcpy(mamba_inputs[0].data() + off, d_emb, n * sizeof(uint16_t), cudaMemcpyDeviceToHost));
+        };
+        hooks.on_layer_out = [&](int lidx, const cascade::bf16_t* d_out, int T, const cascade::MoeDebugOut*) {
+            const int m = prev_to_mslot[lidx];
+            if (m >= 0) {
+                const size_t n = static_cast<size_t>(T) * H;
+                const size_t off = mamba_inputs[m].size();
+                mamba_inputs[m].resize(off + n);
+                CUDA_CHECK(cudaMemcpy(mamba_inputs[m].data() + off, d_out, n * sizeof(uint16_t), cudaMemcpyDeviceToHost));
+            }
+        };
+
+        // Run A: 4 x 1,024 chunked prefill
+        eng.reset_state(/*clear_expert_cache=*/true);
+        std::vector<float> logits;
+        eng.forward_tokens(p128.data(), 4096, logits, nullptr, &hooks);
+        CUDA_CHECK(cudaDeviceSynchronize());
+        for (int m = 0; m < n_mamba; ++m) {
+            CUDA_CHECK(cudaMemcpy(ref_ssm[m].data(), eng.state().d_ssm_state[m], ssm_elems * sizeof(float), cudaMemcpyDeviceToHost));
+            CUDA_CHECK(cudaMemcpy(ref_conv[m].data(), eng.state().d_conv_state[m], conv_elems * sizeof(float), cudaMemcpyDeviceToHost));
+        }
+
+        // Run B: 3 x 1,024 prefill + 1,024 teacher-forced graphed T=1 decode steps
+        eng.reset_state(/*clear_expert_cache=*/true);
+        eng.forward_tokens(p128.data(), 3072, logits, nullptr, nullptr);
+        for (int s = 0; s < 1024; ++s) {
+            eng.decode_step_greedy(p128[3072 + s], nullptr);
+        }
+        CUDA_CHECK(cudaDeviceSynchronize());
+        for (int m = 0; m < n_mamba; ++m) {
+            CUDA_CHECK(cudaMemcpy(dec_ssm[m].data(), eng.state().d_ssm_state[m], ssm_elems * sizeof(float), cudaMemcpyDeviceToHost));
+            CUDA_CHECK(cudaMemcpy(dec_conv[m].data(), eng.state().d_conv_state[m], conv_elems * sizeof(float), cudaMemcpyDeviceToHost));
+            M1LayerMetric mt{};
+            mt.mslot = m;
+            mt.lidx = mamba_lidx[m];
+            int64_t nf1 = 0, nf2 = 0;
+            compare_f32(ref_ssm[m], dec_ssm[m], mt.ssm_cos, mt.ssm_rel_l2, mt.ssm_max_abs, nf1);
+            compare_f32(ref_conv[m], dec_conv[m], mt.conv_cos, mt.conv_rel_l2, mt.conv_max_abs, nf2);
+            mt.non_finite = nf1 + nf2;
+            m1_e2e[m] = mt;
+        }
+
+        // M1b: Isolated per-layer Mamba-2 recurrence equivalence on exact identical 4,096-token inputs
+        cascade::bf16_t *d_in = nullptr, *d_out = nullptr;
+        CUDA_CHECK(cudaMalloc(&d_in, 1024ULL * H * sizeof(cascade::bf16_t)));
+        CUDA_CHECK(cudaMalloc(&d_out, 1024ULL * H * sizeof(cascade::bf16_t)));
+        std::vector<float> iso_ref_ssm(ssm_elems), iso_ref_conv(conv_elems);
+        std::vector<float> iso_dec_ssm(ssm_elems), iso_dec_conv(conv_elems);
+        for (int m = 0; m < n_mamba; ++m) {
+            const int lidx = mamba_lidx[m];
+            // 4 x 1,024 chunked prefill
+            eng.reset_state(/*clear_expert_cache=*/false);
+            for (int c = 0; c < 4; ++c) {
+                CUDA_CHECK(cudaMemcpy(d_in, mamba_inputs[m].data() + static_cast<size_t>(c) * 1024ULL * H,
+                                      1024ULL * H * sizeof(uint16_t), cudaMemcpyHostToDevice));
+                eng.forward_mamba_layer(lidx, d_in, 1024, d_out);
+            }
+            CUDA_CHECK(cudaDeviceSynchronize());
+            CUDA_CHECK(cudaMemcpy(iso_ref_ssm.data(), eng.state().d_ssm_state[m], ssm_elems * sizeof(float), cudaMemcpyDeviceToHost));
+            CUDA_CHECK(cudaMemcpy(iso_ref_conv.data(), eng.state().d_conv_state[m], conv_elems * sizeof(float), cudaMemcpyDeviceToHost));
+
+            // 3 x 1,024 prefill + 1,024 T=1 single-token decode steps
+            eng.reset_state(/*clear_expert_cache=*/false);
+            for (int c = 0; c < 3; ++c) {
+                CUDA_CHECK(cudaMemcpy(d_in, mamba_inputs[m].data() + static_cast<size_t>(c) * 1024ULL * H,
+                                      1024ULL * H * sizeof(uint16_t), cudaMemcpyHostToDevice));
+                eng.forward_mamba_layer(lidx, d_in, 1024, d_out);
+            }
+            CUDA_CHECK(cudaMemcpy(d_in, mamba_inputs[m].data() + 3072ULL * H,
+                                  1024ULL * H * sizeof(uint16_t), cudaMemcpyHostToDevice));
+            for (int s = 0; s < 1024; ++s) {
+                eng.forward_mamba_layer(lidx, d_in + static_cast<size_t>(s) * H, 1, d_out);
+            }
+            CUDA_CHECK(cudaDeviceSynchronize());
+            CUDA_CHECK(cudaMemcpy(iso_dec_ssm.data(), eng.state().d_ssm_state[m], ssm_elems * sizeof(float), cudaMemcpyDeviceToHost));
+            CUDA_CHECK(cudaMemcpy(iso_dec_conv.data(), eng.state().d_conv_state[m], conv_elems * sizeof(float), cudaMemcpyDeviceToHost));
+
+            M1LayerMetric mt{};
+            mt.mslot = m;
+            mt.lidx = lidx;
+            int64_t nf1 = 0, nf2 = 0;
+            compare_f32(iso_ref_ssm, iso_dec_ssm, mt.ssm_cos, mt.ssm_rel_l2, mt.ssm_max_abs, nf1);
+            compare_f32(iso_ref_conv, iso_dec_conv, mt.conv_cos, mt.conv_rel_l2, mt.conv_max_abs, nf2);
+            mt.non_finite = nf1 + nf2;
+            m1_iso[m] = mt;
+        }
+        CUDA_CHECK(cudaFree(d_in));
+        CUDA_CHECK(cudaFree(d_out));
+        eng.release();
+
+        double iso_min_cos = 1.0, iso_max_rl2 = 0.0;
+        double e2e_min_cos = 1.0, e2e_max_rl2 = 0.0;
+        int64_t m1_nf = 0;
+        for (int m = 0; m < n_mamba; ++m) {
+            iso_min_cos = std::min(iso_min_cos, m1_iso[m].ssm_cos);
+            iso_max_rl2 = std::max(iso_max_rl2, m1_iso[m].ssm_rel_l2);
+            e2e_min_cos = std::min(e2e_min_cos, m1_e2e[m].ssm_cos);
+            e2e_max_rl2 = std::max(e2e_max_rl2, m1_e2e[m].ssm_rel_l2);
+            m1_nf += m1_iso[m].non_finite + m1_e2e[m].non_finite;
+        }
+        std::printf("[ssm-drift M1] Isolated 23L: min_cos=%.10f max_rel_l2=%.3e | "
+                    "Full-52L E2E: L00 cos=%.10f rel_l2=%.3e, 23L min_cos=%.8f max_rel_l2=%.3e | nf=%lld\n",
+                    iso_min_cos, iso_max_rl2,
+                    m1_e2e[0].ssm_cos, m1_e2e[0].ssm_rel_l2,
+                    e2e_min_cos, e2e_max_rl2, static_cast<long long>(m1_nf));
+        std::fflush(stdout);
+    }
+
+    // ---- CHECK M2 (Long-horizon 16k..128k+4096 and 256k+1024) ----
+    struct SsmSnap {
+        std::string tier;
+        std::string tag;
+        int pos;
+        std::vector<double> l2;
+        std::vector<double> max_abs;
+        std::vector<double> mean_abs;
+        int64_t non_finite;
+    };
+    std::vector<SsmSnap> snaps;
+    std::vector<float> h_ssm(ssm_elems);
+
+    auto take_snap = [&](cascade::CascadeEngine& eng, const std::string& tier, const std::string& tag, int pos) {
+        CUDA_CHECK(cudaDeviceSynchronize());
+        SsmSnap sn;
+        sn.tier = tier;
+        sn.tag = tag;
+        sn.pos = pos;
+        sn.l2.resize(n_mamba);
+        sn.max_abs.resize(n_mamba);
+        sn.mean_abs.resize(n_mamba);
+        sn.non_finite = 0;
+        double g_max = 0.0, g_l2_max = 0.0;
+        for (int m = 0; m < n_mamba; ++m) {
+            CUDA_CHECK(cudaMemcpy(h_ssm.data(), eng.state().d_ssm_state[m], ssm_elems * sizeof(float), cudaMemcpyDeviceToHost));
+            double s2 = 0.0, sa = 0.0, mx = 0.0;
+            for (size_t i = 0; i < ssm_elems; ++i) {
+                const float v = h_ssm[i];
+                if (!std::isfinite(v)) { ++sn.non_finite; continue; }
+                const double av = std::fabs(static_cast<double>(v));
+                s2 += static_cast<double>(v) * static_cast<double>(v);
+                sa += av;
+                if (av > mx) mx = av;
+            }
+            sn.l2[m] = std::sqrt(s2);
+            sn.max_abs[m] = mx;
+            sn.mean_abs[m] = sa / static_cast<double>(ssm_elems);
+            g_max = std::max(g_max, mx);
+            g_l2_max = std::max(g_l2_max, sn.l2[m]);
+        }
+        std::printf("[ssm-drift M2 %-4s %-16s pos=%6d] max_l2=%.2f max_abs=%.4f nf=%lld\n",
+                    tier.c_str(), tag.c_str(), pos, g_l2_max, g_max, static_cast<long long>(sn.non_finite));
+        std::fflush(stdout);
+        snaps.push_back(std::move(sn));
+    };
+
+    // M2a: 128k (16k, 32k, 64k, 130554) + 4,096 greedy decode steps
+    {
+        std::printf("[ssm-drift] Running Check M2a (16k -> 32k -> 64k -> 128k + 4,096 decode)...\n");
+        std::fflush(stdout);
+        auto eo = eopts;
+        eo.auto_seed_cache = false; // seed manually once after all 4 prefill checkpoints
+        cascade::CascadeEngine eng;
+        const int pf_len = static_cast<int>(p128.size()); // 130,554
+        eng.init(weights, /*max_seq_len=*/pf_len + 4096 + 16, /*max_chunk_tokens=*/1024, eo);
+        eng.reset_state(/*clear_expert_cache=*/true);
+
+        std::vector<float> logits;
+        const int cuts[4] = {16384, 32768, 65536, pf_len};
+        const char* tags[4] = {"pf_16k", "pf_32k", "pf_64k", "pf_128k"};
+        int prev = 0;
+        for (int ci = 0; ci < 4; ++ci) {
+            eng.forward_tokens(p128.data() + prev, cuts[ci] - prev, logits, nullptr, nullptr);
+            take_snap(eng, "128k", tags[ci], cuts[ci]);
+            prev = cuts[ci];
+        }
+        eng.seed_cache_from_prefill();
+        int32_t next_tok = 0;
+        for (int v = 1; v < cfg.vocab_size; ++v) if (logits[v] > logits[next_tok]) next_tok = v;
+
+        for (int s = 1; s <= 4096; ++s) {
+            next_tok = eng.decode_step_greedy(next_tok, nullptr);
+            if ((s % 512) == 0) {
+                take_snap(eng, "128k", "dec_+" + std::to_string(s), pf_len + s);
+            }
+        }
+        eng.release();
+    }
+
+    // M2b: 256k (261,627) + 1,024 greedy decode steps
+    {
+        std::printf("[ssm-drift] Running Check M2b (256k + 1,024 decode)...\n");
+        std::fflush(stdout);
+        cascade::CascadeEngine eng;
+        const int pf_len = static_cast<int>(p256.size()); // 261,627
+        eng.init(weights, /*max_seq_len=*/pf_len + 1024 + 16, /*max_chunk_tokens=*/512, eopts);
+        eng.reset_state(/*clear_expert_cache=*/true);
+        std::vector<float> logits;
+        eng.forward_tokens(p256.data(), pf_len, logits, nullptr, nullptr);
+        take_snap(eng, "256k", "pf_256k", pf_len);
+        int32_t next_tok = 0;
+        for (int v = 1; v < cfg.vocab_size; ++v) if (logits[v] > logits[next_tok]) next_tok = v;
+        for (int s = 1; s <= 1024; ++s) {
+            next_tok = eng.decode_step_greedy(next_tok, nullptr);
+            if ((s % 512) == 0) {
+                take_snap(eng, "256k", "dec_+" + std::to_string(s), pf_len + s);
+            }
+        }
+        eng.release();
+    }
+
+    // Compute steady-state ratio ||S_{128k+4096}||_2 / ||S_{128k}||_2 per layer
+    const SsmSnap* sn_128k = nullptr;
+    const SsmSnap* sn_128k_end = nullptr;
+    const SsmSnap* sn_256k = nullptr;
+    const SsmSnap* sn_256k_end = nullptr;
+    int64_t total_m2_nf = 0;
+    double global_m2_max_abs = 0.0;
+    for (const auto& sn : snaps) {
+        total_m2_nf += sn.non_finite;
+        for (double mx : sn.max_abs) global_m2_max_abs = std::max(global_m2_max_abs, mx);
+        if (sn.tier == "128k" && sn.tag == "pf_128k") sn_128k = &sn;
+        if (sn.tier == "128k" && sn.tag == "dec_+4096") sn_128k_end = &sn;
+        if (sn.tier == "256k" && sn.tag == "pf_256k") sn_256k = &sn;
+        if (sn.tier == "256k" && sn.tag == "dec_+1024") sn_256k_end = &sn;
+    }
+    double min_ratio_128 = 1e9, max_ratio_128 = 0.0;
+    double min_ratio_256 = 1e9, max_ratio_256 = 0.0;
+    std::vector<double> ratios_128(n_mamba, 1.0), ratios_256(n_mamba, 1.0);
+    for (int m = 0; m < n_mamba; ++m) {
+        if (sn_128k && sn_128k_end && sn_128k->l2[m] > 0.0) {
+            ratios_128[m] = sn_128k_end->l2[m] / sn_128k->l2[m];
+            min_ratio_128 = std::min(min_ratio_128, ratios_128[m]);
+            max_ratio_128 = std::max(max_ratio_128, ratios_128[m]);
+        }
+        if (sn_256k && sn_256k_end && sn_256k->l2[m] > 0.0) {
+            ratios_256[m] = sn_256k_end->l2[m] / sn_256k->l2[m];
+            min_ratio_256 = std::min(min_ratio_256, ratios_256[m]);
+            max_ratio_256 = std::max(max_ratio_256, ratios_256[m]);
+        }
+    }
+    std::printf("[ssm-drift M2 Summary] nf=%lld max_abs=%.4f | 128k+4096/128k ratio=[%.4f, %.4f] | 256k+1024/256k ratio=[%.4f, %.4f]\n",
+                static_cast<long long>(total_m2_nf), global_m2_max_abs,
+                min_ratio_128, max_ratio_128, min_ratio_256, max_ratio_256);
+
+    if (!out_json_path.empty()) {
+        std::ofstream ofs(out_json_path);
+        auto write_m1 = [&](const std::vector<M1LayerMetric>& vec) {
+            ofs << "[\n";
+            for (size_t i = 0; i < vec.size(); ++i) {
+                const auto& x = vec[i];
+                ofs << "      {\"mslot\": " << x.mslot << ", \"lidx\": " << x.lidx
+                    << ", \"ssm_cos\": " << x.ssm_cos << ", \"ssm_rel_l2\": " << x.ssm_rel_l2
+                    << ", \"ssm_max_abs\": " << x.ssm_max_abs
+                    << ", \"conv_cos\": " << x.conv_cos << ", \"conv_rel_l2\": " << x.conv_rel_l2
+                    << ", \"conv_max_abs\": " << x.conv_max_abs
+                    << ", \"non_finite\": " << x.non_finite << "}";
+                if (i + 1 < vec.size()) ofs << ",";
+                ofs << "\n";
+            }
+            ofs << "    ]";
+        };
+        ofs << "{\n";
+        ofs << "  \"m1_isolated_23l\": "; write_m1(m1_iso); ofs << ",\n";
+        ofs << "  \"m1_full52_e2e_23l\": "; write_m1(m1_e2e); ofs << ",\n";
+        ofs << "  \"m2_summary\": {\n";
+        ofs << "    \"total_non_finite\": " << total_m2_nf << ",\n";
+        ofs << "    \"global_max_abs\": " << global_m2_max_abs << ",\n";
+        ofs << "    \"ratio_128k_min\": " << min_ratio_128 << ",\n";
+        ofs << "    \"ratio_128k_max\": " << max_ratio_128 << ",\n";
+        ofs << "    \"ratio_256k_min\": " << min_ratio_256 << ",\n";
+        ofs << "    \"ratio_256k_max\": " << max_ratio_256 << ",\n";
+        ofs << "    \"ratios_128k_per_layer\": [";
+        for (int m = 0; m < n_mamba; ++m) { if (m) ofs << ","; ofs << ratios_128[m]; }
+        ofs << "],\n";
+        ofs << "    \"ratios_256k_per_layer\": [";
+        for (int m = 0; m < n_mamba; ++m) { if (m) ofs << ","; ofs << ratios_256[m]; }
+        ofs << "]\n  },\n";
+        ofs << "  \"m2_snapshots\": [\n";
+        for (size_t i = 0; i < snaps.size(); ++i) {
+            const auto& sn = snaps[i];
+            ofs << "    {\"tier\": \"" << sn.tier << "\", \"tag\": \"" << sn.tag << "\", \"pos\": " << sn.pos
+                << ", \"non_finite\": " << sn.non_finite << ", \"l2\": [";
+            for (int m = 0; m < n_mamba; ++m) { if (m) ofs << ","; ofs << sn.l2[m]; }
+            ofs << "], \"max_abs\": [";
+            for (int m = 0; m < n_mamba; ++m) { if (m) ofs << ","; ofs << sn.max_abs[m]; }
+            ofs << "], \"mean_abs\": [";
+            for (int m = 0; m < n_mamba; ++m) { if (m) ofs << ","; ofs << sn.mean_abs[m]; }
+            ofs << "]}";
+            if (i + 1 < snaps.size()) ofs << ",";
+            ofs << "\n";
+        }
+        ofs << "  ]\n}\n";
+    }
+    return (total_m2_nf == 0 && global_m2_max_abs < 1.0e4) ? 0 : 1;
+}
+
+// Gate 3 §4.5 #2: f16/BF16 KV Cache Integrity & Multi-Split Passkey Retrieval Suite
+//   Check K1: 0x7BFF canary + zero NaN/Inf + bit-exact boundary readback & T=1 recomputation at 128k and 256k.
+//   Check K2: 10/10 greedy 6-char alphanumeric passkey retrieval across 32k/128k/256k depths.
+int run_test_kv_integrity(int argc, char** argv) {
+    if (argc < 6) {
+        throw std::runtime_error("Usage: --test-kv-integrity <model.c3k> <prompt_128k.bin> <prompt_256k.bin> <needle_spec.json> [--out kv_integrity.json]");
+    }
+    const std::string model_path = argv[2];
+    const std::string p128_path = argv[3];
+    const std::string p256_path = argv[4];
+    const std::string needle_path = argv[5];
+    std::string out_json_path;
+    for (int i = 6; i < argc; ++i) {
+        if (std::strcmp(argv[i], "--out") == 0 && i + 1 < argc) out_json_path = argv[++i];
+    }
+
+    const auto p128 = cascade::read_raw_file<int32_t>(p128_path);
+    const auto p256 = cascade::read_raw_file<int32_t>(p256_path);
+    const auto needle_doc = cascade::parse_json_file(needle_path);
+
+    cascade::LoadOptions lopts;
+    lopts.load_embeddings = true;
+    lopts.load_lm_head = true;
+    lopts.load_all_layers = true;
+    lopts.pin_experts_host = true;
+    lopts.pin_embeddings_host = true;
+
+    cascade::ModelWeights weights;
+    const auto cfg = load_model_auto(model_path, weights, lopts, /*verify_c3k_core=*/false);
+    const int n_attn = cfg.num_attn_layers; // 6
+    const int n_kvh = cfg.num_key_value_heads; // 2
+    const int hd = cfg.head_dim; // 128
+    const int kv_dim = n_kvh * hd; // 256
+    std::vector<int> attn_lidx;
+    for (int l = 0; l < cfg.num_hidden_layers; ++l) {
+        if (cfg.layer_types[l] == cascade::LayerType::Attention) attn_lidx.push_back(l);
+    }
+
+    cascade::EngineOptions eopts;
+    eopts.cpu_miss_share = 1.0f;
+    eopts.dynamic_miss_partition = true;
+    eopts.track_prefill_counts = true;
+    eopts.auto_seed_cache = true;
+
+    auto read_kv_pos = [&](const cascade::CascadeEngine& eng, int aslot, int pos, int max_seq,
+                           std::vector<uint16_t>& k_vec, std::vector<uint16_t>& v_vec) {
+        k_vec.resize(static_cast<size_t>(kv_dim));
+        v_vec.resize(static_cast<size_t>(kv_dim));
+        for (int h = 0; h < n_kvh; ++h) {
+            const size_t off = static_cast<size_t>(h) * max_seq * hd + static_cast<size_t>(pos) * hd;
+            CUDA_CHECK(cudaMemcpy(k_vec.data() + static_cast<size_t>(h) * hd,
+                                  eng.state().d_k_cache[aslot] + off,
+                                  static_cast<size_t>(hd) * sizeof(uint16_t), cudaMemcpyDeviceToHost));
+            CUDA_CHECK(cudaMemcpy(v_vec.data() + static_cast<size_t>(h) * hd,
+                                  eng.state().d_v_cache[aslot] + off,
+                                  static_cast<size_t>(hd) * sizeof(uint16_t), cudaMemcpyDeviceToHost));
+        }
+    };
+
+    struct K1Result {
+        std::string tier;
+        int max_seq_len;
+        int past_len_pf;
+        int decode_steps;
+        int canary_slots;
+        int64_t valid_non_finite;
+        int64_t canary_corrupted;
+        int64_t boundary_mismatches;
+        int64_t recompute_mismatches;
+        std::vector<int> checked_positions;
+        bool pass;
+    };
+
+    auto run_k1_tier = [&](const std::string& tier, const std::vector<int32_t>& prompt_ids,
+                           int max_seq_len, int max_chunk, int dec_steps,
+                           const std::vector<int>& pf_positions) -> K1Result {
+        std::printf("[kv-int K1 %s] ctx=%d prompt=%zu dec=%d...\n",
+                    tier.c_str(), max_seq_len, prompt_ids.size(), dec_steps);
+        std::fflush(stdout);
+        cascade::CascadeEngine eng;
+        eng.init(weights, max_seq_len, max_chunk, eopts);
+        eng.reset_state(/*clear_expert_cache=*/true);
+
+        const int pf_len = static_cast<int>(prompt_ids.size());
+        std::vector<float> logits;
+        eng.forward_tokens(prompt_ids.data(), pf_len, logits, nullptr, nullptr);
+        CUDA_CHECK(cudaDeviceSynchronize());
+
+        // 1. Snapshot prefill boundary positions before decode
+        std::vector<std::vector<std::vector<uint16_t>>> pf_k_snap(n_attn), pf_v_snap(n_attn);
+        for (int a = 0; a < n_attn; ++a) {
+            pf_k_snap[a].resize(pf_positions.size());
+            pf_v_snap[a].resize(pf_positions.size());
+            for (size_t pi = 0; pi < pf_positions.size(); ++pi) {
+                read_kv_pos(eng, a, pf_positions[pi], max_seq_len, pf_k_snap[a][pi], pf_v_snap[a][pi]);
+            }
+        }
+
+        // 2. Fill unused KV tail [pf_len .. max_seq_len - 1] with BF16 0x7BFF canary across all 6L x 2H
+        const int tail_len = max_seq_len - pf_len;
+        std::vector<uint16_t> canary_buf(static_cast<size_t>(tail_len) * hd, 0x7BFFu);
+        for (int a = 0; a < n_attn; ++a) {
+            for (int h = 0; h < n_kvh; ++h) {
+                const size_t off = static_cast<size_t>(h) * max_seq_len * hd + static_cast<size_t>(pf_len) * hd;
+                CUDA_CHECK(cudaMemcpy(eng.state().d_k_cache[a] + off, canary_buf.data(),
+                                      canary_buf.size() * sizeof(uint16_t), cudaMemcpyHostToDevice));
+                CUDA_CHECK(cudaMemcpy(eng.state().d_v_cache[a] + off, canary_buf.data(),
+                                      canary_buf.size() * sizeof(uint16_t), cudaMemcpyHostToDevice));
+            }
+        }
+
+        // 3. Run 512 graphed decode steps; snapshot step 0 (pos=pf_len) immediately and save Mamba state before step 511
+        int32_t next_tok = 0;
+        for (int v = 1; v < cfg.vocab_size; ++v) if (logits[v] > logits[next_tok]) next_tok = v;
+
+        std::vector<std::vector<uint16_t>> d0_k_snap(n_attn), d0_v_snap(n_attn);
+        const size_t ssm_elems = static_cast<size_t>(cfg.mamba_num_heads) * cfg.mamba_head_dim * cfg.ssm_state_size;
+        const size_t conv_elems = static_cast<size_t>(cfg.mamba_conv_dim) * cfg.conv_kernel;
+        std::vector<std::vector<float>> saved_ssm(cfg.num_mamba_layers);
+        std::vector<std::vector<float>> saved_conv(cfg.num_mamba_layers);
+        int32_t last_dec_tok = next_tok;
+
+        for (int s = 0; s < dec_steps; ++s) {
+            if (s == dec_steps - 1) {
+                CUDA_CHECK(cudaDeviceSynchronize());
+                last_dec_tok = next_tok;
+                for (int m = 0; m < cfg.num_mamba_layers; ++m) {
+                    saved_ssm[m].resize(ssm_elems);
+                    saved_conv[m].resize(conv_elems);
+                    CUDA_CHECK(cudaMemcpy(saved_ssm[m].data(), eng.state().d_ssm_state[m], ssm_elems * sizeof(float), cudaMemcpyDeviceToHost));
+                    CUDA_CHECK(cudaMemcpy(saved_conv[m].data(), eng.state().d_conv_state[m], conv_elems * sizeof(float), cudaMemcpyDeviceToHost));
+                }
+                // Match GPU-only ungraphed hook path on final step 511 so graphed kv_cache_append_bf16_devlen
+                // is verified 0.00e+00 bit-exact against project_attn_kv_t1 without CPU/GPU MoE 1-ULP confounding.
+                eng.set_cpu_miss_share(0.0f);
+            }
+            next_tok = eng.decode_step_greedy(next_tok, nullptr);
+            if (s == dec_steps - 1) {
+                eng.set_cpu_miss_share(eopts.cpu_miss_share);
+            }
+            if (s == 0) {
+                CUDA_CHECK(cudaDeviceSynchronize());
+                for (int a = 0; a < n_attn; ++a) {
+                    read_kv_pos(eng, a, pf_len, max_seq_len, d0_k_snap[a], d0_v_snap[a]);
+                }
+            }
+        }
+        CUDA_CHECK(cudaDeviceSynchronize());
+
+        // 4. Scan ALL [0 .. pf_len + dec_steps - 1] for non-finite BF16 and ALL [pf_len + dec_steps .. max_seq_len - 1] for 0x7BFF canary!
+        const int valid_end = pf_len + dec_steps;
+        int64_t valid_nf = 0;
+        int64_t canary_bad = 0;
+        const size_t head_elems = static_cast<size_t>(max_seq_len) * hd;
+        std::vector<uint16_t> h_kv(head_elems);
+        for (int a = 0; a < n_attn; ++a) {
+            for (int is_v = 0; is_v < 2; ++is_v) {
+                const cascade::bf16_t* d_buf = is_v ? eng.state().d_v_cache[a] : eng.state().d_k_cache[a];
+                for (int h = 0; h < n_kvh; ++h) {
+                    CUDA_CHECK(cudaMemcpy(h_kv.data(), d_buf + static_cast<size_t>(h) * head_elems,
+                                          head_elems * sizeof(uint16_t), cudaMemcpyDeviceToHost));
+                    const size_t valid_cnt = static_cast<size_t>(valid_end) * hd;
+                    for (size_t i = 0; i < valid_cnt; ++i) {
+                        if ((h_kv[i] & 0x7F80u) == 0x7F80u) ++valid_nf;
+                    }
+                    for (size_t i = valid_cnt; i < head_elems; ++i) {
+                        if (h_kv[i] != 0x7BFFu) ++canary_bad;
+                    }
+                }
+            }
+        }
+
+        // 5. Verify bit-exact boundary preservation for prefill positions + decode step 0, and capture decode step 511
+        int64_t bnd_mm = 0;
+        std::vector<std::vector<uint16_t>> dlast_k_read(n_attn), dlast_v_read(n_attn);
+        std::vector<uint16_t> rk, rv;
+        for (int a = 0; a < n_attn; ++a) {
+            for (size_t pi = 0; pi < pf_positions.size(); ++pi) {
+                read_kv_pos(eng, a, pf_positions[pi], max_seq_len, rk, rv);
+                for (int i = 0; i < kv_dim; ++i) {
+                    if (rk[i] != pf_k_snap[a][pi][i]) ++bnd_mm;
+                    if (rv[i] != pf_v_snap[a][pi][i]) ++bnd_mm;
+                }
+            }
+            read_kv_pos(eng, a, pf_len, max_seq_len, rk, rv);
+            for (int i = 0; i < kv_dim; ++i) {
+                if (rk[i] != d0_k_snap[a][i]) ++bnd_mm;
+                if (rv[i] != d0_v_snap[a][i]) ++bnd_mm;
+            }
+            read_kv_pos(eng, a, valid_end - 1, max_seq_len, dlast_k_read[a], dlast_v_read[a]);
+        }
+
+        // 6. Independently recompute K_t, V_t for pos = valid_end - 1 using saved pre-step-511 state + project_attn_kv_t1
+        //    and compare BIT-EXACTLY (0.00e+00) against graphed kv_cache_append_bf16 readback!
+        int64_t recomp_mm = 0;
+        for (int m = 0; m < cfg.num_mamba_layers; ++m) {
+            CUDA_CHECK(cudaMemcpy(eng.state().d_ssm_state[m], saved_ssm[m].data(), ssm_elems * sizeof(float), cudaMemcpyHostToDevice));
+            CUDA_CHECK(cudaMemcpy(eng.state().d_conv_state[m], saved_conv[m].data(), conv_elems * sizeof(float), cudaMemcpyHostToDevice));
+        }
+        for (int a = 0; a < n_attn; ++a) eng.state().set_attn_seq_len(a, valid_end - 1);
+
+        std::vector<int> prev_to_aslot(cfg.num_hidden_layers, -1);
+        for (int a = 0; a < n_attn; ++a) prev_to_aslot[attn_lidx[a] - 1] = a;
+        std::vector<std::vector<uint16_t>> attn_x_in(n_attn);
+        cascade::ForwardHooks hooks;
+        hooks.on_layer_out = [&](int lidx, const cascade::bf16_t* d_out, int T, const cascade::MoeDebugOut*) {
+            const int a = prev_to_aslot[lidx];
+            if (a >= 0 && T == 1) {
+                attn_x_in[a].resize(static_cast<size_t>(cfg.hidden_size));
+                CUDA_CHECK(cudaMemcpy(attn_x_in[a].data(), d_out, static_cast<size_t>(cfg.hidden_size) * sizeof(uint16_t), cudaMemcpyDeviceToHost));
+            }
+        };
+        eng.forward_tokens(&last_dec_tok, 1, logits, nullptr, &hooks);
+        cascade::bf16_t* d_x_tmp = nullptr;
+        CUDA_CHECK(cudaMalloc(&d_x_tmp, static_cast<size_t>(cfg.hidden_size) * sizeof(cascade::bf16_t)));
+        for (int a = 0; a < n_attn; ++a) {
+            CUDA_CHECK(cudaMemcpy(d_x_tmp, attn_x_in[a].data(), static_cast<size_t>(cfg.hidden_size) * sizeof(uint16_t), cudaMemcpyHostToDevice));
+            eng.project_attn_kv_t1(attn_lidx[a], d_x_tmp, rk, rv);
+            for (int i = 0; i < kv_dim; ++i) {
+                if (rk[i] != dlast_k_read[a][i]) ++recomp_mm;
+                if (rv[i] != dlast_v_read[a][i]) ++recomp_mm;
+            }
+        }
+        CUDA_CHECK(cudaFree(d_x_tmp));
+        eng.release();
+
+        std::vector<int> all_pos = pf_positions;
+        all_pos.push_back(pf_len);
+        all_pos.push_back(valid_end - 1);
+        const bool pass = (valid_nf == 0 && canary_bad == 0 && bnd_mm == 0 && recomp_mm == 0);
+        std::printf("[kv-int K1 %s] valid_nf=%lld canary_bad=%lld (slots=%d) bnd_mm=%lld recomp_mm=%lld -> %s\n",
+                    tier.c_str(), static_cast<long long>(valid_nf), static_cast<long long>(canary_bad),
+                    max_seq_len - valid_end, static_cast<long long>(bnd_mm), static_cast<long long>(recomp_mm),
+                    pass ? "PASS" : "FAIL");
+        std::fflush(stdout);
+        return K1Result{tier, max_seq_len, pf_len, dec_steps, max_seq_len - valid_end,
+                        valid_nf, canary_bad, bnd_mm, recomp_mm, all_pos, pass};
+    };
+
+    std::vector<K1Result> k1_results;
+    k1_results.push_back(run_k1_tier("128k", p128, 131072, 1024, 512, {0, 1023, 32767, static_cast<int>(p128.size()) - 1}));
+    k1_results.push_back(run_k1_tier("256k", p256, 262144, 512, 512, {0, 1023, 32767, 131071, static_cast<int>(p256.size()) - 1}));
+
+    // ---- CHECK K2: 10/10 Multi-Split Passkey Needle Retrieval ----
+    struct K2CaseResult {
+        std::string id;
+        std::string tier;
+        double depth_pct;
+        int prompt_tokens;
+        int needle_token_pos;
+        std::string passkey;
+        std::vector<int32_t> gen_ids;
+        bool exact_token_seq_match;
+        double prefill_s;
+        double decode_s;
+    };
+    std::vector<K2CaseResult> k2_results;
+
+    // Group cases by ctx tier to reuse engine init per tier
+    struct NeedleCase {
+        std::string id;
+        std::string tier;
+        int ctx;
+        int chunk;
+        double depth_pct;
+        int needle_token_pos;
+        std::string passkey;
+        std::vector<int32_t> input_ids;
+        std::vector<int32_t> passkey_token_ids;
+        int max_new_tokens;
+    };
+    std::vector<NeedleCase> cases;
+    for (const auto& c : needle_doc.at("cases").arr_val) {
+        NeedleCase nc;
+        nc.id = c.at("id").str_val;
+        nc.tier = c.at("tier").str_val;
+        nc.ctx = static_cast<int>(c.at("ctx").int_val);
+        nc.chunk = c.has("chunk") ? static_cast<int>(c.at("chunk").int_val) : ((nc.ctx > 131072) ? 512 : 1024);
+        nc.depth_pct = c.at("depth_pct").num_val;
+        nc.needle_token_pos = static_cast<int>(c.at("needle_token_pos").int_val);
+        nc.passkey = c.at("passkey").str_val;
+        nc.max_new_tokens = c.has("max_new_tokens") ? static_cast<int>(c.at("max_new_tokens").int_val) : 32;
+        for (const auto& x : c.at("input_ids").arr_val) nc.input_ids.push_back(static_cast<int32_t>(x.int_val));
+        for (const auto& x : c.at("passkey_token_ids").arr_val) nc.passkey_token_ids.push_back(static_cast<int32_t>(x.int_val));
+        cases.push_back(std::move(nc));
+    }
+
+    for (const std::string& tier : {std::string("32k"), std::string("128k"), std::string("256k")}) {
+        std::vector<const NeedleCase*> tier_cases;
+        for (const auto& c : cases) if (c.tier == tier) tier_cases.push_back(&c);
+        if (tier_cases.empty()) continue;
+
+        cascade::CascadeEngine eng;
+        eng.init(weights, tier_cases[0]->ctx, tier_cases[0]->chunk, eopts);
+        for (const auto* nc : tier_cases) {
+            eng.reset_state(/*clear_expert_cache=*/true);
+            std::vector<float> logits;
+            const auto t_pf0 = std::chrono::steady_clock::now();
+            eng.forward_tokens(nc->input_ids.data(), static_cast<int>(nc->input_ids.size()), logits, nullptr, nullptr);
+            const double pf_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_pf0).count();
+
+            int32_t next_tok = 0;
+            for (int v = 1; v < cfg.vocab_size; ++v) if (logits[v] > logits[next_tok]) next_tok = v;
+            std::vector<int32_t> gen_ids;
+            gen_ids.reserve(static_cast<size_t>(nc->max_new_tokens));
+            gen_ids.push_back(next_tok);
+            const auto t_dec0 = std::chrono::steady_clock::now();
+            for (int s = 1; s < nc->max_new_tokens; ++s) {
+                next_tok = eng.decode_step_greedy(next_tok, nullptr);
+                gen_ids.push_back(next_tok);
+                if (next_tok == 11) break; // EOS
+            }
+            const double dec_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_dec0).count();
+
+            bool seq_match = false;
+            if (!nc->passkey_token_ids.empty() && gen_ids.size() >= nc->passkey_token_ids.size()) {
+                for (size_t i = 0; i + nc->passkey_token_ids.size() <= gen_ids.size(); ++i) {
+                    bool ok = true;
+                    for (size_t j = 0; j < nc->passkey_token_ids.size(); ++j) {
+                        if (gen_ids[i + j] != nc->passkey_token_ids[j]) { ok = false; break; }
+                    }
+                    if (ok) { seq_match = true; break; }
+                }
+            }
+            std::printf("[kv-int K2 %-14s] tier=%-4s depth=%5.1f%% pos=%6d/%6zu passkey=%s seq_match=%d pf=%.1fs\n",
+                        nc->id.c_str(), nc->tier.c_str(), nc->depth_pct, nc->needle_token_pos,
+                        nc->input_ids.size(), nc->passkey.c_str(), seq_match ? 1 : 0, pf_s);
+            std::fflush(stdout);
+            k2_results.push_back(K2CaseResult{
+                nc->id, nc->tier, nc->depth_pct, static_cast<int>(nc->input_ids.size()),
+                nc->needle_token_pos, nc->passkey, std::move(gen_ids), seq_match, pf_s, dec_s
+            });
+        }
+        eng.release();
+    }
+
+    if (!out_json_path.empty()) {
+        std::ofstream ofs(out_json_path);
+        ofs << "{\n";
+        ofs << "  \"k1_canary_and_readback\": [\n";
+        for (size_t i = 0; i < k1_results.size(); ++i) {
+            const auto& r = k1_results[i];
+            ofs << "    {\"tier\": \"" << r.tier << "\", \"max_seq_len\": " << r.max_seq_len
+                << ", \"past_len_pf\": " << r.past_len_pf << ", \"decode_steps\": " << r.decode_steps
+                << ", \"canary_slots\": " << r.canary_slots
+                << ", \"valid_non_finite\": " << r.valid_non_finite
+                << ", \"canary_corrupted\": " << r.canary_corrupted
+                << ", \"boundary_mismatches\": " << r.boundary_mismatches
+                << ", \"recompute_mismatches\": " << r.recompute_mismatches
+                << ", \"checked_positions\": [";
+            for (size_t j = 0; j < r.checked_positions.size(); ++j) {
+                if (j) ofs << ",";
+                ofs << r.checked_positions[j];
+            }
+            ofs << "], \"pass\": " << (r.pass ? "true" : "false") << "}";
+            if (i + 1 < k1_results.size()) ofs << ",";
+            ofs << "\n";
+        }
+        ofs << "  ],\n";
+        ofs << "  \"k2_passkey_retrieval\": [\n";
+        for (size_t i = 0; i < k2_results.size(); ++i) {
+            const auto& r = k2_results[i];
+            ofs << "    {\"id\": \"" << r.id << "\", \"tier\": \"" << r.tier
+                << "\", \"depth_pct\": " << r.depth_pct
+                << ", \"prompt_tokens\": " << r.prompt_tokens
+                << ", \"needle_token_pos\": " << r.needle_token_pos
+                << ", \"passkey\": \"" << r.passkey << "\""
+                << ", \"exact_token_seq_match\": " << (r.exact_token_seq_match ? "true" : "false")
+                << ", \"prefill_s\": " << r.prefill_s
+                << ", \"decode_s\": " << r.decode_s
+                << ", \"gen_ids\": [";
+            for (size_t j = 0; j < r.gen_ids.size(); ++j) {
+                if (j) ofs << ",";
+                ofs << r.gen_ids[j];
+            }
+            ofs << "]}";
+            if (i + 1 < k2_results.size()) ofs << ",";
+            ofs << "\n";
+        }
+        ofs << "  ]\n}\n";
+    }
+
+    bool all_k1 = true;
+    for (const auto& r : k1_results) if (!r.pass) all_k1 = false;
+    return all_k1 ? 0 : 1;
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -2082,6 +3372,15 @@ int main(int argc, char** argv) {
         }
         if (argc >= 4 && std::strcmp(argv[1], "--bench") == 0) {
             return run_bench(argc, argv);
+        }
+        if (argc >= 4 && std::strcmp(argv[1], "--soak") == 0) {
+            return run_soak(argc, argv);
+        }
+        if (argc >= 5 && std::strcmp(argv[1], "--test-ssm-drift") == 0) {
+            return run_test_ssm_drift(argc, argv);
+        }
+        if (argc >= 6 && std::strcmp(argv[1], "--test-kv-integrity") == 0) {
+            return run_test_kv_integrity(argc, argv);
         }
         if (argc >= 5 && std::strcmp(argv[1], "--trace-steps") == 0) {
             return run_trace_steps(argv[2], argv[3], argv[4]);

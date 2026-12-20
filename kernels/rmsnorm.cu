@@ -94,16 +94,28 @@ __global__ void cast_f32_to_bf16_kernel(const float* __restrict__ in, bf16_t* __
 }
 
 __global__ void argmax_f32_stage1_kernel(const float* __restrict__ logits, int n,
-                                         float* __restrict__ block_vals, int32_t* __restrict__ block_idx) {
+                                         float* __restrict__ block_vals, int32_t* __restrict__ block_idx,
+                                         unsigned long long* __restrict__ nonfinite_count) {
     const int tid = threadIdx.x;
     const int stride = blockDim.x * gridDim.x;
     float best_v = -3.402823466e+38f;
     int32_t best_i = 0;
+    int nf = 0;
     for (int i = blockIdx.x * blockDim.x + tid; i < n; i += stride) {
         const float v = logits[i];
+        if (!isfinite(v)) ++nf;
         if (v > best_v || (v == best_v && i < best_i)) {
             best_v = v;
             best_i = i;
+        }
+    }
+    if (nonfinite_count != nullptr && __any_sync(0xffffffffu, nf > 0)) {
+        #pragma unroll
+        for (int offset = 16; offset > 0; offset >>= 1) {
+            nf += __shfl_down_sync(0xffffffffu, nf, offset);
+        }
+        if ((tid & 31) == 0 && nf > 0) {
+            atomicAdd(nonfinite_count, static_cast<unsigned long long>(nf));
         }
     }
     // Warp reduce
@@ -233,9 +245,10 @@ void cast_f32_to_bf16(const float* in, bf16_t* out, int64_t n, cudaStream_t stre
 }
 
 void argmax_f32(const float* logits, int n, float* d_block_vals, int32_t* d_block_idx,
-                int32_t* d_out_idx, cudaStream_t stream) {
+                int32_t* d_out_idx, cudaStream_t stream,
+                unsigned long long* d_nonfinite_count) {
     constexpr int kBlocks = 128;
-    argmax_f32_stage1_kernel<<<kBlocks, 256, 0, stream>>>(logits, n, d_block_vals, d_block_idx);
+    argmax_f32_stage1_kernel<<<kBlocks, 256, 0, stream>>>(logits, n, d_block_vals, d_block_idx, d_nonfinite_count);
     CUDA_CHECK(cudaGetLastError());
     argmax_f32_stage2_kernel<<<1, 256, 0, stream>>>(d_block_vals, d_block_idx, kBlocks, d_out_idx);
     CUDA_CHECK(cudaGetLastError());

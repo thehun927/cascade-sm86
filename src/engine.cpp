@@ -117,6 +117,8 @@ void CascadeEngine::init(const ModelWeights& weights, int max_seq_len, int max_c
     alloc(&d_argmax_vals_, 128);
     alloc(&d_argmax_idx_, 128);
     alloc(&d_argmax_out_, 1);
+    alloc(&d_nonfinite_count_, 1);
+    CUDA_CHECK(cudaMemset(d_nonfinite_count_, 0, sizeof(unsigned long long)));
 
     alloc(&d_q_, static_cast<size_t>(max_chunk_tokens_) * q_dim);
     alloc(&d_k_, static_cast<size_t>(max_chunk_tokens_) * kv_dim);
@@ -262,6 +264,48 @@ void CascadeEngine::reset_state(bool clear_expert_cache) {
 void CascadeEngine::reset_decode_stats() {
     stats_ = {};
     expert_cache_.reset_stats();
+}
+
+void CascadeEngine::reset_nonfinite_logit_count() {
+    if (d_nonfinite_count_ != nullptr) {
+        CUDA_CHECK(cudaMemsetAsync(d_nonfinite_count_, 0, sizeof(unsigned long long), compute_stream_));
+        CUDA_CHECK(cudaStreamSynchronize(compute_stream_));
+    }
+}
+
+uint64_t CascadeEngine::nonfinite_logit_count() const {
+    if (d_nonfinite_count_ == nullptr) return 0ULL;
+    unsigned long long val = 0ULL;
+    CUDA_CHECK(cudaMemcpy(&val, d_nonfinite_count_, sizeof(unsigned long long), cudaMemcpyDeviceToHost));
+    return static_cast<uint64_t>(val);
+}
+
+void CascadeEngine::project_attn_kv_t1(int layer_idx, const bf16_t* d_x_in,
+                                       std::vector<uint16_t>& h_k_out, std::vector<uint16_t>& h_v_out) {
+    const auto& cfg = weights_->config();
+    const auto& lw = weights_->layers[layer_idx];
+    const int H = cfg.hidden_size;
+    const int q_dim = cfg.num_attention_heads * cfg.head_dim;
+    const int kv_dim = cfg.num_key_value_heads * cfg.head_dim;
+    kernels::rms_norm_bf16(d_x_in, lw.d_norm, d_norm_buf_, 1, H, cfg.rms_norm_eps, compute_stream_);
+    if (lw.attn_is_iq4) {
+        kernels::gemv_iq4_nl_qkv_bf16(
+            d_norm_buf_,
+            lw.d_q_proj_iq4.qs, lw.d_q_proj_iq4.scales, d_q_, q_dim,
+            lw.d_k_proj_iq4.qs, lw.d_k_proj_iq4.scales, d_k_, kv_dim,
+            lw.d_v_proj_iq4.qs, lw.d_v_proj_iq4.scales, d_v_, kv_dim,
+            H, compute_stream_);
+    } else {
+        kernels::gemv_bf16_sm86(d_norm_buf_, lw.d_k_proj, d_k_, kv_dim, H, false, nullptr, compute_stream_);
+        kernels::gemv_bf16_sm86(d_norm_buf_, lw.d_v_proj, d_v_, kv_dim, H, false, nullptr, compute_stream_);
+    }
+    h_k_out.resize(static_cast<size_t>(kv_dim));
+    h_v_out.resize(static_cast<size_t>(kv_dim));
+    CUDA_CHECK(cudaMemcpyAsync(h_k_out.data(), d_k_, static_cast<size_t>(kv_dim) * sizeof(uint16_t),
+                               cudaMemcpyDeviceToHost, compute_stream_));
+    CUDA_CHECK(cudaMemcpyAsync(h_v_out.data(), d_v_, static_cast<size_t>(kv_dim) * sizeof(uint16_t),
+                               cudaMemcpyDeviceToHost, compute_stream_));
+    CUDA_CHECK(cudaStreamSynchronize(compute_stream_));
 }
 
 void CascadeEngine::destroy_decode_graphs() {
@@ -419,7 +463,7 @@ void CascadeEngine::init_decode_graphs() {
         } else {
             kernels::gemv_bf16_to_f32_sm86(d_norm_buf_, weights_->d_lm_head, d_logits_slice_, cfg.vocab_size, H, compute_stream_);
         }
-        kernels::argmax_f32(d_logits_slice_, cfg.vocab_size, d_argmax_vals_, d_argmax_idx_, d_argmax_out_, compute_stream_);
+        kernels::argmax_f32(d_logits_slice_, cfg.vocab_size, d_argmax_vals_, d_argmax_idx_, d_argmax_out_, compute_stream_, d_nonfinite_count_);
     });
     tail_logits_exec_ = capture([&]() {
         kernels::rms_norm_bf16(d_hidden_a_, weights_->d_norm_f, d_norm_buf_, 1, H, cfg.rms_norm_eps, compute_stream_);
@@ -475,6 +519,7 @@ void CascadeEngine::release() {
     free_ptr(d_argmax_vals_);
     free_ptr(d_argmax_idx_);
     free_ptr(d_argmax_out_);
+    free_ptr(d_nonfinite_count_);
     free_ptr(d_q_);
     free_ptr(d_k_);
     free_ptr(d_v_);
@@ -1469,7 +1514,7 @@ int32_t CascadeEngine::decode_step_greedy(int32_t token_id, std::vector<float>* 
             } else {
                 kernels::gemv_bf16_to_f32_sm86(d_norm_buf_, weights_->d_lm_head, d_logits_slice_, V, H, compute_stream_);
             }
-            kernels::argmax_f32(d_logits_slice_, V, d_argmax_vals_, d_argmax_idx_, d_argmax_out_, compute_stream_);
+            kernels::argmax_f32(d_logits_slice_, V, d_argmax_vals_, d_argmax_idx_, d_argmax_out_, compute_stream_, d_nonfinite_count_);
         }
         CUDA_CHECK(cudaMemcpyAsync(h_argmax_pinned_, d_argmax_out_, sizeof(int32_t), cudaMemcpyDeviceToHost, compute_stream_));
         if (prof) CUDA_CHECK(cudaEventRecord(ev_prof_b_, compute_stream_));

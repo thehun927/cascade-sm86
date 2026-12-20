@@ -108,9 +108,15 @@ public:
     double last_seed_s() const { return last_seed_s_; }
 
     void reset_decode_stats();
+    void reset_nonfinite_logit_count();
+    uint64_t nonfinite_logit_count() const;
+    // Recompute T=1 attention K,V projections (bit-exact with graphed decode path) for KV integrity verification
+    void project_attn_kv_t1(int layer_idx, const bf16_t* d_x_in,
+                            std::vector<uint16_t>& h_k_out, std::vector<uint16_t>& h_v_out);
     const DecodeStats& decode_stats() const { return stats_; }
     const ExpertCache& expert_cache() const { return expert_cache_; }
     const EngineOptions& options() const { return opts_; }
+    void set_cpu_miss_share(float s) { opts_.cpu_miss_share = s; }
 
     RuntimeState& state() { return state_; }
     const RuntimeState& state() const { return state_; }
@@ -200,6 +206,7 @@ private:
     float* d_argmax_vals_ = nullptr; // [128]
     int32_t* d_argmax_idx_ = nullptr;// [128]
     int32_t* d_argmax_out_ = nullptr;// [1]
+    unsigned long long* d_nonfinite_count_ = nullptr; // [1] GPU non-finite logit counter inside argmax_f32
 
     // Attention scratch buffers + FlashDecoding Split-K buffers (69 splits x 2 KV heads = 138 blocks = exact 3x46 SMs!)
     static constexpr int kAttnFlashSplits = 69;

@@ -15,7 +15,7 @@ def main() -> int:
     out_dir.mkdir(parents=True, exist_ok=True)
 
     tok = AutoTokenizer.from_pretrained(model_dir)
-    for label in ("512", "4k", "32k", "128k"):
+    for label in ("512", "4k", "32k", "128k", "256k"):
         src = in_dir / f"prompt_{label}.txt"
         assert src.is_file(), f"Missing Phase 1 prompt file: {src}"
         text = src.read_text(encoding="utf-8")

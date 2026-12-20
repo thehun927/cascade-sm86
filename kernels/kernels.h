@@ -60,7 +60,8 @@ void add_residual_bf16(const bf16_t* a, const bf16_t* b, bf16_t* out,
 void cast_bf16_to_f32(const bf16_t* in, float* out, int64_t n, cudaStream_t stream = nullptr);
 void cast_f32_to_bf16(const float* in, bf16_t* out, int64_t n, cudaStream_t stream = nullptr);
 void argmax_f32(const float* logits, int n, float* d_block_vals, int32_t* d_block_idx,
-                int32_t* d_out_idx, cudaStream_t stream = nullptr);
+                int32_t* d_out_idx, cudaStream_t stream = nullptr,
+                unsigned long long* d_nonfinite_count = nullptr);
 
 // Attention kernels (kernels/attention.cu)
 void init_attention_kernels();

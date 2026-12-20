@@ -50,6 +50,7 @@ void RuntimeState::reset() {
         if (d_conv_state[i]) CUDA_CHECK(cudaMemset(d_conv_state[i], 0, conv_bytes));
         if (d_ssm_state[i]) CUDA_CHECK(cudaMemset(d_ssm_state[i], 0, ssm_bytes));
     }
+    CUDA_CHECK(cudaDeviceSynchronize());
 }
 
 void RuntimeState::release() {

@@ -2547,8 +2547,10 @@ int run_test_ssm_drift(int argc, char** argv) {
     const std::string p128_path = argv[3];
     const std::string p256_path = argv[4];
     std::string out_json_path;
+    bool m1_only = false;
     for (int i = 5; i < argc; ++i) {
         if (std::strcmp(argv[i], "--out") == 0 && i + 1 < argc) out_json_path = argv[++i];
+        else if (std::strcmp(argv[i], "--m1-only") == 0) m1_only = true;
     }
 
     const auto p128 = cascade::read_raw_file<int32_t>(p128_path);
@@ -2681,11 +2683,13 @@ int run_test_ssm_drift(int argc, char** argv) {
         std::vector<float> iso_dec_ssm(ssm_elems), iso_dec_conv(conv_elems);
         for (int m = 0; m < n_mamba; ++m) {
             const int lidx = mamba_lidx[m];
-            // 4 x 1,024 chunked prefill
+            // 4 x 1,024 chunked prefill (sync BOTH before and after legacy-stream H2D since compute_stream_ is non-blocking!)
             eng.reset_state(/*clear_expert_cache=*/false);
             for (int c = 0; c < 4; ++c) {
+                CUDA_CHECK(cudaDeviceSynchronize());
                 CUDA_CHECK(cudaMemcpy(d_in, mamba_inputs[m].data() + static_cast<size_t>(c) * 1024ULL * H,
                                       1024ULL * H * sizeof(uint16_t), cudaMemcpyHostToDevice));
+                CUDA_CHECK(cudaDeviceSynchronize());
                 eng.forward_mamba_layer(lidx, d_in, 1024, d_out);
             }
             CUDA_CHECK(cudaDeviceSynchronize());
@@ -2695,12 +2699,16 @@ int run_test_ssm_drift(int argc, char** argv) {
             // 3 x 1,024 prefill + 1,024 T=1 single-token decode steps
             eng.reset_state(/*clear_expert_cache=*/false);
             for (int c = 0; c < 3; ++c) {
+                CUDA_CHECK(cudaDeviceSynchronize());
                 CUDA_CHECK(cudaMemcpy(d_in, mamba_inputs[m].data() + static_cast<size_t>(c) * 1024ULL * H,
                                       1024ULL * H * sizeof(uint16_t), cudaMemcpyHostToDevice));
+                CUDA_CHECK(cudaDeviceSynchronize());
                 eng.forward_mamba_layer(lidx, d_in, 1024, d_out);
             }
+            CUDA_CHECK(cudaDeviceSynchronize());
             CUDA_CHECK(cudaMemcpy(d_in, mamba_inputs[m].data() + 3072ULL * H,
                                   1024ULL * H * sizeof(uint16_t), cudaMemcpyHostToDevice));
+            CUDA_CHECK(cudaDeviceSynchronize());
             for (int s = 0; s < 1024; ++s) {
                 eng.forward_mamba_layer(lidx, d_in + static_cast<size_t>(s) * H, 1, d_out);
             }
@@ -2787,7 +2795,7 @@ int run_test_ssm_drift(int argc, char** argv) {
     };
 
     // M2a: 128k (16k, 32k, 64k, 130554) + 4,096 greedy decode steps
-    {
+    if (!m1_only) {
         std::printf("[ssm-drift] Running Check M2a (16k -> 32k -> 64k -> 128k + 4,096 decode)...\n");
         std::fflush(stdout);
         auto eo = eopts;
@@ -2820,7 +2828,7 @@ int run_test_ssm_drift(int argc, char** argv) {
     }
 
     // M2b: 256k (261,627) + 1,024 greedy decode steps
-    {
+    if (!m1_only) {
         std::printf("[ssm-drift] Running Check M2b (256k + 1,024 decode)...\n");
         std::fflush(stdout);
         cascade::CascadeEngine eng;
@@ -3037,6 +3045,7 @@ int run_test_kv_integrity(int argc, char** argv) {
                                       canary_buf.size() * sizeof(uint16_t), cudaMemcpyHostToDevice));
             }
         }
+        CUDA_CHECK(cudaDeviceSynchronize());
 
         // 3. Run 512 graphed decode steps; snapshot step 0 (pos=pf_len) immediately and save Mamba state before step 511
         int32_t next_tok = 0;
@@ -3126,6 +3135,7 @@ int run_test_kv_integrity(int argc, char** argv) {
             CUDA_CHECK(cudaMemcpy(eng.state().d_ssm_state[m], saved_ssm[m].data(), ssm_elems * sizeof(float), cudaMemcpyHostToDevice));
             CUDA_CHECK(cudaMemcpy(eng.state().d_conv_state[m], saved_conv[m].data(), conv_elems * sizeof(float), cudaMemcpyHostToDevice));
         }
+        CUDA_CHECK(cudaDeviceSynchronize());
         for (int a = 0; a < n_attn; ++a) eng.state().set_attn_seq_len(a, valid_end - 1);
 
         std::vector<int> prev_to_aslot(cfg.num_hidden_layers, -1);
@@ -3144,6 +3154,7 @@ int run_test_kv_integrity(int argc, char** argv) {
         CUDA_CHECK(cudaMalloc(&d_x_tmp, static_cast<size_t>(cfg.hidden_size) * sizeof(cascade::bf16_t)));
         for (int a = 0; a < n_attn; ++a) {
             CUDA_CHECK(cudaMemcpy(d_x_tmp, attn_x_in[a].data(), static_cast<size_t>(cfg.hidden_size) * sizeof(uint16_t), cudaMemcpyHostToDevice));
+            CUDA_CHECK(cudaDeviceSynchronize());
             eng.project_attn_kv_t1(attn_lidx[a], d_x_tmp, rk, rv);
             for (int i = 0; i < kv_dim; ++i) {
                 if (rk[i] != dlast_k_read[a][i]) ++recomp_mm;

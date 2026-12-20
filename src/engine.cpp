@@ -37,7 +37,10 @@ void CascadeEngine::init(const ModelWeights& weights, int max_seq_len, int max_c
     max_chunk_tokens_ = max_chunk_tokens;
 
     CUDA_CHECK(cudaStreamCreateWithFlags(&compute_stream_, cudaStreamNonBlocking));
-    CUDA_CHECK(cudaStreamCreateWithFlags(&copy_stream_, cudaStreamNonBlocking));
+    int prio_lo = 0, prio_hi = 0;
+    CUDA_CHECK(cudaDeviceGetStreamPriorityRange(&prio_lo, &prio_hi));
+    CUDA_CHECK(cudaStreamCreateWithPriority(&d2h_stream_, cudaStreamNonBlocking, prio_hi));
+    CUDA_CHECK(cudaStreamCreateWithPriority(&h2d_stream_, cudaStreamNonBlocking, prio_lo));
     kernels::init_attention_kernels();
 
     CUBLAS_CHECK(cublasCreate(&cublas_));
@@ -49,14 +52,31 @@ void CascadeEngine::init(const ModelWeights& weights, int max_seq_len, int max_c
     CUDA_CHECK(cudaEventCreateWithFlags(&ev_router_done_, cudaEventDisableTiming));
     CUDA_CHECK(cudaEventCreateWithFlags(&ev_d2h_done_, cudaEventDisableTiming));
     CUDA_CHECK(cudaEventCreateWithFlags(&ev_w_ready_, cudaEventDisableTiming));
-    CUDA_CHECK(cudaEventCreateWithFlags(&ev_cpu_out_ready_, cudaEventDisableTiming));
     for (int i = 0; i < 6; ++i) {
         CUDA_CHECK(cudaEventCreateWithFlags(&ev_miss_ready_[i], cudaEventDisableTiming));
     }
     for (int i = 0; i < 2; ++i) {
+        CUDA_CHECK(cudaEventCreateWithFlags(&ev_bypass_done_[i], cudaEventDisableTiming));
+        bypass_used_[i] = false;
         CUDA_CHECK(cudaEventCreateWithFlags(&ev_pf_buf_ready_[i], cudaEventDisableTiming));
         CUDA_CHECK(cudaEventCreateWithFlags(&ev_pf_buf_done_[i], cudaEventDisableTiming));
     }
+    for (int i = 0; i < 23; ++i) {
+        CUDA_CHECK(cudaEventCreateWithFlags(&ev_eslot_hits_done_[i], cudaEventDisableTiming));
+    }
+    for (int i = 0; i < kBgPromoEventRing; ++i) {
+        CUDA_CHECK(cudaEventCreateWithFlags(&ev_bg_promo_done_[i], cudaEventDisableTiming));
+        bg_ev_seq_[i] = 0;
+    }
+    bg_promo_seq_ = 0;
+    n_tok_cpu_misses_ = 0;
+    drip_head_ = 0;
+    drip_count_ = 0;
+    f32_scratch_aliased_ = false;
+    n_scratch_slots_ = 0;
+    needs_seed_ = true;
+    last_seeded_slots_ = 0;
+    last_seed_s_ = 0.0;
     CUDA_CHECK(cudaEventCreate(&ev_prof_a_));
     CUDA_CHECK(cudaEventCreate(&ev_prof_b_));
 
@@ -114,11 +134,16 @@ void CascadeEngine::init(const ModelWeights& weights, int max_seq_len, int max_c
     alloc(&d_sorted_w_, static_cast<size_t>(cfg.num_experts_per_tok));
     alloc(&d_exp_mid_slots_, static_cast<size_t>(cfg.num_experts_per_tok) * cfg.moe_intermediate_size);
     alloc(&d_exp_slot_out_, static_cast<size_t>(cfg.num_experts_per_tok) * H);
-    if (weights_->experts_are_iq4() || weights_->has_quantized_core()) {
+    // Defer prefill-only FP32 scratch allocation so full .c3k models can alias it onto the tail
+    // of ExpertCache::d_pool_ (+11..14 decode cache slots at 0 B extra peak VRAM!).
+    const bool need_f32_scratch = (weights_->experts_are_iq4() || weights_->has_quantized_core());
+    size_t max_w_f32 = 0;
+    size_t io_f32_elems = 0;
+    if (need_f32_scratch) {
         if (weights_->experts_are_iq4()) {
             alloc(&d_exp_iq4_slab_, 2ULL * weights_->expert_stride_bytes());
         }
-        const size_t max_w_f32 = weights_->has_quantized_core()
+        max_w_f32 = weights_->has_quantized_core()
             ? std::max<size_t>({static_cast<size_t>(q_dim) * H,
                                 static_cast<size_t>(cfg.moe_shared_expert_intermediate_size) * H,
                                 static_cast<size_t>(cfg.moe_intermediate_size) * H,
@@ -128,9 +153,9 @@ void CascadeEngine::init(const ModelWeights& weights, int max_seq_len, int max_c
             ? std::max<size_t>({static_cast<size_t>(H), static_cast<size_t>(q_dim),
                                 static_cast<size_t>(cfg.moe_shared_expert_intermediate_size)})
             : static_cast<size_t>(H);
-        alloc(&d_exp_w_f32_, max_w_f32);
-        alloc(&d_exp_in_f32_, static_cast<size_t>(max_chunk_tokens_) * max_io_cols);
-        alloc(&d_exp_out_f32_, static_cast<size_t>(max_chunk_tokens_) * max_io_cols);
+        // Round float counts to multiples of 64 (256 B) so every aliased pointer is 256-byte aligned for cuBLAS
+        max_w_f32 = (max_w_f32 + 63ULL) & ~63ULL;
+        io_f32_elems = (static_cast<size_t>(max_chunk_tokens_) * max_io_cols + 63ULL) & ~63ULL;
     } else {
         alloc(&d_exp_w_up_, static_cast<size_t>(cfg.moe_intermediate_size) * H);
         alloc(&d_exp_w_down_, static_cast<size_t>(H) * cfg.moe_intermediate_size);
@@ -149,38 +174,47 @@ void CascadeEngine::init(const ModelWeights& weights, int max_seq_len, int max_c
     alloc(&d_ssm_y_, static_cast<size_t>(max_chunk_tokens_) * cfg.mamba_d_inner);
     alloc(&d_ssm_normed_, static_cast<size_t>(max_chunk_tokens_) * cfg.mamba_d_inner);
 
-    // Allocate VRAM hot-expert LRU cache (for full .c3k models) strictly inside <= 7.5 GiB cap
+    // Allocate VRAM hot-expert LRFU cache (for full .c3k models) strictly inside <= 7.50 GiB cap
     const bool has_all_layers = (weights_->has_lm_head() &&
                                  static_cast<int>(weights_->layers.size()) == cfg.num_hidden_layers &&
                                  weights_->layers[0].d_norm != nullptr &&
                                  weights_->layers[cfg.num_hidden_layers - 1].d_norm != nullptr);
     if (weights_->experts_are_iq4() && has_all_layers) {
         const size_t slot_b = weights_->expert_stride_bytes();
+        const size_t f32_scratch_bytes = (max_w_f32 + 2ULL * io_f32_elems) * sizeof(float);
+        const int n_scratch_slots = static_cast<int>((f32_scratch_bytes + slot_b - 1ULL) / slot_b);
+
         int num_slots = 0;
         if (opts_.moe_cache_mib > 0) {
             num_slots = static_cast<int>((static_cast<size_t>(opts_.moe_cache_mib) * 1024ULL * 1024ULL) / slot_b);
         } else if (opts_.moe_cache_mib < 0) {
-            // Auto-fit strictly inside <= 7.5 GiB total VRAM (leave >= 640 MiB free out of 8,192 MiB total -> <= 7,552 MiB total)
+            // Step 6c redesign: Auto-fit strictly inside <= 7.50 GiB (7,680 MiB) total VRAM cap.
+            // Sizing BEFORE allocating prefill-only FP32 scratch reclaims +11..14 cache slots via tail aliasing!
             size_t free_b = 0, total_b = 0;
             CUDA_CHECK(cudaMemGetInfo(&free_b, &total_b));
-            // Reserve 512 MiB of free VRAM for CUDA graph buffers, cuBLAS descriptors, and desktop safety margin
-            const size_t reserve_b = 512ULL * 1024ULL * 1024ULL;
+            const size_t reserve_b = 320ULL * 1024ULL * 1024ULL;
             if (free_b > reserve_b) {
                 const size_t avail_b = free_b - reserve_b;
                 num_slots = static_cast<int>(avail_b / slot_b);
             }
         }
-        // Need at least 12 slots if cache enabled (so 6 active experts can never exhaust victims); otherwise 0
-        if (num_slots >= 12) {
-            // If GPU-only mode (cpu_share == 0), reserve 6 staging slabs (32 MiB) for TinyLFU bypass of cold 1-hit misses
-            if (opts_.cpu_miss_share <= 0.0f && num_slots > 18) {
-                num_slots -= 6;
-                alloc(&d_exp_iq4_uncached_, 6ULL * slot_b);
-            }
+
+        if (num_slots >= 12 + n_scratch_slots) {
             expert_cache_.allocate(cfg.num_moe_layers * cfg.n_routed_experts, num_slots, slot_b);
+            f32_scratch_aliased_ = true;
+            n_scratch_slots_ = n_scratch_slots;
+            float* alias_base = reinterpret_cast<float*>(expert_cache_.slot_ptr(num_slots - n_scratch_slots));
+            d_exp_w_f32_ = alias_base;
+            d_exp_in_f32_ = d_exp_w_f32_ + max_w_f32;
+            d_exp_out_f32_ = d_exp_in_f32_ + io_f32_elems;
         } else {
-            // Uncached async staging pool for up to 6 concurrent H2D misses
-            alloc(&d_exp_iq4_uncached_, 6ULL * slot_b);
+            // Explicit tiny/disabled cache: allocate dedicated FP32 prefill scratch separately
+            alloc(&d_exp_w_f32_, max_w_f32);
+            alloc(&d_exp_in_f32_, io_f32_elems);
+            alloc(&d_exp_out_f32_, io_f32_elems);
+            if (num_slots >= 12) {
+                expert_cache_.allocate(cfg.num_moe_layers * cfg.n_routed_experts, num_slots, slot_b);
+            }
         }
 
         if (opts_.cpu_miss_share > 0.0f) {
@@ -191,6 +225,10 @@ void CascadeEngine::init(const ModelWeights& weights, int max_seq_len, int max_c
         if (opts_.use_cuda_graphs) {
             init_decode_graphs();
         }
+    } else if (need_f32_scratch) {
+        alloc(&d_exp_w_f32_, max_w_f32);
+        alloc(&d_exp_in_f32_, io_f32_elems);
+        alloc(&d_exp_out_f32_, io_f32_elems);
     }
 
     reset_decode_stats();
@@ -198,11 +236,25 @@ void CascadeEngine::init(const ModelWeights& weights, int max_seq_len, int max_c
 
 void CascadeEngine::reset_state(bool clear_expert_cache) {
     CUDA_CHECK(cudaStreamSynchronize(compute_stream_));
-    CUDA_CHECK(cudaStreamSynchronize(copy_stream_));
+    CUDA_CHECK(cudaStreamSynchronize(d2h_stream_));
+    CUDA_CHECK(cudaStreamSynchronize(h2d_stream_));
     state_.reset();
     expert_cache_.reset_prefill_counts();
+    expert_cache_.reset_fence_metadata();
+    bypass_used_[0] = false;
+    bypass_used_[1] = false;
+    bg_promo_seq_ = 0;
+    std::memset(bg_ev_seq_, 0, sizeof(bg_ev_seq_));
+    n_tok_cpu_misses_ = 0;
+    drip_head_ = 0;
+    drip_count_ = 0;
+    last_seeded_slots_ = 0;
+    last_seed_s_ = 0.0;
     if (clear_expert_cache && expert_cache_.enabled()) {
         expert_cache_.clear();
+        needs_seed_ = true;
+    } else {
+        needs_seed_ = !expert_cache_.has_any_cached();
     }
     cpu_miss_credit_ = 0.0f;
 }
@@ -383,8 +435,18 @@ void CascadeEngine::init_decode_graphs() {
 }
 
 void CascadeEngine::release() {
+    if (compute_stream_ != nullptr) cudaStreamSynchronize(compute_stream_);
+    if (d2h_stream_ != nullptr) cudaStreamSynchronize(d2h_stream_);
+    if (h2d_stream_ != nullptr) cudaStreamSynchronize(h2d_stream_);
     destroy_decode_graphs();
     cpu_pool_.shutdown();
+    if (f32_scratch_aliased_) {
+        d_exp_w_f32_ = nullptr;
+        d_exp_in_f32_ = nullptr;
+        d_exp_out_f32_ = nullptr;
+        f32_scratch_aliased_ = false;
+        n_scratch_slots_ = 0;
+    }
     expert_cache_.release();
 
     auto free_ptr = [](auto*& p) {
@@ -430,7 +492,6 @@ void CascadeEngine::release() {
     free_ptr(d_exp_w_up_);
     free_ptr(d_exp_w_down_);
     free_ptr(d_exp_iq4_slab_);
-    free_ptr(d_exp_iq4_uncached_);
     free_ptr(d_exp_w_f32_);
     free_ptr(d_exp_in_f32_);
     free_ptr(d_exp_out_f32_);
@@ -453,12 +514,14 @@ void CascadeEngine::release() {
     destroy_ev(ev_router_done_);
     destroy_ev(ev_d2h_done_);
     destroy_ev(ev_w_ready_);
-    destroy_ev(ev_cpu_out_ready_);
     for (int i = 0; i < 6; ++i) destroy_ev(ev_miss_ready_[i]);
     for (int i = 0; i < 2; ++i) {
+        destroy_ev(ev_bypass_done_[i]);
         destroy_ev(ev_pf_buf_ready_[i]);
         destroy_ev(ev_pf_buf_done_[i]);
     }
+    for (int i = 0; i < 23; ++i) destroy_ev(ev_eslot_hits_done_[i]);
+    for (int i = 0; i < kBgPromoEventRing; ++i) destroy_ev(ev_bg_promo_done_[i]);
     destroy_ev(ev_prof_a_);
     destroy_ev(ev_prof_b_);
 
@@ -470,9 +533,13 @@ void CascadeEngine::release() {
         cudaStreamDestroy(compute_stream_);
         compute_stream_ = nullptr;
     }
-    if (copy_stream_ != nullptr) {
-        cudaStreamDestroy(copy_stream_);
-        copy_stream_ = nullptr;
+    if (d2h_stream_ != nullptr) {
+        cudaStreamDestroy(d2h_stream_);
+        d2h_stream_ = nullptr;
+    }
+    if (h2d_stream_ != nullptr) {
+        cudaStreamDestroy(h2d_stream_);
+        h2d_stream_ = nullptr;
     }
     state_.release();
     weights_ = nullptr;
@@ -622,7 +689,8 @@ void CascadeEngine::forward_attention_layer(int layer_idx, const bf16_t* d_x_in,
     }
 }
 
-void CascadeEngine::forward_moe_layer(int layer_idx, const bf16_t* d_x_in, int T, bf16_t* d_x_out, MoeDebugOut* dbg) {
+void CascadeEngine::forward_moe_layer(int layer_idx, const bf16_t* d_x_in, int T, bf16_t* d_x_out, MoeDebugOut* dbg,
+                                      int chunk_offset, int total_prompt_tokens) {
     const auto& cfg = weights_->config();
     const auto& lw = weights_->layers[layer_idx];
     if (lw.type != LayerType::MoE || !lw.d_gate_weight) {
@@ -685,25 +753,32 @@ void CascadeEngine::forward_moe_layer(int layer_idx, const bf16_t* d_x_in, int T
         uint8_t* pf_buf[2] = {d_exp_iq4_slab_, d_exp_iq4_slab_ + stride};
         const int n_act = static_cast<int>(active_es.size());
 
-        // Double-buffered async prefetch on copy_stream_ overlapping H2D of expert i+1 with compute of expert i
+        // Double-buffered async prefetch on h2d_stream_ overlapping H2D of expert i+1 with compute of expert i
         auto resolve_slab = [&](int idx) -> const uint8_t* {
             const int e = active_es[idx];
-            if (expert_cache_.enabled()) {
-                const int cslot = expert_cache_.lookup_hit(eslot * E + e);
-                if (cslot >= 0) {
-                    const uint8_t* p = expert_cache_.slot_ptr(cslot);
-                    expert_cache_.unpin_all_active();
-                    return p;
-                }
-            }
-            return nullptr;
+            const int cslot = expert_cache_.peek_slot(eslot * E + e);
+            return (cslot >= 0) ? expert_cache_.slot_ptr(cslot) : nullptr;
         };
 
         std::vector<const uint8_t*> cached_ptr(static_cast<size_t>(n_act), nullptr);
         for (int i = 0; i < n_act; ++i) {
             cached_ptr[i] = resolve_slab(i);
-            if (opts_.track_prefill_counts && T > 1) {
-                expert_cache_.record_prefill_use(eslot * E + active_es[i], static_cast<uint32_t>(bucket_tok[active_es[i]].size()));
+        }
+        // Tail-2048 prefill frequency tracking (Step 6c redesign):
+        //   - Ignore haystack positions < T_total - 2048 (0x weight -> prevents 128k/32k haystack dilution!).
+        //   - Weight [T_total - 2048 .. T_total - 513] by 1u, and final 512 tokens [T_total - 512 .. T_total - 1] by 4u.
+        if (opts_.track_prefill_counts && T > 1 && expert_cache_.enabled()) {
+            const int tot = (total_prompt_tokens > 0) ? total_prompt_tokens : (chunk_offset + T);
+            const int tail_start = std::max(0, tot - 2048);
+            const int hot_start = std::max(0, tot - 512);
+            if (chunk_offset + T > tail_start) {
+                const int t0 = std::max(0, tail_start - chunk_offset);
+                for (int t = t0; t < T; ++t) {
+                    const uint32_t w = ((chunk_offset + t) >= hot_start) ? 4u : 1u;
+                    for (int k = 0; k < K; ++k) {
+                        expert_cache_.record_prefill_use(eslot * E + h_idx[t * K + k], w);
+                    }
+                }
             }
         }
 
@@ -719,8 +794,8 @@ void CascadeEngine::forward_moe_layer(int layer_idx, const bf16_t* d_x_in, int T
         // Prime first uncached expert into pf_buf[0]
         if (n_uncached > 0) {
             const int e0 = active_es[uncached_pos[0]];
-            CUDA_CHECK(cudaMemcpyAsync(pf_buf[0], lw.h_expert_iq4[e0], stride, cudaMemcpyHostToDevice, copy_stream_));
-            CUDA_CHECK(cudaEventRecord(ev_pf_buf_ready_[0], copy_stream_));
+            CUDA_CHECK(cudaMemcpyAsync(pf_buf[0], lw.h_expert_iq4[e0], stride, cudaMemcpyHostToDevice, h2d_stream_));
+            CUDA_CHECK(cudaEventRecord(ev_pf_buf_ready_[0], h2d_stream_));
         }
 
         int u_idx = 0;
@@ -738,11 +813,11 @@ void CascadeEngine::forward_moe_layer(int layer_idx, const bf16_t* d_x_in, int T
                 const int nxt_bslot = used_bslot ^ 1;
                 if (u_idx + 1 < n_uncached) {
                     if (u_idx >= 1) {
-                        CUDA_CHECK(cudaStreamWaitEvent(copy_stream_, ev_pf_buf_done_[nxt_bslot], 0));
+                        CUDA_CHECK(cudaStreamWaitEvent(h2d_stream_, ev_pf_buf_done_[nxt_bslot], 0));
                     }
                     const int e_nxt = active_es[uncached_pos[u_idx + 1]];
-                    CUDA_CHECK(cudaMemcpyAsync(pf_buf[nxt_bslot], lw.h_expert_iq4[e_nxt], stride, cudaMemcpyHostToDevice, copy_stream_));
-                    CUDA_CHECK(cudaEventRecord(ev_pf_buf_ready_[nxt_bslot], copy_stream_));
+                    CUDA_CHECK(cudaMemcpyAsync(pf_buf[nxt_bslot], lw.h_expert_iq4[e_nxt], stride, cudaMemcpyHostToDevice, h2d_stream_));
+                    CUDA_CHECK(cudaEventRecord(ev_pf_buf_ready_[nxt_bslot], h2d_stream_));
                 }
                 CUDA_CHECK(cudaStreamWaitEvent(compute_stream_, ev_pf_buf_ready_[used_bslot], 0));
                 d_slab = pf_buf[used_bslot];
@@ -802,10 +877,12 @@ void CascadeEngine::forward_moe_layer(int layer_idx, const bf16_t* d_x_in, int T
     kernels::add_residual_bf16(d_x_in, d_mixer_out_, d_x_out, static_cast<int64_t>(T) * H, compute_stream_);
 }
 
-// Fast streaming T=1 MoE execution:
+// Fast streaming T=1 MoE execution (Step 6c):
 //   - Assumes pre-RMSNorm + FP32 router + topk ALREADY ran on compute_stream_ (via graph or profiled op).
-//   - Overlaps copy_stream_ D2H + host LRU lookup + copy_stream_ async H2D misses + CPU AVX-512 misses
-//     with compute_stream_ shared expert + GPU cache hits!
+//   - Dual hardware copy engines: high-priority d2h_stream_ (router topk/norm D2H + 24B sorted_w H2D) and
+//     normal-priority h2d_stream_ (5.61 MB expert DMAs & decoupled async background promotions).
+//   - Segmented SLRU + Hysteresis TinyLFU (always enforced!), deadline-aware dynamic miss split
+//     (M<=3 -> g=0,c=M; M>=4 -> g=1,c=M-1), and race-free two-fence async background promotion.
 //   - Zero per-token host allocations; exact HF ascending expert-ID BF16 combine order (numerically transparent).
 void CascadeEngine::forward_moe_decode_streaming(int layer_idx, int eslot, const bf16_t* d_x_in, bf16_t* d_x_out) {
     const auto& cfg = weights_->config();
@@ -817,19 +894,19 @@ void CascadeEngine::forward_moe_decode_streaming(int layer_idx, int eslot, const
     const size_t stride = weights_->expert_stride_bytes();
     const bool prof = opts_.enable_profile_timing;
 
-    // 1. Signal copy_stream_ to pull top-6 indices/weights (+ x_norm if CPU share active) to pinned host memory
+    // 1. Signal high-priority d2h_stream_ to pull top-6 indices/weights (+ x_norm if CPU share active)
     CUDA_CHECK(cudaEventRecord(ev_router_done_, compute_stream_));
-    CUDA_CHECK(cudaStreamWaitEvent(copy_stream_, ev_router_done_, 0));
-    CUDA_CHECK(cudaMemcpyAsync(h_topk_idx_pinned_, d_topk_indices_, 6 * sizeof(int32_t), cudaMemcpyDeviceToHost, copy_stream_));
-    CUDA_CHECK(cudaMemcpyAsync(h_topk_w_pinned_, d_topk_weights_, 6 * sizeof(float), cudaMemcpyDeviceToHost, copy_stream_));
+    CUDA_CHECK(cudaStreamWaitEvent(d2h_stream_, ev_router_done_, 0));
+    CUDA_CHECK(cudaMemcpyAsync(h_topk_idx_pinned_, d_topk_indices_, 6 * sizeof(int32_t), cudaMemcpyDeviceToHost, d2h_stream_));
+    CUDA_CHECK(cudaMemcpyAsync(h_topk_w_pinned_, d_topk_weights_, 6 * sizeof(float), cudaMemcpyDeviceToHost, d2h_stream_));
     if (opts_.cpu_miss_share > 0.0f) {
         CUDA_CHECK(cudaMemcpyAsync(h_norm_x_pinned_, d_norm_buf_, static_cast<size_t>(H) * sizeof(bf16_t),
-                                   cudaMemcpyDeviceToHost, copy_stream_));
+                                   cudaMemcpyDeviceToHost, d2h_stream_));
         expert_cache_.stats().pcie_misc_bytes += static_cast<size_t>(H) * sizeof(bf16_t);
     }
-    CUDA_CHECK(cudaEventRecord(ev_d2h_done_, copy_stream_));
+    CUDA_CHECK(cudaEventRecord(ev_d2h_done_, d2h_stream_));
 
-    // 2. IMMEDIATELY launch shared expert on compute_stream_ (hides D2H + LRU + H2D startup latency!)
+    // 2. IMMEDIATELY launch shared expert on compute_stream_ (hides D2H + SLRU lookup + H2D/CPU startup!)
     if (prof) {
         CUDA_CHECK(cudaEventRecord(ev_prof_a_, compute_stream_));
     }
@@ -848,11 +925,8 @@ void CascadeEngine::forward_moe_decode_streaming(int layer_idx, int eslot, const
         CUDA_CHECK(cudaEventRecord(ev_prof_b_, compute_stream_));
     }
 
-    // 3. Wait for router D2H on copy_stream_ (~8 us, finishes well before shared expert finishes)
+    // 3. Wait for router D2H on d2h_stream_ (~8 us, finishes well before shared expert finishes)
     CUDA_CHECK(cudaEventSynchronize(ev_d2h_done_));
-    if (prof) {
-        // Defer collecting shared_ms until compute_stream_ reaches ev_prof_b_ below
-    }
 
     // Insertion-sort the 6 selected experts in strict ascending expert-ID order (zero allocations)
     int32_t s_idx[6];
@@ -874,12 +948,18 @@ void CascadeEngine::forward_moe_decode_streaming(int layer_idx, int eslot, const
         s_w[j + 1] = wi;
     }
     for (int k = 0; k < 6; ++k) h_sorted_w_pinned_[k] = s_w[k];
-    CUDA_CHECK(cudaMemcpyAsync(d_sorted_w_, h_sorted_w_pinned_, 6 * sizeof(float), cudaMemcpyHostToDevice, copy_stream_));
-    CUDA_CHECK(cudaEventRecord(ev_w_ready_, copy_stream_));
+    CUDA_CHECK(cudaMemcpyAsync(d_sorted_w_, h_sorted_w_pinned_, 6 * sizeof(float), cudaMemcpyHostToDevice, d2h_stream_));
+    CUDA_CHECK(cudaEventRecord(ev_w_ready_, d2h_stream_));
 
-    // 4. O(1) VRAM LRU Cache classification (zero allocations)
+    // 4. Continuous Exponential LRFU Cache classification (zero allocations)
     struct HitItem { int slot_k; const uint8_t* d_slab; };
-    struct MissItem { int slot_k; int e; int key; const uint8_t* d_dst; };
+    struct MissItem {
+        int slot_k;
+        int e;
+        uint8_t* d_dst;
+        int bypass_slot;   // -1 if admitted into cache slot, 0 or 1 if using d_exp_iq4_slab_[0..1]
+        bool deferred_h2d; // true only in gpu_only mode when n_gpu_bypass >= 2
+    };
     HitItem hits[6];
     MissItem gpu_misses[6];
     CpuExpertTask cpu_tasks[6];
@@ -895,6 +975,18 @@ void CascadeEngine::forward_moe_decode_streaming(int layer_idx, int eslot, const
         const int key = eslot * E + e;
         const int cslot = expert_cache_.lookup_hit(key);
         if (cslot >= 0) {
+            // Write-before-Read fence for any slot previously promoted asynchronously on h2d_stream_
+            const int8_t ev_id = expert_cache_.slot_inflight_ev(cslot);
+            if (ev_id >= 0) {
+                if (bg_ev_seq_[ev_id] == expert_cache_.slot_inflight_seq(cslot)) {
+                    CUDA_CHECK(cudaStreamWaitEvent(compute_stream_, ev_bg_promo_done_[ev_id], 0));
+                } else {
+                    const int oldest_ev = static_cast<int>((bg_promo_seq_ + 1ULL) & (kBgPromoEventRing - 1));
+                    CUDA_CHECK(cudaStreamWaitEvent(compute_stream_, ev_bg_promo_done_[oldest_ev], 0));
+                }
+                expert_cache_.set_slot_inflight_ev(cslot, -1);
+            }
+            expert_cache_.set_slot_last_read_eslot(cslot, static_cast<int8_t>(eslot));
             hits[n_hits++] = HitItem{k, expert_cache_.slot_ptr(cslot)};
         } else {
             miss_slot_ks[n_total_miss] = k;
@@ -903,15 +995,13 @@ void CascadeEngine::forward_moe_decode_streaming(int layer_idx, int eslot, const
         }
     }
 
-    // Second pass: partition misses between GPU async PCIe DMA (promoting into VRAM cache) and CPU AVX-512.
-    // Sort misses by recent frequency descending so the HOTTEST misses go to GPU+VRAM cache while cold
-    // 1-hit misses run on CPU AVX-512 (zero cache starvation AND maximum cache quality!).
+    // Second pass: sort misses descending by Continuous LRFU score (stable insertion sort -> deterministic!)
     for (int i = 1; i < n_total_miss; ++i) {
         const int sk = miss_slot_ks[i];
         const int se = miss_es[i];
-        const uint16_t sf = expert_cache_.key_freq(eslot * E + se);
+        const float sf = expert_cache_.key_score(eslot * E + se);
         int j = i - 1;
-        while (j >= 0 && expert_cache_.key_freq(eslot * E + miss_es[j]) < sf) {
+        while (j >= 0 && expert_cache_.key_score(eslot * E + miss_es[j]) < sf) {
             miss_slot_ks[j + 1] = miss_slot_ks[j];
             miss_es[j + 1] = miss_es[j];
             --j;
@@ -920,13 +1010,22 @@ void CascadeEngine::forward_moe_decode_streaming(int layer_idx, int eslot, const
         miss_es[j + 1] = se;
     }
 
+    // Recalibrated deadline-aware dynamic miss partition (Step 6c redesign):
+    //   - cpu_miss_share <= 0.0: GPU-only ablation (g = M, c = 0).
+    //   - dynamic_miss_partition (61.3 GB/s cold DDR5 = 91.5 us/miss vs 244 us PCIe+GEMV):
+    //       M in {1, 2}       -> g = 0, c = M (zero sync PCIe stalls!)
+    //       M in {3, 4, 5, 6} -> g = 1, c = M - 1 (1 hottest miss via PCIe + M-1 CPU)
     int target_cpu = 0;
     if (opts_.cpu_miss_share > 0.0f && n_total_miss > 0) {
-        for (int m = 0; m < n_total_miss; ++m) {
-            cpu_miss_credit_ += opts_.cpu_miss_share;
-            if (cpu_miss_credit_ >= 1.0f) {
-                cpu_miss_credit_ -= 1.0f;
-                ++target_cpu;
+        if (opts_.dynamic_miss_partition) {
+            target_cpu = (n_total_miss <= 2) ? n_total_miss : (n_total_miss - 1);
+        } else {
+            for (int m = 0; m < n_total_miss; ++m) {
+                cpu_miss_credit_ += opts_.cpu_miss_share;
+                if (cpu_miss_credit_ >= 1.0f) {
+                    cpu_miss_credit_ -= 1.0f;
+                    ++target_cpu;
+                }
             }
         }
     }
@@ -944,23 +1043,45 @@ void CascadeEngine::forward_moe_decode_streaming(int layer_idx, int eslot, const
                 lw.h_expert_iq4[e],
                 h_cpu_exp_out_pinned_ + static_cast<size_t>(n_cpu) * H
             };
+            if (n_tok_cpu_misses_ < 138) {
+                tok_cpu_misses_[n_tok_cpu_misses_++] = static_cast<int16_t>(key);
+            }
             ++n_cpu;
             ++expert_cache_.stats().cpu_misses;
         } else {
-            const bool admit = (opts_.cpu_miss_share > 0.0f) ? true : expert_cache_.should_admit(key);
+            // Zero-lockout admission on already-paid synchronous PCIe misses (margin = 0.0f)
+            const bool admit = expert_cache_.enabled() &&
+                               expert_cache_.should_admit(key, ExpertCache::kAdmitMarginSync);
             uint8_t* d_dst = nullptr;
-            if (expert_cache_.enabled() && admit) {
+            int bypass_slot = -1;
+            bool deferred_h2d = false;
+            if (admit) {
                 const int vslot = expert_cache_.allocate_victim_slot(key);
+                const int8_t prev_eslot = expert_cache_.slot_last_read_eslot(vslot);
+                if (prev_eslot >= 0) {
+                    CUDA_CHECK(cudaStreamWaitEvent(h2d_stream_, ev_eslot_hits_done_[prev_eslot], 0));
+                }
+                expert_cache_.set_slot_inflight_ev(vslot, -1);
+                expert_cache_.set_slot_last_read_eslot(vslot, static_cast<int8_t>(eslot));
                 d_dst = expert_cache_.slot_ptr(vslot);
-            } else if (d_exp_iq4_uncached_ != nullptr) {
-                d_dst = d_exp_iq4_uncached_ + static_cast<size_t>(n_gpu_bypass++) * stride;
-            } else if (expert_cache_.enabled()) {
-                const int vslot = expert_cache_.allocate_victim_slot(key);
-                d_dst = expert_cache_.slot_ptr(vslot);
+                CUDA_CHECK(cudaMemcpyAsync(d_dst, lw.h_expert_iq4[e], stride, cudaMemcpyHostToDevice, h2d_stream_));
+                CUDA_CHECK(cudaEventRecord(ev_miss_ready_[n_gpu_miss], h2d_stream_));
+            } else {
+                // Reuse pre-allocated 2-slot d_exp_iq4_slab_ with ping-pong fences (eliminates 32 MiB uncached pool!)
+                bypass_slot = n_gpu_bypass & 1;
+                d_dst = d_exp_iq4_slab_ + static_cast<size_t>(bypass_slot) * stride;
+                if (n_gpu_bypass < 2) {
+                    if (bypass_used_[bypass_slot]) {
+                        CUDA_CHECK(cudaStreamWaitEvent(h2d_stream_, ev_bypass_done_[bypass_slot], 0));
+                    }
+                    CUDA_CHECK(cudaMemcpyAsync(d_dst, lw.h_expert_iq4[e], stride, cudaMemcpyHostToDevice, h2d_stream_));
+                    CUDA_CHECK(cudaEventRecord(ev_miss_ready_[n_gpu_miss], h2d_stream_));
+                } else {
+                    deferred_h2d = true;
+                }
+                ++n_gpu_bypass;
             }
-            CUDA_CHECK(cudaMemcpyAsync(d_dst, lw.h_expert_iq4[e], stride, cudaMemcpyHostToDevice, copy_stream_));
-            CUDA_CHECK(cudaEventRecord(ev_miss_ready_[n_gpu_miss], copy_stream_));
-            gpu_misses[n_gpu_miss++] = MissItem{k, e, key, d_dst};
+            gpu_misses[n_gpu_miss++] = MissItem{k, e, d_dst, bypass_slot, deferred_h2d};
             ++expert_cache_.stats().gpu_misses;
             expert_cache_.stats().pcie_expert_bytes += stride;
         }
@@ -971,7 +1092,7 @@ void CascadeEngine::forward_moe_decode_streaming(int layer_idx, int eslot, const
         cpu_pool_.submit(h_norm_x_pinned_, cpu_tasks, n_cpu);
     }
 
-    // 6. Queue ALL GPU cache hits in ONE batched up_proj+relu2 and ONE batched down_proj launch (eliminates tail waves & launch gaps!)
+    // 6. Queue ALL GPU cache hits in ONE batched up_proj+relu2 and ONE batched down_proj launch
     if (prof) {
         CUDA_CHECK(cudaEventSynchronize(ev_prof_b_));
         stats_.moe_shared_ms += event_ms(ev_prof_a_, ev_prof_b_);
@@ -1005,9 +1126,15 @@ void CascadeEngine::forward_moe_decode_streaming(int layer_idx, int eslot, const
 
     // 7. Queue GPU misses on compute_stream_, each waiting only for its own PCIe DMA event
     for (int m = 0; m < n_gpu_miss; ++m) {
+        const auto& gm = gpu_misses[m];
+        if (gm.deferred_h2d) {
+            CUDA_CHECK(cudaStreamWaitEvent(h2d_stream_, ev_bypass_done_[gm.bypass_slot], 0));
+            CUDA_CHECK(cudaMemcpyAsync(gm.d_dst, lw.h_expert_iq4[gm.e], stride, cudaMemcpyHostToDevice, h2d_stream_));
+            CUDA_CHECK(cudaEventRecord(ev_miss_ready_[m], h2d_stream_));
+        }
         CUDA_CHECK(cudaStreamWaitEvent(compute_stream_, ev_miss_ready_[m], 0));
-        const uint8_t* d_slab = gpu_misses[m].d_dst;
-        const int slot_k = gpu_misses[m].slot_k;
+        const uint8_t* d_slab = gm.d_dst;
+        const int slot_k = gm.slot_k;
         const uint8_t* d_up_qs = d_slab;
         const uint16_t* d_up_sc = reinterpret_cast<const uint16_t*>(d_slab + weights_->expert_up_qs_bytes());
         const uint8_t* d_dn_qs = d_slab + weights_->expert_up_bytes();
@@ -1015,16 +1142,20 @@ void CascadeEngine::forward_moe_decode_streaming(int layer_idx, int eslot, const
         bf16_t* d_dst_out = d_exp_slot_out_ + static_cast<size_t>(slot_k) * H;
         kernels::gemv_iq4_nl_bf16(d_norm_buf_, d_up_qs, d_up_sc, d_exp_mid_, 1, I_exp, H, /*fuse_relu2=*/true, compute_stream_);
         kernels::gemv_iq4_nl_bf16(d_exp_mid_, d_dn_qs, d_dn_sc, d_dst_out, 1, H, I_exp, /*fuse_relu2=*/false, compute_stream_);
+        if (gm.bypass_slot >= 0) {
+            CUDA_CHECK(cudaEventRecord(ev_bypass_done_[gm.bypass_slot], compute_stream_));
+            bypass_used_[gm.bypass_slot] = true;
+        }
     }
 
-    expert_cache_.unpin_all_active();
+    // Record completion of all cached-slot reads in this MoE layer (for Read-before-Overwrite fences)
+    CUDA_CHECK(cudaEventRecord(ev_eslot_hits_done_[eslot], compute_stream_));
 
     if (prof) {
         CUDA_CHECK(cudaEventRecord(ev_prof_b_, compute_stream_));
     }
 
     // 8. Wait for CPU AVX-512 workers (if any) and upload tiny 5.3 KB results directly on compute_stream_
-    //    (avoids queuing behind 5.6 MB expert DMAs on copy_stream_ and eliminates cross-stream event overhead!)
     CUDA_CHECK(cudaStreamWaitEvent(compute_stream_, ev_w_ready_, 0));
     if (n_cpu > 0) {
         const auto t_cw0 = std::chrono::steady_clock::now();
@@ -1039,6 +1170,94 @@ void CascadeEngine::forward_moe_decode_streaming(int layer_idx, int eslot, const
             expert_cache_.stats().pcie_misc_bytes += static_cast<size_t>(H) * sizeof(bf16_t);
         }
     }
+
+    // 8b. Step 6c redesign: Deterministic Post-wait() CPU-Idle Drip & End-of-Token Global Top-B Burst!
+    //     Launched STRICTLY AFTER cpu_pool_.wait() so PCIe H2D DMAs NEVER contend with Zen 4 DDR5 reads!
+    //     Current-layer active slots remain pinned until unpin_all_active() right below.
+    if (opts_.cpu_miss_share > 0.0f && expert_cache_.enabled() && opts_.max_bg_promos_per_tok > 0) {
+        auto issue_async_bg_promo = [&](int promo_key) -> bool {
+            if (!expert_cache_.should_admit(promo_key, ExpertCache::kAdmitMarginBg)) return false;
+            const uint8_t* h_src = weights_->all_h_expert_iq4[promo_key];
+            if (h_src == nullptr) return false;
+            const int vslot = expert_cache_.allocate_victim_slot(promo_key);
+            const int8_t prev_eslot = expert_cache_.slot_last_read_eslot(vslot);
+            if (prev_eslot >= 0) {
+                CUDA_CHECK(cudaStreamWaitEvent(h2d_stream_, ev_eslot_hits_done_[prev_eslot], 0));
+            }
+            CUDA_CHECK(cudaMemcpyAsync(expert_cache_.slot_ptr(vslot), h_src, stride,
+                                       cudaMemcpyHostToDevice, h2d_stream_));
+            const uint64_t seq = ++bg_promo_seq_;
+            const int ev_id = static_cast<int>(seq & (kBgPromoEventRing - 1));
+            CUDA_CHECK(cudaEventRecord(ev_bg_promo_done_[ev_id], h2d_stream_));
+            bg_ev_seq_[ev_id] = seq;
+            expert_cache_.set_slot_inflight_ev(vslot, static_cast<int8_t>(ev_id));
+            expert_cache_.set_slot_inflight_seq(vslot, seq);
+            expert_cache_.set_slot_last_read_eslot(vslot, -1);
+            ++expert_cache_.stats().bg_promotions;
+            expert_cache_.stats().pcie_expert_bytes += stride;
+            return true;
+        };
+
+        if (eslot < cfg.num_moe_layers - 1) {
+            // Inter-MoE CPU-idle gap (256-647 us): drip at most 1 promotion (229 us) when target_gpu == 0
+            if (target_gpu == 0) {
+                while (drip_head_ < drip_count_) {
+                    const int pk = drip_queue_[drip_head_++];
+                    if (issue_async_bg_promo(pk)) break;
+                }
+            }
+        } else {
+            // End-of-token (eslot == 22, 1,315 us LM-Head + L0 Mamba CPU-idle window):
+            // Globally rank all uncached CPU-served misses from this token across all 23 layers!
+            int16_t cands[138];
+            int n_cand = 0;
+            for (int i = 0; i < n_tok_cpu_misses_; ++i) {
+                const int k = tok_cpu_misses_[i];
+                if (expert_cache_.peek_slot(k) < 0) {
+                    cands[n_cand++] = static_cast<int16_t>(k);
+                }
+            }
+            std::sort(cands, cands + n_cand, [&](int16_t a, int16_t b) {
+                const float sa = expert_cache_.key_score(a);
+                const float sb = expert_cache_.key_score(b);
+                if (sa != sb) return sa > sb;
+                return a < b;
+            });
+
+            const int B = std::min(n_cand, std::min(32, opts_.max_bg_promos_per_tok));
+            // Place any eslot == 0 candidates first so they finish inside LM Head before Token t+1 hits eslot 0
+            std::stable_partition(cands, cands + B, [&](int16_t k) {
+                return (k / E) == 0;
+            });
+
+            const int n_burst = (target_gpu == 0) ? 4 : 3;
+            int burst_issued = 0;
+            drip_head_ = 0;
+            drip_count_ = 0;
+            for (int i = 0; i < B; ++i) {
+                const int k = cands[i];
+                if (burst_issued < n_burst) {
+                    if (issue_async_bg_promo(k)) {
+                        ++burst_issued;
+                    }
+                } else {
+                    drip_queue_[drip_count_++] = static_cast<int16_t>(k);
+                }
+            }
+            // Sort remaining drip candidates by ascending eslot so Token t+1 drips each layer ahead of its use
+            std::sort(drip_queue_, drip_queue_ + drip_count_, [&](int16_t a, int16_t b) {
+                const int ea = a / E;
+                const int eb = b / E;
+                if (ea != eb) return ea < eb;
+                const float sa = expert_cache_.key_score(a);
+                const float sb = expert_cache_.key_score(b);
+                if (sa != sb) return sa > sb;
+                return a < b;
+            });
+        }
+    }
+
+    expert_cache_.unpin_all_active();
 
     if (prof) {
         CUDA_CHECK(cudaEventSynchronize(ev_prof_b_));
@@ -1136,6 +1355,8 @@ int32_t CascadeEngine::decode_step_greedy(int32_t token_id, std::vector<float>* 
     }
 
     const bool prof = opts_.enable_profile_timing;
+    expert_cache_.begin_decode_token();
+    n_tok_cpu_misses_ = 0;
 
     // 1. Update device-side past_len and load embedding into d_hidden_a_ (zero host allocations)
     if (prof) CUDA_CHECK(cudaEventRecord(ev_prof_a_, compute_stream_));
@@ -1267,8 +1488,21 @@ int32_t CascadeEngine::decode_step_greedy(int32_t token_id, std::vector<float>* 
 
 int CascadeEngine::seed_cache_from_prefill() {
     if (!expert_cache_.enabled() || !weights_->experts_are_iq4()) return 0;
+    const auto ts0 = std::chrono::steady_clock::now();
     CUDA_CHECK(cudaStreamSynchronize(compute_stream_));
-    return expert_cache_.seed_from_prefill_counts(weights_->all_h_expert_iq4, copy_stream_);
+    CUDA_CHECK(cudaStreamSynchronize(d2h_stream_));
+    CUDA_CHECK(cudaStreamSynchronize(h2d_stream_));
+    bg_promo_seq_ = 0;
+    std::memset(bg_ev_seq_, 0, sizeof(bg_ev_seq_));
+    n_tok_cpu_misses_ = 0;
+    drip_head_ = 0;
+    drip_count_ = 0;
+    const int seeded = expert_cache_.seed_from_prefill_counts(
+        weights_->all_h_expert_iq4, weights_->config().n_routed_experts, h2d_stream_);
+    last_seeded_slots_ = seeded;
+    last_seed_s_ = std::chrono::duration<double>(std::chrono::steady_clock::now() - ts0).count();
+    needs_seed_ = false;
+    return seeded;
 }
 
 void CascadeEngine::forward_tokens(const int32_t* h_token_ids, int T,
@@ -1283,6 +1517,22 @@ void CascadeEngine::forward_tokens(const int32_t* h_token_ids, int T,
     if (T == 1 && hooks == nullptr && out_mean_nll == nullptr && weights_->experts_are_iq4()) {
         decode_step_greedy(h_token_ids[0], &h_last_logits_out);
         return;
+    }
+
+    // Ensure any prior decode background promotions or bypass DMAs complete before T>1 prefill,
+    // and evict aliased FP32 scratch tail slots so peek_slot() never reads them during T>1 prefill!
+    if (weights_->experts_are_iq4()) {
+        CUDA_CHECK(cudaStreamSynchronize(compute_stream_));
+        CUDA_CHECK(cudaStreamSynchronize(h2d_stream_));
+        if (f32_scratch_aliased_ && expert_cache_.enabled()) {
+            expert_cache_.evict_tail_slots(n_scratch_slots_);
+        }
+        expert_cache_.reset_fence_metadata();
+        bypass_used_[0] = false;
+        bypass_used_[1] = false;
+        n_tok_cpu_misses_ = 0;
+        drip_head_ = 0;
+        drip_count_ = 0;
     }
 
     const auto& cfg = weights_->config();
@@ -1326,7 +1576,7 @@ void CascadeEngine::forward_tokens(const int32_t* h_token_ids, int T,
             } else {
                 MoeDebugOut dbg;
                 const bool want_dbg = (hooks && hooks->on_layer_out && hooks->capture_moe_debug_for_layer[lidx]);
-                forward_moe_layer(lidx, d_cur, cT, d_nxt, want_dbg ? &dbg : nullptr);
+                forward_moe_layer(lidx, d_cur, cT, d_nxt, want_dbg ? &dbg : nullptr, offset, T);
                 if (hooks && hooks->on_layer_out) {
                     CUDA_CHECK(cudaStreamSynchronize(compute_stream_));
                     hooks->on_layer_out(lidx, d_nxt, cT, want_dbg ? &dbg : nullptr);
@@ -1388,6 +1638,12 @@ void CascadeEngine::forward_tokens(const int32_t* h_token_ids, int T,
 
     if (out_mean_nll != nullptr) {
         *out_mean_nll = (nll_count > 0) ? (nll_sum / static_cast<double>(nll_count)) : 0.0;
+    }
+
+    // Step 6c: Automatic recency-weighted SLRU cache seeding at prefill -> decode transition when cache is cold
+    if (T > 1 && hooks == nullptr && weights_->experts_are_iq4() &&
+        expert_cache_.enabled() && opts_.auto_seed_cache && needs_seed_) {
+        seed_cache_from_prefill();
     }
 }
 

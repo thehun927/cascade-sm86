@@ -1456,6 +1456,13 @@ int run_test_cpu_iq4(const std::string& c3k_path, int cpu_threads) {
     // cycle across 30 distinct experts = 168 MB > 96 MiB L3 to measure TRUE DDR5 bandwidth!)
     std::vector<const uint8_t*> slabs30;
     for (int e = 0; e < 30; ++e) slabs30.push_back(weights.layers[20].h_expert_iq4[e]);
+    // Pre-warm CPU boost clocks and TLB across slabs30 before timing batch=1..4
+    for (int p = 0; p < 3; ++p) {
+        for (int e = 0; e < 30; ++e) {
+            cascade::CpuExpertTask ts[1] = {{slabs30[e], h_cpu_out.data()}};
+            pool.run_sync(h_x_bf16.data(), ts, 1);
+        }
+    }
     for (int n_batch : {1, 2, 3, 4}) {
         // Warmup
         for (int it = 0; it < 5; ++it) {
@@ -1493,7 +1500,7 @@ int run_test_cpu_iq4(const std::string& c3k_path, int cpu_threads) {
 // ignoring EOS), with full built-in counters (hit rate, PCIe MB/tok, optional per-layer-family ms breakdown).
 int run_bench(int argc, char** argv) {
     if (argc < 4) {
-        throw std::runtime_error("Usage: --bench <model.c3k> <prompt_ids.bin> [--ctx N] [--gen N] [--moe-cache-mib M] [--cpu-share F] [--cpu-threads T] [--no-graphs] [--no-pin-emb] [--seed-cache] [--profile] [--out path.json]");
+        throw std::runtime_error("Usage: --bench <model.c3k> <prompt_ids.bin> [--ctx N] [--gen N] [--moe-cache-mib M] [--cpu-share F] [--cpu-threads T] [--no-graphs] [--no-pin-emb] [--seed-cache|--no-seed-cache] [--no-dynamic-split] [--max-bg-promos N] [--profile] [--out path.json]");
     }
     const std::string model_path = argv[2];
     const std::string prompt_bin = argv[3];
@@ -1501,9 +1508,13 @@ int run_bench(int argc, char** argv) {
     int gen_tokens = 256;
     int max_chunk = 512;
     bool pin_emb = true;
-    bool seed_cache = false;
     std::string out_json_path;
     cascade::EngineOptions eopts;
+    // Step 6c defaults: deadline-aware dynamic partition (CPU+GPU) + recency-weighted auto-seeding
+    eopts.cpu_miss_share = 1.0f;
+    eopts.dynamic_miss_partition = true;
+    eopts.track_prefill_counts = true;
+    eopts.auto_seed_cache = true;
 
     for (int i = 4; i < argc; ++i) {
         if (std::strcmp(argv[i], "--ctx") == 0 && i + 1 < argc) max_seq_len = std::atoi(argv[++i]);
@@ -1514,10 +1525,14 @@ int run_bench(int argc, char** argv) {
         else if (std::strcmp(argv[i], "--cpu-threads") == 0 && i + 1 < argc) eopts.cpu_threads = std::atoi(argv[++i]);
         else if (std::strcmp(argv[i], "--no-graphs") == 0) eopts.use_cuda_graphs = false;
         else if (std::strcmp(argv[i], "--no-pin-emb") == 0) pin_emb = false;
-        else if (std::strcmp(argv[i], "--seed-cache") == 0) { seed_cache = true; eopts.track_prefill_counts = true; }
+        else if (std::strcmp(argv[i], "--seed-cache") == 0) { eopts.auto_seed_cache = true; eopts.track_prefill_counts = true; }
+        else if (std::strcmp(argv[i], "--no-seed-cache") == 0) { eopts.auto_seed_cache = false; eopts.track_prefill_counts = false; }
+        else if (std::strcmp(argv[i], "--no-dynamic-split") == 0) eopts.dynamic_miss_partition = false;
+        else if (std::strcmp(argv[i], "--max-bg-promos") == 0 && i + 1 < argc) eopts.max_bg_promos_per_tok = std::atoi(argv[++i]);
         else if (std::strcmp(argv[i], "--profile") == 0) eopts.enable_profile_timing = true;
         else if (std::strcmp(argv[i], "--out") == 0 && i + 1 < argc) out_json_path = argv[++i];
     }
+    const bool seed_cache = eopts.auto_seed_cache;
 
     const auto prompt_ids = cascade::read_raw_file<int32_t>(prompt_bin);
     if (static_cast<int>(prompt_ids.size()) + gen_tokens > max_seq_len) {
@@ -1548,9 +1563,10 @@ int run_bench(int argc, char** argv) {
     const double total_mib = static_cast<double>(total_b) / (1024.0 * 1024.0);
     const double pinned_gib = static_cast<double>(weights.pinned_host_bytes()) / (1024.0 * 1024.0 * 1024.0);
 
-    std::printf("[bench] Loaded in %.2fs | ctx=%d prompt=%zu gen=%d | cache=%d slots (%.1f MiB) cpu_share=%.2f(t=%d) graphs=%d pin_emb=%d seed=%d\n",
+    std::printf("[bench] Loaded in %.2fs | ctx=%d prompt=%zu gen=%d | cache=%d slots (%.1f MiB) cpu_share=%.2f(t=%d,dyn=%d) graphs=%d pin_emb=%d seed=%d\n",
                 load_s, max_seq_len, prompt_ids.size(), gen_tokens,
                 engine.expert_cache().num_slots(), cache_mib, eopts.cpu_miss_share, eopts.cpu_threads,
+                eopts.dynamic_miss_partition ? 1 : 0,
                 eopts.use_cuda_graphs ? 1 : 0, pin_emb ? 1 : 0, seed_cache ? 1 : 0);
     std::printf("[bench] VRAM: core=%.1f state=%.1f ws=%.1f cache=%.1f | free=%.1f / %.1f MiB | pinned_RAM=%.2f GiB\n",
                 core_mib, state_mib, ws_mib, cache_mib, free_mib, total_mib, pinned_gib);
@@ -1560,16 +1576,11 @@ int run_bench(int argc, char** argv) {
     std::vector<float> pf_logits;
     const auto t_pf0 = std::chrono::steady_clock::now();
     engine.forward_tokens(prompt_ids.data(), static_cast<int>(prompt_ids.size()), pf_logits, nullptr, nullptr);
-    const double prefill_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_pf0).count();
-    const double prefill_tps = static_cast<double>(prompt_ids.size()) / std::max(1e-9, prefill_s);
-
-    int seeded_slots = 0;
-    double seed_s = 0.0;
-    if (seed_cache) {
-        const auto ts0 = std::chrono::steady_clock::now();
-        seeded_slots = engine.seed_cache_from_prefill();
-        seed_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - ts0).count();
-    }
+    const double pf_wall_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_pf0).count();
+    const int seeded_slots = engine.last_seeded_slots();
+    const double seed_s = engine.last_seed_s();
+    const double prefill_s = std::max(1e-9, pf_wall_s - seed_s);
+    const double prefill_tps = static_cast<double>(prompt_ids.size()) / prefill_s;
 
     int32_t next_tok = 0;
     for (int v = 1; v < cfg.vocab_size; ++v) {
@@ -1598,13 +1609,14 @@ int run_bench(int argc, char** argv) {
                 prefill_tps, prefill_s, prompt_ids.size(), seeded_slots, seed_s);
     std::printf("[bench] Decode:  %.2f tok/s (%.3fs / %d steps = %.2f ms/tok)\n",
                 decode_tps, decode_s, n_dec_calls, 1000.0 / std::max(1e-9, decode_tps));
-    std::printf("[bench] Cache:   hit_rate=%.2f%% (hits=%llu / %llu, gpu_miss=%llu, cpu_miss=%llu, evict=%llu) | PCIe=%.2f MB/tok\n",
+    std::printf("[bench] Cache:   hit_rate=%.2f%% (hits=%llu / %llu, gpu_miss=%llu, cpu_miss=%llu, evict=%llu, bg_promo=%llu) | PCIe=%.2f MB/tok\n",
                 st.cache.hit_rate_pct(),
                 static_cast<unsigned long long>(st.cache.hits),
                 static_cast<unsigned long long>(st.cache.lookups),
                 static_cast<unsigned long long>(st.cache.gpu_misses),
                 static_cast<unsigned long long>(st.cache.cpu_misses),
                 static_cast<unsigned long long>(st.cache.evictions),
+                static_cast<unsigned long long>(st.cache.bg_promotions),
                 pcie_mb_per_tok);
     if (eopts.enable_profile_timing) {
         std::printf("[prof ms/tok] embed=%.3f mamba=%.3f attn=%.3f moe_router=%.3f moe_shared=%.3f moe_routed_gpu=%.3f moe_cpu_wait=%.3f moe_combine=%.3f lm_head=%.3f | wall=%.3f\n",
@@ -1624,11 +1636,13 @@ int run_bench(int argc, char** argv) {
         ofs << "  \"cache_slots\": " << engine.expert_cache().num_slots() << ",\n";
         ofs << "  \"cache_mib\": " << cache_mib << ",\n";
         ofs << "  \"cpu_share\": " << eopts.cpu_miss_share << ",\n";
+        ofs << "  \"dynamic_miss_partition\": " << (eopts.dynamic_miss_partition ? "true" : "false") << ",\n";
         ofs << "  \"cpu_threads\": " << eopts.cpu_threads << ",\n";
         ofs << "  \"use_cuda_graphs\": " << (eopts.use_cuda_graphs ? "true" : "false") << ",\n";
         ofs << "  \"pin_emb\": " << (pin_emb ? "true" : "false") << ",\n";
         ofs << "  \"seed_cache\": " << (seed_cache ? "true" : "false") << ",\n";
         ofs << "  \"seeded_slots\": " << seeded_slots << ",\n";
+        ofs << "  \"seed_s\": " << seed_s << ",\n";
         ofs << "  \"load_s\": " << load_s << ",\n";
         ofs << "  \"prefill_s\": " << prefill_s << ",\n";
         ofs << "  \"prefill_tps\": " << prefill_tps << ",\n";
@@ -1646,7 +1660,14 @@ int run_bench(int argc, char** argv) {
         ofs << "  \"gpu_misses\": " << st.cache.gpu_misses << ",\n";
         ofs << "  \"cpu_misses\": " << st.cache.cpu_misses << ",\n";
         ofs << "  \"evictions\": " << st.cache.evictions << ",\n";
+        ofs << "  \"bg_promotions\": " << st.cache.bg_promotions << ",\n";
         ofs << "  \"pcie_mb_per_tok\": " << pcie_mb_per_tok << ",\n";
+        ofs << "  \"gen_ids\": [";
+        for (size_t i = 0; i < gen_ids.size(); ++i) {
+            if (i) ofs << ",";
+            ofs << gen_ids[i];
+        }
+        ofs << "],\n";
         ofs << "  \"profile_ms_per_tok\": {\n";
         ofs << "    \"embed\": " << (st.embed_ms / denom) << ",\n";
         ofs << "    \"mamba\": " << (st.mamba_ms / denom) << ",\n";

@@ -64,9 +64,9 @@ private:
     alignas(64) std::vector<float> mid_f32_; // [kMaxTasks * I_exp]
 
     std::vector<std::thread> workers_; // num_threads_ - 1 background threads
-    std::atomic<bool> stop_{false};
-    std::atomic<uint64_t> job_gen_{0};
-    std::atomic<int> sleeping_workers_{0};
+    alignas(64) std::atomic<bool> stop_{false};
+    alignas(64) std::atomic<uint64_t> job_gen_{0};
+    alignas(64) std::atomic<int> sleeping_workers_{0};
     alignas(64) std::atomic<int> next_up_row_{0};
     alignas(64) std::atomic<int> next_dn_row_{0};
     alignas(64) std::atomic<int> phase1_done_{0};

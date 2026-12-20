@@ -28,8 +28,18 @@ struct EngineOptions {
     bool use_cuda_graphs = true;
     // Enable per-layer-family GPU/host profiling timers during decode
     bool enable_profile_timing = false;
-    // Record expert frequencies during prefill for optional cache seeding
-    bool track_prefill_counts = false;
+    // Record recency-weighted expert frequencies during T>1 prefill (zero added GPU sync)
+    bool track_prefill_counts = true;
+    // Automatically seed VRAM SLRU cache from prefill counts at prefill -> decode transition when cold
+    bool auto_seed_cache = true;
+    // Step 6c redesign: Deadline-aware dynamic miss partition (M<=2 -> g=0,c=M; M>=3 -> g=1,c=M-1)
+    // + global end-of-token Top-B CPU-idle paced promotion when cpu_miss_share > 0.
+    // Setting cpu_miss_share == 0.0 forces GPU-only (c=0, g=M).
+    bool dynamic_miss_partition = true;
+    // Cap on globally ranked CPU-idle background promotions per decode token.
+    // Disabled by default (0): empirical bg={0,4,8,12} sweep proved async H2D promotions
+    // contend on GDDR6/PCIe at 128k and regress throughput; machinery retained via --max-bg-promos N.
+    int max_bg_promos_per_tok = 0;
 };
 
 struct DecodeStats {
@@ -76,7 +86,8 @@ public:
     // Per-layer-type primitives (used directly in Phase 2 bring-up AND prefill/ungraphed forward)
     void forward_embeddings(const int32_t* h_token_ids, int T, bf16_t* d_out);
     void forward_attention_layer(int layer_idx, const bf16_t* d_x_in, int T, bf16_t* d_x_out);
-    void forward_moe_layer(int layer_idx, const bf16_t* d_x_in, int T, bf16_t* d_x_out, MoeDebugOut* dbg = nullptr);
+    void forward_moe_layer(int layer_idx, const bf16_t* d_x_in, int T, bf16_t* d_x_out, MoeDebugOut* dbg = nullptr,
+                           int chunk_offset = 0, int total_prompt_tokens = 0);
     void forward_mamba_layer(int layer_idx, const bf16_t* d_x_in, int T, bf16_t* d_x_out);
     void forward_lm_head(const bf16_t* d_x_in, int T, bool last_only, bf16_t* d_norm_out, float* d_logits_out);
 
@@ -91,8 +102,10 @@ public:
     // optionally copies FP32 logits if h_logits_out != nullptr).
     int32_t decode_step_greedy(int32_t token_id, std::vector<float>* h_logits_out = nullptr);
 
-    // Optional prefill-frequency cache seeding (populates VRAM hot cache from prefill routing counts)
+    // Prefill-frequency cache seeding (populates VRAM SLRU cache from recency-weighted prefill routing counts)
     int seed_cache_from_prefill();
+    int last_seeded_slots() const { return last_seeded_slots_; }
+    double last_seed_s() const { return last_seed_s_; }
 
     void reset_decode_stats();
     const DecodeStats& decode_stats() const { return stats_; }
@@ -120,15 +133,34 @@ private:
     CpuIq4WorkerPool cpu_pool_;
     cublasHandle_t cublas_ = nullptr;
     cudaStream_t compute_stream_ = nullptr;
-    cudaStream_t copy_stream_ = nullptr;
+    cudaStream_t d2h_stream_ = nullptr; // High-priority copy engine: router topk/norm D2H + 24B sorted_w H2D
+    cudaStream_t h2d_stream_ = nullptr; // Normal-priority copy engine: 5.61 MB expert slab H2D DMAs
     int max_chunk_tokens_ = 0;
 
     // Decode synchronization events (created once in init)
+    static constexpr int kBgPromoEventRing = 64;
     cudaEvent_t ev_router_done_ = nullptr;
     cudaEvent_t ev_d2h_done_ = nullptr;
     cudaEvent_t ev_w_ready_ = nullptr;
-    cudaEvent_t ev_cpu_out_ready_ = nullptr;
     cudaEvent_t ev_miss_ready_[6] = {};
+    cudaEvent_t ev_bypass_done_[2] = {};
+    bool bypass_used_[2] = {false, false};
+    cudaEvent_t ev_eslot_hits_done_[23] = {};
+    cudaEvent_t ev_bg_promo_done_[kBgPromoEventRing] = {};
+    uint64_t bg_ev_seq_[kBgPromoEventRing] = {};
+    uint64_t bg_promo_seq_ = 0;
+    bool needs_seed_ = true;
+    int last_seeded_slots_ = 0;
+    double last_seed_s_ = 0.0;
+    // Step 6c redesign: zero-allocation end-of-token global ranking & CPU-idle drip queue
+    int16_t tok_cpu_misses_[138] = {};
+    int n_tok_cpu_misses_ = 0;
+    int16_t drip_queue_[32] = {};
+    int drip_head_ = 0;
+    int drip_count_ = 0;
+    // Step 6c redesign: prefill-only FP32 scratch tail aliasing onto ExpertCache::d_pool_ (+11..14 slots, 0 extra VRAM)
+    bool f32_scratch_aliased_ = false;
+    int n_scratch_slots_ = 0;
     cudaEvent_t ev_pf_buf_ready_[2] = {};
     cudaEvent_t ev_pf_buf_done_[2] = {};
     // Optional profiling events
@@ -189,8 +221,7 @@ private:
     bf16_t* d_exp_slot_out_ = nullptr; // [6, 2688] per-expert outputs in ascending expert-ID order
     bf16_t* d_exp_w_up_ = nullptr;     // [1856, 2688] (BF16 safetensors mode)
     bf16_t* d_exp_w_down_ = nullptr;   // [2688, 1856] (BF16 safetensors mode)
-    uint8_t* d_exp_iq4_slab_ = nullptr;// [2 * 5,612,544 B] double-buffered slab for async prefill prefetch
-    uint8_t* d_exp_iq4_uncached_ = nullptr; // [6 * 5,612,544 B] only when cache disabled
+    uint8_t* d_exp_iq4_slab_ = nullptr;// [2 * 5,612,544 B] double-buffered slab (prefill prefetch + decode uncached bypass)
     float* d_exp_w_f32_ = nullptr;     // [1856 * 2688] FP32 dequant scratch for M > 1 prefill GEMM (.c3k mode)
     float* d_exp_in_f32_ = nullptr;    // [max_chunk_tokens, 2688] (.c3k mode)
     float* d_exp_out_f32_ = nullptr;   // [max_chunk_tokens, 2688] (.c3k mode)

@@ -271,6 +271,7 @@ class WorkItem:
     tok_queue: queue.Queue[int | None] = field(default_factory=queue.Queue)
     done_event: threading.Event = field(default_factory=threading.Event)
     cancel_event: threading.Event = field(default_factory=threading.Event)
+    cancel_reason: str = ""
     dequeued: bool = False
     cancelled_while_queued: bool = False
     result: dict[str, Any] | None = None
@@ -395,8 +396,10 @@ class EngineWorkerManager:
                 self._proc.stdin.write(line)
                 self._proc.stdin.flush()
 
-    def request_cancel(self, item: WorkItem) -> None:
+    def request_cancel(self, item: WorkItem, reason: str = "disconnected") -> None:
         """Mark request cancelled; drop immediately if queued or send cancel command if in-flight."""
+        if not item.cancel_reason:
+            item.cancel_reason = reason
         item.cancel_event.set()
         send_worker_cancel = False
         with self._lock:
@@ -472,8 +475,13 @@ class EngineWorkerManager:
                     elif ev == "done":
                         item.result = msg
                         if msg.get("cancelled") or msg.get("stop_reason") == "cancelled":
+                            tag = (
+                                "cancelled_stop_sequence"
+                                if item.cancel_reason == "stop_sequence"
+                                else "cancelled_disconnected"
+                            )
                             print(
-                                f"[sluice-req] cancelled_disconnected: id={item.req_id} endpoint={item.endpoint} "
+                                f"[sluice-req] {tag}: id={item.req_id} endpoint={item.endpoint} "
                                 f"completion_tokens={msg.get('completion_tokens', 0)}",
                                 file=sys.stderr,
                                 flush=True,
@@ -833,17 +841,18 @@ class CascadeRequestHandler(BaseHTTPRequestHandler):
             file=sys.stderr,
             flush=True,
         )
+        worker_stream = bool(stream or stop_seqs)
         worker_req = {
             "cmd": "generate",
             "id": req_id,
             "input_ids": input_ids,
-            "stream": stream,
+            "stream": worker_stream,
             **gparams,
         }
 
         try:
             item = ctx.worker.submit(
-                req_id, worker_req, stream=stream, conn=self.connection, endpoint="/v1/chat/completions"
+                req_id, worker_req, stream=worker_stream, conn=self.connection, endpoint="/v1/chat/completions"
             )
         except Exception as exc:
             self._send_error_json(503, str(exc), "server_error")
@@ -855,11 +864,8 @@ class CascadeRequestHandler(BaseHTTPRequestHandler):
             )
             return
 
-        while not item.done_event.wait(timeout=0.15):
-            if is_socket_disconnected(self.connection):
-                ctx.worker.request_cancel(item)
-                return
-        if item.cancel_event.is_set():
+        disconnected, stop_hit_early = self._wait_non_streaming_item(item, stop_seqs)
+        if disconnected:
             return
         if item.error or item.result is None:
             self._send_error_json(500, item.error or "Generation failed", "server_error")
@@ -869,6 +875,7 @@ class CascadeRequestHandler(BaseHTTPRequestHandler):
         gen_ids: list[int] = [int(t) for t in res["generated_ids"]]
         raw_text = ctx.decode_tokens(gen_ids)
         raw_text, stop_hit = apply_stop_strings(raw_text, stop_seqs)
+        stop_hit = stop_hit or stop_hit_early
 
         reasoning_content: str | None = None
         if enable_thinking:
@@ -948,6 +955,51 @@ class CascadeRequestHandler(BaseHTTPRequestHandler):
             resp["prompt_token_ids"] = input_ids
         self._send_json(200, resp)
 
+    def _wait_non_streaming_item(self, item: WorkItem, stop_seqs: list[str]) -> tuple[bool, bool]:
+        """Wait for a non-streaming WorkItem, cancelling promptly on disconnect or stop match."""
+        ctx: CascadeServerContext = self.server.ctx  # type: ignore[attr-defined]
+        if not stop_seqs:
+            while not item.done_event.wait(timeout=0.15):
+                if is_socket_disconnected(self.connection):
+                    ctx.worker.request_cancel(item, reason="disconnected")
+                    return True, False
+            return item.cancel_event.is_set(), False
+
+        max_stop_len = max((len(s) for s in stop_seqs), default=0)
+        tail_n = max(64, max_stop_len + 32)
+        so_far: list[int] = []
+        toks_seen = 0
+        stop_hit_early = False
+        while True:
+            try:
+                tok = item.tok_queue.get(timeout=0.15)
+            except queue.Empty:
+                if is_socket_disconnected(self.connection):
+                    ctx.worker.request_cancel(item, reason="disconnected")
+                    return True, False
+                continue
+            if tok is None:
+                break
+            so_far.append(tok)
+            toks_seen += 1
+            if (toks_seen & 15) == 0 and is_socket_disconnected(self.connection):
+                ctx.worker.request_cancel(item, reason="disconnected")
+                return True, False
+            window = so_far if len(so_far) <= tail_n else so_far[-tail_n:]
+            tail_text = ctx.tokenizer.decode(window, skip_special_tokens=True)
+            if tail_text.endswith("\ufffd"):
+                continue
+            if apply_stop_strings(tail_text, stop_seqs)[1]:
+                full_text = tail_text if len(so_far) <= tail_n else ctx.tokenizer.decode(so_far, skip_special_tokens=True)
+                if apply_stop_strings(full_text, stop_seqs)[1]:
+                    stop_hit_early = True
+                    ctx.worker.request_cancel(item, reason="stop_sequence")
+                    break
+        item.done_event.wait()
+        if item.cancel_event.is_set() and not stop_hit_early:
+            return True, False
+        return False, stop_hit_early
+
     def _write_sse(self, obj: dict[str, Any] | str) -> bool:
         try:
             payload = obj if isinstance(obj, str) else json.dumps(obj, ensure_ascii=False)
@@ -999,20 +1051,23 @@ class CascadeRequestHandler(BaseHTTPRequestHandler):
         tool_buf = ""
         stop_triggered = False
         max_stop_len = max((len(s) for s in stop_seqs), default=0)
+        toks_seen = 0
 
         while True:
             try:
                 tok = item.tok_queue.get(timeout=0.15)
             except queue.Empty:
                 if is_socket_disconnected(self.connection):
-                    ctx.worker.request_cancel(item)
+                    ctx.worker.request_cancel(item, reason="disconnected")
                     return
                 continue
             if tok is None:
                 break
             so_far.append(tok)
-            if stop_triggered:
-                continue
+            toks_seen += 1
+            if (toks_seen & 15) == 0 and is_socket_disconnected(self.connection):
+                ctx.worker.request_cancel(item, reason="disconnected")
+                return
             decoded = ctx.tokenizer.decode(so_far, skip_special_tokens=True)
             if decoded.endswith("\ufffd"):
                 continue
@@ -1029,42 +1084,47 @@ class CascadeRequestHandler(BaseHTTPRequestHandler):
                 safe_end = len(decoded)
 
             delta_text = decoded[emitted_len:safe_end]
-            if not delta_text:
-                continue
-            emitted_len = safe_end
+            if delta_text:
+                emitted_len = safe_end
 
-            if in_think:
-                if "</think>" in delta_text:
-                    r_part, rest = delta_text.split("</think>", 1)
-                    if r_part and not self._write_sse(make_chunk({"reasoning_content": r_part})):
-                        ctx.worker.request_cancel(item)
-                        return
-                    in_think = False
-                    delta_text = rest.lstrip("\n")
-                    if not delta_text:
-                        continue
-                else:
-                    if not self._write_sse(make_chunk({"reasoning_content": delta_text})):
-                        ctx.worker.request_cancel(item)
-                        return
-                    continue
+                if in_think:
+                    if "</think>" in delta_text:
+                        r_part, rest = delta_text.split("</think>", 1)
+                        if r_part and not self._write_sse(make_chunk({"reasoning_content": r_part})):
+                            ctx.worker.request_cancel(item, reason="disconnected")
+                            return
+                        in_think = False
+                        delta_text = rest.lstrip("\n")
+                    else:
+                        if not self._write_sse(make_chunk({"reasoning_content": delta_text})):
+                            ctx.worker.request_cancel(item, reason="disconnected")
+                            return
+                        delta_text = ""
 
-            if not in_tool and "<tool_call>" in delta_text:
-                before, after = delta_text.split("<tool_call>", 1)
-                if before and not self._write_sse(make_chunk({"content": before})):
-                    ctx.worker.request_cancel(item)
-                    return
-                in_tool = True
-                tool_buf = "<tool_call>" + after
-            elif in_tool:
-                tool_buf += delta_text
-            else:
-                if not self._write_sse(make_chunk({"content": delta_text})):
-                    ctx.worker.request_cancel(item)
-                    return
+                if delta_text:
+                    if not in_tool and "<tool_call>" in delta_text:
+                        before, after = delta_text.split("<tool_call>", 1)
+                        if before and not self._write_sse(make_chunk({"content": before})):
+                            ctx.worker.request_cancel(item, reason="disconnected")
+                            return
+                        in_tool = True
+                        tool_buf = "<tool_call>" + after
+                    elif in_tool:
+                        tool_buf += delta_text
+                    else:
+                        if not self._write_sse(make_chunk({"content": delta_text})):
+                            ctx.worker.request_cancel(item, reason="disconnected")
+                            return
 
-        item.done_event.wait()
-        if item.cancel_event.is_set():
+            if stop_triggered:
+                ctx.worker.request_cancel(item, reason="stop_sequence")
+                break
+
+        if stop_triggered:
+            item.done_event.wait(timeout=2.0)
+        else:
+            item.done_event.wait()
+        if item.cancel_event.is_set() and not stop_triggered:
             return
         # Flush any trailing buffered characters (from stop-string lookahead or incomplete UTF-8)
         if not stop_triggered and so_far:
@@ -1131,12 +1191,13 @@ class CascadeRequestHandler(BaseHTTPRequestHandler):
             finish_reason = "length"
 
         self._write_sse(make_chunk({}, finish_reason=finish_reason))
-        if include_usage and res:
+        if include_usage and (res or stop_triggered):
+            comp_n = len(so_far) if stop_triggered else int(res.get("completion_tokens", len(so_far)))
+            prompt_n = int(res.get("prompt_tokens", prompt_tokens)) if res else prompt_tokens
             u = {
-                "prompt_tokens": int(res.get("prompt_tokens", prompt_tokens)),
-                "completion_tokens": int(res.get("completion_tokens", len(so_far))),
-                "total_tokens": int(res.get("prompt_tokens", prompt_tokens))
-                + int(res.get("completion_tokens", len(so_far))),
+                "prompt_tokens": prompt_n,
+                "completion_tokens": comp_n,
+                "total_tokens": prompt_n + comp_n,
             }
             self._write_sse(
                 {
@@ -1179,17 +1240,18 @@ class CascadeRequestHandler(BaseHTTPRequestHandler):
             file=sys.stderr,
             flush=True,
         )
+        worker_stream = bool(stream or stop_seqs)
         worker_req = {
             "cmd": "generate",
             "id": req_id,
             "input_ids": input_ids,
-            "stream": stream,
+            "stream": worker_stream,
             **gparams,
         }
 
         try:
             item = ctx.worker.submit(
-                req_id, worker_req, stream=stream, conn=self.connection, endpoint="/v1/completions"
+                req_id, worker_req, stream=worker_stream, conn=self.connection, endpoint="/v1/completions"
             )
         except Exception as exc:
             self._send_error_json(503, str(exc), "server_error")
@@ -1199,11 +1261,8 @@ class CascadeRequestHandler(BaseHTTPRequestHandler):
             self._stream_completion_response(item, req_id, created, stop_seqs)
             return
 
-        while not item.done_event.wait(timeout=0.15):
-            if is_socket_disconnected(self.connection):
-                ctx.worker.request_cancel(item)
-                return
-        if item.cancel_event.is_set():
+        disconnected, stop_hit_early = self._wait_non_streaming_item(item, stop_seqs)
+        if disconnected:
             return
         if item.error or item.result is None:
             self._send_error_json(500, item.error or "Generation failed", "server_error")
@@ -1213,6 +1272,7 @@ class CascadeRequestHandler(BaseHTTPRequestHandler):
         gen_ids: list[int] = [int(t) for t in res["generated_ids"]]
         text = ctx.decode_tokens(gen_ids)
         text, stop_hit = apply_stop_strings(text, stop_seqs)
+        stop_hit = stop_hit or stop_hit_early
         if echo and isinstance(body["prompt"], str):
             text = body["prompt"] + text
 
@@ -1289,20 +1349,23 @@ class CascadeRequestHandler(BaseHTTPRequestHandler):
         emitted_len = 0
         stop_triggered = False
         max_stop_len = max((len(s) for s in stop_seqs), default=0)
+        toks_seen = 0
 
         while True:
             try:
                 tok = item.tok_queue.get(timeout=0.15)
             except queue.Empty:
                 if is_socket_disconnected(self.connection):
-                    ctx.worker.request_cancel(item)
+                    ctx.worker.request_cancel(item, reason="disconnected")
                     return
                 continue
             if tok is None:
                 break
             so_far.append(tok)
-            if stop_triggered:
-                continue
+            toks_seen += 1
+            if (toks_seen & 15) == 0 and is_socket_disconnected(self.connection):
+                ctx.worker.request_cancel(item, reason="disconnected")
+                return
             decoded = ctx.tokenizer.decode(so_far, skip_special_tokens=True)
             if decoded.endswith("\ufffd"):
                 continue
@@ -1320,11 +1383,17 @@ class CascadeRequestHandler(BaseHTTPRequestHandler):
             if delta:
                 emitted_len = safe_end
                 if not self._write_sse(make_chunk(delta)):
-                    ctx.worker.request_cancel(item)
+                    ctx.worker.request_cancel(item, reason="disconnected")
                     return
+            if stop_triggered:
+                ctx.worker.request_cancel(item, reason="stop_sequence")
+                break
 
-        item.done_event.wait()
-        if item.cancel_event.is_set():
+        if stop_triggered:
+            item.done_event.wait(timeout=2.0)
+        else:
+            item.done_event.wait()
+        if item.cancel_event.is_set() and not stop_triggered:
             return
         if not stop_triggered and so_far:
             decoded = ctx.tokenizer.decode(so_far, skip_special_tokens=True)

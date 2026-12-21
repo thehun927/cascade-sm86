@@ -255,6 +255,7 @@ class EngineWorkerManager:
         self.requests_served = 0
         self.ready_info: dict[str, Any] = {}
         self.startup_error: str | None = None
+        self._current: dict[str, Any] | None = None
 
     def start(self) -> None:
         env = os.environ.copy()
@@ -305,6 +306,14 @@ class EngineWorkerManager:
     def status(self) -> dict[str, Any]:
         with self._lock:
             alive = self._proc is not None and self._proc.poll() is None
+            cur = None
+            if self.busy and self._current is not None:
+                cur = {
+                    "prompt_tokens": self._current["prompt_tokens"],
+                    "completion_tokens_so_far": self._current["completion_tokens_so_far"],
+                    "elapsed_s": round(time.monotonic() - self._current["started_monotonic"], 2),
+                    "max_tokens": self._current["max_tokens"],
+                }
             return {
                 "ready": self.ready and alive,
                 "busy": self.busy,
@@ -312,6 +321,7 @@ class EngineWorkerManager:
                 "requests_served": self.requests_served,
                 "worker_alive": alive,
                 "info": dict(self.ready_info),
+                "current": cur,
             }
 
     def submit(self, req_id: str, payload: dict[str, Any], stream: bool) -> WorkItem:
@@ -332,6 +342,12 @@ class EngineWorkerManager:
             with self._lock:
                 self.queued_count = max(0, self.queued_count - 1)
                 self.busy = True
+                self._current = {
+                    "prompt_tokens": len(item.payload.get("input_ids", [])),
+                    "completion_tokens_so_far": 0,
+                    "started_monotonic": time.monotonic(),
+                    "max_tokens": int(item.payload.get("max_tokens", 0)),
+                }
             try:
                 line = json.dumps(item.payload, separators=(",", ":")) + "\n"
                 self._proc.stdin.write(line)
@@ -345,7 +361,18 @@ class EngineWorkerManager:
                     msg = json.loads(resp_line)
                     ev = msg.get("event")
                     if ev == "tok":
+                        step = int(msg.get("step", -1))
+                        with self._lock:
+                            if self._current is not None:
+                                self._current["completion_tokens_so_far"] = (
+                                    step + 1 if step >= 0 else self._current["completion_tokens_so_far"] + 1
+                                )
                         item.tok_queue.put(int(msg["tok"]))
+                    elif ev == "progress":
+                        done_n = int(msg.get("completion_tokens", 0))
+                        with self._lock:
+                            if self._current is not None:
+                                self._current["completion_tokens_so_far"] = done_n
                     elif ev == "done":
                         item.result = msg
                         break
@@ -359,6 +386,7 @@ class EngineWorkerManager:
                 item.done_event.set()
                 with self._lock:
                     self.busy = False
+                    self._current = None
                     self.requests_served += 1
 
     def stop(self) -> None:
@@ -517,19 +545,19 @@ class CascadeRequestHandler(BaseHTTPRequestHandler):
         if path == "/health":
             st = ctx.worker.status()
             code = 200 if st["ready"] else 503
-            self._send_json(
-                code,
-                {
-                    "status": "ok" if st["ready"] else "unavailable",
-                    "model": ctx.model_id,
-                    "ctx": st["info"].get("ctx", ctx.args.ctx),
-                    "cache_slots": st["info"].get("cache_slots"),
-                    "max_bg_promos": st["info"].get("max_bg_promos", ctx.args.max_bg_promos),
-                    "busy": st["busy"],
-                    "queue_depth": st["queue_depth"],
-                    "requests_served": st["requests_served"],
-                },
-            )
+            health_payload: dict[str, Any] = {
+                "status": "ok" if st["ready"] else "unavailable",
+                "model": ctx.model_id,
+                "ctx": st["info"].get("ctx", ctx.args.ctx),
+                "cache_slots": st["info"].get("cache_slots"),
+                "max_bg_promos": st["info"].get("max_bg_promos", ctx.args.max_bg_promos),
+                "busy": st["busy"],
+                "queue_depth": st["queue_depth"],
+                "requests_served": st["requests_served"],
+            }
+            if st["current"] is not None:
+                health_payload["current"] = st["current"]
+            self._send_json(code, health_payload)
             return
 
         if path == "/v1/models":
@@ -589,7 +617,7 @@ class CascadeRequestHandler(BaseHTTPRequestHandler):
         else:
             self._send_error_json(404, f"Unknown endpoint: {path}", "not_found_error")
 
-    def _extract_gen_params(self, body: dict[str, Any], prompt_len: int) -> dict[str, Any]:
+    def _extract_gen_params(self, body: dict[str, Any], prompt_len: int) -> tuple[dict[str, Any], str]:
         ctx: CascadeServerContext = self.server.ctx  # type: ignore[attr-defined]
         max_ctx = ctx.args.ctx
         if prompt_len <= 0:
@@ -598,15 +626,19 @@ class CascadeRequestHandler(BaseHTTPRequestHandler):
             raise ValueError(f"Prompt length ({prompt_len}) >= context limit ({max_ctx})")
 
         raw_max = body.get("max_completion_tokens")
-        if raw_max is None:
-            raw_max = body.get("max_tokens")
-        if raw_max is None:
+        if raw_max is None or (isinstance(raw_max, (int, float)) and int(raw_max) == 0):
+            alt_max = body.get("max_tokens")
+            if alt_max is not None and not (isinstance(alt_max, (int, float)) and int(alt_max) == 0):
+                raw_max = alt_max
+        if raw_max is None or int(raw_max) == 0:
             max_tokens = min(ctx.args.default_max_tokens, max_ctx - prompt_len)
+            cap_source = "default"
         else:
-            max_tokens = int(raw_max)
-            if max_tokens < 1:
-                raise ValueError("max_tokens must be >= 1")
-            max_tokens = min(max_tokens, max_ctx - prompt_len)
+            req_max = int(raw_max)
+            if req_max < 0:
+                raise ValueError("max_tokens must be >= 0")
+            max_tokens = min(req_max, max_ctx - prompt_len)
+            cap_source = "explicit"
 
         # Greedy when temperature is 0 or absent (owner directive)
         temp_val = body.get("temperature")
@@ -622,15 +654,18 @@ class CascadeRequestHandler(BaseHTTPRequestHandler):
         has_seed = body.get("seed") is not None
         seed = int(body["seed"]) if has_seed else 0
 
-        return {
-            "max_tokens": max_tokens,
-            "temperature": temperature,
-            "top_p": top_p,
-            "has_seed": has_seed,
-            "seed": seed,
-            "eos_ids": DEFAULT_EOS_IDS,
-            "clear_expert_cache": True,
-        }
+        return (
+            {
+                "max_tokens": max_tokens,
+                "temperature": temperature,
+                "top_p": top_p,
+                "has_seed": has_seed,
+                "seed": seed,
+                "eos_ids": DEFAULT_EOS_IDS,
+                "clear_expert_cache": True,
+            },
+            cap_source,
+        )
 
     def _handle_chat_completions(self) -> None:
         ctx: CascadeServerContext = self.server.ctx  # type: ignore[attr-defined]
@@ -658,7 +693,7 @@ class CascadeRequestHandler(BaseHTTPRequestHandler):
                 raise ValueError("tools must be a list")
 
             input_ids = ctx.encode_chat(messages, tools, enable_thinking, ct_kwargs)
-            gparams = self._extract_gen_params(body, len(input_ids))
+            gparams, cap_source = self._extract_gen_params(body, len(input_ids))
             stop_seqs = parse_stop_param(body.get("stop"))
             stream = bool(body.get("stream", False))
             return_token_ids = bool(body.get("return_token_ids", False))
@@ -673,6 +708,13 @@ class CascadeRequestHandler(BaseHTTPRequestHandler):
 
         req_id = f"chatcmpl-{uuid.uuid4().hex[:24]}"
         created = int(time.time())
+        print(
+            f"[sluice-req] id={req_id} endpoint=/v1/chat/completions prompt_tokens={len(input_ids)} "
+            f"max_tokens={gparams['max_tokens']} ({cap_source}) temp={gparams['temperature']:.2f} "
+            f"stream={stream}",
+            file=sys.stderr,
+            flush=True,
+        )
         worker_req = {
             "cmd": "generate",
             "id": req_id,
@@ -953,7 +995,7 @@ class CascadeRequestHandler(BaseHTTPRequestHandler):
                 raise ValueError("prompt is required")
             add_special = bool(body.get("add_special_tokens", True))
             input_ids = ctx.encode_raw(body["prompt"], add_special_tokens=add_special)
-            gparams = self._extract_gen_params(body, len(input_ids))
+            gparams, cap_source = self._extract_gen_params(body, len(input_ids))
             stop_seqs = parse_stop_param(body.get("stop"))
             stream = bool(body.get("stream", False))
             echo = bool(body.get("echo", False))
@@ -967,6 +1009,13 @@ class CascadeRequestHandler(BaseHTTPRequestHandler):
 
         req_id = f"cmpl-{uuid.uuid4().hex[:24]}"
         created = int(time.time())
+        print(
+            f"[sluice-req] id={req_id} endpoint=/v1/completions prompt_tokens={len(input_ids)} "
+            f"max_tokens={gparams['max_tokens']} ({cap_source}) temp={gparams['temperature']:.2f} "
+            f"stream={stream}",
+            file=sys.stderr,
+            flush=True,
+        )
         worker_req = {
             "cmd": "generate",
             "id": req_id,
@@ -1111,7 +1160,7 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--max-bg-promos", type=int, default=1, help="Background expert promotions per token (default 1)")
     p.add_argument("--cpu-share", type=float, default=1.0, help="CPU miss worker share (default 1.0)")
     p.add_argument("--cpu-threads", type=int, default=8, help="CPU miss worker threads (default 8)")
-    p.add_argument("--default-max-tokens", type=int, default=4096, help="Default max_tokens if omitted")
+    p.add_argument("--default-max-tokens", type=int, default=8192, help="Default max_tokens if omitted or 0 (default 8192)")
     p.add_argument("--no-graphs", action="store_true", help="Disable CUDA decode graphs")
     return p.parse_args()
 

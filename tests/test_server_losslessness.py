@@ -15,6 +15,7 @@ Any token divergence on any golden prompt FAILS the gate (exit non-zero).
 
 from __future__ import annotations
 
+import argparse
 import concurrent.futures
 import json
 import os
@@ -141,6 +142,17 @@ def wait_for_health(proc: subprocess.Popen[str], timeout_s: float = 90.0) -> dic
 
 
 def main() -> int:
+    global ENGINE, PORT, BASE_URL, GATE_OUT
+    ap = argparse.ArgumentParser(description="Cascade-Mabel wrapper losslessness hard gate")
+    ap.add_argument("--engine", default=str(ENGINE), help="Path to cascade_engine binary")
+    ap.add_argument("--port", type=int, default=PORT, help="Local port for gate server")
+    ap.add_argument("--out", default=str(GATE_OUT), help="Output JSON report path")
+    args = ap.parse_args()
+    ENGINE = Path(args.engine)
+    PORT = int(args.port)
+    BASE_URL = f"http://{HOST}:{PORT}"
+    GATE_OUT = Path(args.out)
+
     CLI_OUT.parent.mkdir(parents=True, exist_ok=True)
     golden = json.loads(GOLDEN_PATH.read_text())
     prompts_by_id = {p["id"]: p for p in golden["prompts"]}

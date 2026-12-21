@@ -1,0 +1,187 @@
+#!/usr/bin/env python3
+"""Live GPU smoke for Sluice server guardrails on an alternate port (default 8095).
+
+Verifies on the real 256k Sluice engine:
+  1. /health reports `current` ({prompt_tokens, completion_tokens_so_far,
+     elapsed_s, max_tokens}) updating live during a long generation.
+  2. An uncapped request (max_tokens omitted) stops cleanly at the default
+     8192-token cap with finish_reason == "length" and completion_tokens == 8192.
+  3. Server returns to idle (/health omits `current`) and stands down cleanly.
+"""
+
+from __future__ import annotations
+
+import argparse
+import concurrent.futures
+import json
+import os
+import signal
+import subprocess
+import sys
+import time
+import urllib.request
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any
+
+ROOT = Path("/home/user/Projects/cascade-sm86")
+DEFAULT_ENGINE = ROOT / "build_tinker/cascade_engine"
+MODEL = ROOT / "models/cascade3_iq4nl_qcore_mambaq8.c3k"
+DEFAULT_OUT = ROOT / "bench/tinker/server_guardrails_smoke.json"
+
+
+def env_cuda() -> dict[str, str]:
+    env = os.environ.copy()
+    cuda_libs = "/opt/cuda/targets/x86_64-linux/lib:/opt/cuda/lib64"
+    env["LD_LIBRARY_PATH"] = f"{cuda_libs}:{env.get('LD_LIBRARY_PATH', '')}".rstrip(":")
+    return env
+
+
+def get_json(base: str, path: str, timeout: float = 5.0) -> tuple[int, dict[str, Any]]:
+    with urllib.request.urlopen(f"{base}{path}", timeout=timeout) as r:
+        return r.status, json.loads(r.read().decode("utf-8"))
+
+
+def post_json(base: str, path: str, body: dict[str, Any], timeout: float = 300.0) -> tuple[int, dict[str, Any]]:
+    req = urllib.request.Request(
+        f"{base}{path}",
+        data=json.dumps(body).encode("utf-8"),
+        headers={"Content-Type": "application/json"},
+        method="POST",
+    )
+    with urllib.request.urlopen(req, timeout=timeout) as r:
+        return r.status, json.loads(r.read().decode("utf-8"))
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(description="Live GPU smoke for Sluice server guardrails")
+    ap.add_argument("--engine", default=str(DEFAULT_ENGINE))
+    ap.add_argument("--port", type=int, default=8095)
+    ap.add_argument("--ctx", type=int, default=262144)
+    ap.add_argument("--chunk", type=int, default=512)
+    ap.add_argument("--out", default=str(DEFAULT_OUT))
+    args = ap.parse_args()
+
+    base = f"http://127.0.0.1:{args.port}"
+    srv_cmd = [
+        args.engine,
+        "--serve",
+        str(MODEL),
+        "--ctx", str(args.ctx),
+        "--chunk", str(args.chunk),
+        "--host", "127.0.0.1",
+        "--port", str(args.port),
+        "--max-bg-promos", "1",
+        "--cpu-share", "1.0",
+        "--cpu-threads", "8",
+    ]
+    print(f"[guardrails-smoke] Launching: {' '.join(srv_cmd)}", flush=True)
+    proc = subprocess.Popen(srv_cmd, env=env_cuda(), stdout=sys.stderr, stderr=sys.stderr, text=True)
+
+    try:
+        deadline = time.monotonic() + 60.0
+        health0 = None
+        while time.monotonic() < deadline:
+            if proc.poll() is not None:
+                raise RuntimeError(f"Server exited during startup (rc={proc.returncode})")
+            try:
+                c, d = get_json(base, "/health", timeout=2.0)
+                if c == 200 and d.get("status") == "ok":
+                    health0 = d
+                    break
+            except Exception:
+                pass
+            time.sleep(0.5)
+        if health0 is None:
+            raise RuntimeError("Server did not become healthy")
+        assert health0["busy"] is False and "current" not in health0
+        print(f"[guardrails-smoke] Idle /health OK: {health0}", flush=True)
+
+        # Uncapped prompt designed to run past 8192 tokens so we verify BOTH:
+        #   - live /health `current` updates during long non-streaming generation
+        #   - exact stop at default max_tokens=8192 with finish_reason=="length"
+        uncapped_body = {
+            "model": "cascade-3",
+            "messages": [
+                {
+                    "role": "system",
+                    "content": "Follow the user's instructions strictly without stopping early or summarizing.",
+                },
+                {
+                    "role": "user",
+                    "content": (
+                        "Count upward from 1 to 20000, printing one integer per line "
+                        "(1, 2, 3, ...) with no commentary and no skipping."
+                    ),
+                },
+            ],
+            "temperature": 0.0,
+            "chat_template_kwargs": {"enable_thinking": False},
+        }
+
+        samples: list[dict[str, Any]] = []
+        t0 = time.monotonic()
+        with concurrent.futures.ThreadPoolExecutor(max_workers=2) as ex:
+            fut = ex.submit(post_json, base, "/v1/chat/completions", uncapped_body, 300.0)
+            while not fut.done():
+                try:
+                    hc, hd = get_json(base, "/health", timeout=2.0)
+                    if hc == 200 and hd.get("busy") and "current" in hd:
+                        cur = hd["current"]
+                        samples.append(cur)
+                        if len(samples) <= 5 or len(samples) % 10 == 0:
+                            print(f"[guardrails-smoke] /health current: {cur}", flush=True)
+                except Exception:
+                    pass
+                time.sleep(1.0)
+            code, resp = fut.result()
+        wall_s = time.monotonic() - t0
+
+        h_after_c, h_after = get_json(base, "/health", timeout=2.0)
+        assert code == 200, f"HTTP {code}: {resp}"
+        comp_toks = resp["usage"]["completion_tokens"]
+        finish = resp["choices"][0]["finish_reason"]
+        prog_vals = [s["completion_tokens_so_far"] for s in samples]
+
+        ok = (
+            comp_toks == 8192
+            and finish == "length"
+            and len(samples) >= 3
+            and max(prog_vals) > min(prog_vals)
+            and all(s["max_tokens"] == 8192 for s in samples)
+            and h_after_c == 200
+            and h_after["busy"] is False
+            and "current" not in h_after
+        )
+
+        out = {
+            "evaluated_at": datetime.now(timezone.utc).isoformat(),
+            "cmd": " ".join(srv_cmd),
+            "port": args.port,
+            "ctx": args.ctx,
+            "wall_s": round(wall_s, 2),
+            "usage": resp["usage"],
+            "timings": resp["timings"],
+            "finish_reason": finish,
+            "health_idle_before": health0,
+            "health_busy_samples_count": len(samples),
+            "health_busy_first": samples[0] if samples else None,
+            "health_busy_mid": samples[len(samples) // 2] if samples else None,
+            "health_busy_last": samples[-1] if samples else None,
+            "health_idle_after": h_after,
+            "all_pass": ok,
+        }
+        Path(args.out).write_text(json.dumps(out, indent=2) + "\n")
+        print(json.dumps(out, indent=2), flush=True)
+        return 0 if ok else 1
+    finally:
+        proc.send_signal(signal.SIGTERM)
+        try:
+            proc.wait(timeout=10.0)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.wait()
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

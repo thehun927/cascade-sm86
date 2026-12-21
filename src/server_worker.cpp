@@ -383,6 +383,16 @@ int run_serve_worker(int argc, char** argv) {
                     }
                     return std::fflush(proto_fp) == 0;
                 };
+            } else {
+                on_tok = [&](int32_t /*tok*/, int step) -> bool {
+                    const int done_n = step + 1;
+                    if (step == 0 || (done_n & 15) == 0) {
+                        std::fprintf(proto_fp, "{\"event\":\"progress\",\"id\":\"%s\",\"completion_tokens\":%d}\n",
+                                     esc_id.c_str(), done_n);
+                        std::fflush(proto_fp);
+                    }
+                    return true;
+                };
             }
 
             const auto res = engine.generate(input_ids, gparams, on_tok);
@@ -401,8 +411,9 @@ int run_serve_worker(int argc, char** argv) {
             std::fflush(proto_fp);
 
             std::fprintf(stderr,
-                         "[serve-worker] id=%s prompt=%d gen=%d (%s) temp=%.2f pf=%.2fs (%.1f t/s) dec=%.2fs (%.2f t/s)\n",
-                         req_id.c_str(), res.prompt_tokens, res.completion_tokens, res.stop_reason.c_str(),
+                         "[serve-worker] id=%s prompt=%d gen=%d/%d (%s) temp=%.2f pf=%.2fs (%.1f t/s) dec=%.2fs (%.2f t/s)\n",
+                         req_id.c_str(), res.prompt_tokens, res.completion_tokens, gparams.max_tokens,
+                         res.stop_reason.c_str(),
                          gparams.temperature, res.prefill_s, res.prefill_tps, res.decode_s, res.decode_tps);
             std::fflush(stderr);
         } catch (const std::exception& e) {

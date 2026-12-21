@@ -220,6 +220,15 @@ def apply_stop_strings(text: str, stop_seqs: list[str]) -> tuple[str, bool]:
     return text, False
 
 
+def _partial_tag_holdback(text: str, tag: str) -> int:
+    """Return length of the longest non-empty proper prefix of `tag` matching the end of `text`."""
+    max_k = min(len(text), len(tag) - 1)
+    for k in range(max_k, 0, -1):
+        if text.endswith(tag[:k]):
+            return k
+    return 0
+
+
 def parse_stop_param(stop_val: Any) -> list[str]:
     if stop_val is None:
         return []
@@ -1045,13 +1054,70 @@ class CascadeRequestHandler(BaseHTTPRequestHandler):
             return
 
         so_far: list[int] = []
-        emitted_len = 0
-        in_think = enable_thinking
+        reasoning_emitted = 0
+        content_emitted = 0
         in_tool = False
         tool_buf = ""
         stop_triggered = False
         max_stop_len = max((len(s) for s in stop_seqs), default=0)
         toks_seen = 0
+
+        def emit_chat_progress(effective_text: str, final: bool) -> bool:
+            nonlocal reasoning_emitted, content_emitted, in_tool, tool_buf
+            holdback = 0 if final else max_stop_len
+            global_safe_end = len(effective_text) if holdback == 0 else max(0, len(effective_text) - holdback)
+
+            if enable_thinking:
+                think_end = effective_text.find("</think>")
+                if think_end == -1:
+                    tag_hold = 0 if final else _partial_tag_holdback(effective_text, "</think>")
+                    safe_r_end = min(global_safe_end, len(effective_text) - tag_hold)
+                    if safe_r_end > reasoning_emitted:
+                        chunk_r = effective_text[reasoning_emitted:safe_r_end]
+                        reasoning_emitted = safe_r_end
+                        if not self._write_sse(make_chunk({"reasoning_content": chunk_r})):
+                            return False
+                    return True
+
+                safe_r_end = min(think_end, global_safe_end)
+                if safe_r_end > reasoning_emitted:
+                    chunk_r = effective_text[reasoning_emitted:safe_r_end]
+                    reasoning_emitted = safe_r_end
+                    if not self._write_sse(make_chunk({"reasoning_content": chunk_r})):
+                        return False
+
+                think_after = think_end + len("</think>")
+                raw_after = effective_text[think_after:]
+                stripped = raw_after.lstrip("\n")
+                content_start = think_after + (len(raw_after) - len(stripped))
+                after_think = stripped
+            else:
+                content_start = 0
+                after_think = effective_text
+
+            if not after_think:
+                return True
+
+            tc_rel = after_think.find("<tool_call>")
+            if tc_rel == -1:
+                tag_hold = 0 if final else _partial_tag_holdback(after_think, "<tool_call>")
+                safe_c_end = min(max(0, global_safe_end - content_start), len(after_think) - tag_hold)
+                if safe_c_end > content_emitted:
+                    chunk_c = after_think[content_emitted:safe_c_end]
+                    content_emitted = safe_c_end
+                    if not self._write_sse(make_chunk({"content": chunk_c})):
+                        return False
+                return True
+
+            safe_pre_end = min(tc_rel, max(0, global_safe_end - content_start))
+            if safe_pre_end > content_emitted:
+                chunk_c = after_think[content_emitted:safe_pre_end]
+                content_emitted = safe_pre_end
+                if not self._write_sse(make_chunk({"content": chunk_c})):
+                    return False
+            in_tool = True
+            tool_buf = after_think[tc_rel:]
+            return True
 
         while True:
             try:
@@ -1076,49 +1142,15 @@ class CascadeRequestHandler(BaseHTTPRequestHandler):
                 cut_text, hit = apply_stop_strings(decoded, stop_seqs)
                 if hit:
                     stop_triggered = True
-                    decoded = cut_text
-                    safe_end = len(decoded)
-                else:
-                    safe_end = max(emitted_len, len(decoded) - max_stop_len)
-            else:
-                safe_end = len(decoded)
+                    if not emit_chat_progress(cut_text, final=True):
+                        ctx.worker.request_cancel(item, reason="disconnected")
+                        return
+                    ctx.worker.request_cancel(item, reason="stop_sequence")
+                    break
 
-            delta_text = decoded[emitted_len:safe_end]
-            if delta_text:
-                emitted_len = safe_end
-
-                if in_think:
-                    if "</think>" in delta_text:
-                        r_part, rest = delta_text.split("</think>", 1)
-                        if r_part and not self._write_sse(make_chunk({"reasoning_content": r_part})):
-                            ctx.worker.request_cancel(item, reason="disconnected")
-                            return
-                        in_think = False
-                        delta_text = rest.lstrip("\n")
-                    else:
-                        if not self._write_sse(make_chunk({"reasoning_content": delta_text})):
-                            ctx.worker.request_cancel(item, reason="disconnected")
-                            return
-                        delta_text = ""
-
-                if delta_text:
-                    if not in_tool and "<tool_call>" in delta_text:
-                        before, after = delta_text.split("<tool_call>", 1)
-                        if before and not self._write_sse(make_chunk({"content": before})):
-                            ctx.worker.request_cancel(item, reason="disconnected")
-                            return
-                        in_tool = True
-                        tool_buf = "<tool_call>" + after
-                    elif in_tool:
-                        tool_buf += delta_text
-                    else:
-                        if not self._write_sse(make_chunk({"content": delta_text})):
-                            ctx.worker.request_cancel(item, reason="disconnected")
-                            return
-
-            if stop_triggered:
-                ctx.worker.request_cancel(item, reason="stop_sequence")
-                break
+            if not emit_chat_progress(decoded, final=False):
+                ctx.worker.request_cancel(item, reason="disconnected")
+                return
 
         if stop_triggered:
             item.done_event.wait(timeout=2.0)
@@ -1126,35 +1158,13 @@ class CascadeRequestHandler(BaseHTTPRequestHandler):
             item.done_event.wait()
         if item.cancel_event.is_set() and not stop_triggered:
             return
-        # Flush any trailing buffered characters (from stop-string lookahead or incomplete UTF-8)
+        # Flush any trailing buffered characters (from stop-string lookahead, partial tags, or incomplete UTF-8)
         if not stop_triggered and so_far:
             decoded = ctx.tokenizer.decode(so_far, skip_special_tokens=True)
             decoded, hit = apply_stop_strings(decoded, stop_seqs)
             if hit:
                 stop_triggered = True
-            tail = decoded[emitted_len:]
-            if tail:
-                if in_think:
-                    if "</think>" in tail:
-                        r_part, rest = tail.split("</think>", 1)
-                        if r_part:
-                            self._write_sse(make_chunk({"reasoning_content": r_part}))
-                        in_think = False
-                        tail = rest.lstrip("\n")
-                    else:
-                        self._write_sse(make_chunk({"reasoning_content": tail}))
-                        tail = ""
-                if tail:
-                    if in_tool:
-                        tool_buf += tail
-                    elif "<tool_call>" in tail:
-                        before, after = tail.split("<tool_call>", 1)
-                        if before:
-                            self._write_sse(make_chunk({"content": before}))
-                        in_tool = True
-                        tool_buf = "<tool_call>" + after
-                    else:
-                        self._write_sse(make_chunk({"content": tail}))
+            emit_chat_progress(decoded, final=True)
 
         tool_calls: list[dict[str, Any]] = []
         if in_tool and tool_buf:

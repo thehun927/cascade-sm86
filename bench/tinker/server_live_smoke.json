@@ -1,0 +1,117 @@
+{
+  "evaluated_at": "2026-12-21T06:05:05.093684+00:00",
+  "endpoint": "http://127.0.0.1:8091",
+  "tailnet_8092_to_8091_ok": true,
+  "gpu": "NVIDIA GeForce RTX 3070, 8192 MiB, 7530 MiB, 310 MiB, 88 %, 54.53",
+  "health": {
+    "status": "ok",
+    "model": "cascade-3",
+    "ctx": 262144,
+    "cache_slots": 660,
+    "max_bg_promos": 1,
+    "busy": false,
+    "queue_depth": 0,
+    "requests_served": 0
+  },
+  "models": {
+    "object": "list",
+    "data": [
+      {
+        "id": "cascade-3",
+        "object": "model",
+        "created": 1797833040,
+        "owned_by": "cascade-sm86",
+        "max_model_len": 262144
+      }
+    ]
+  },
+  "slots": [
+    {
+      "id": 0,
+      "id_task": 0,
+      "n_ctx": 262144,
+      "is_processing": false
+    }
+  ],
+  "short_chat": {
+    "http_code": 200,
+    "wall_s": 1.024,
+    "usage": {
+      "prompt_tokens": 40,
+      "completion_tokens": 44,
+      "total_tokens": 84
+    },
+    "timings": {
+      "prefill_s": 0.391961,
+      "seed_s": 0.138505,
+      "decode_s": 0.459366,
+      "prefill_tok_per_s": 102.051,
+      "decode_tok_per_s": 93.607
+    },
+    "finish_reason": "stop",
+    "content": "PCIe bandwidth determines how quickly model weights are transferred to VRAM, preventing bottlenecks during the prefill phase. High bandwidth is also critical for efficiently moving the resulting activations and gradients between CPU and GPU memory."
+  },
+  "tool_call_instruct": {
+    "http_code": 200,
+    "wall_s": 1.508,
+    "usage": {
+      "prompt_tokens": 351,
+      "completion_tokens": 38,
+      "total_tokens": 389
+    },
+    "timings": {
+      "prefill_s": 0.979552,
+      "seed_s": 0.138534,
+      "decode_s": 0.383403,
+      "prefill_tok_per_s": 358.327,
+      "decode_tok_per_s": 96.504
+    },
+    "finish_reason": "tool_calls",
+    "message": {
+      "role": "assistant",
+      "content": null,
+      "tool_calls": [
+        {
+          "id": "call_72675cca7ec14071ada2b4d9",
+          "type": "function",
+          "function": {
+            "name": "get_gpu_status",
+            "arguments": "{\"host\": \"KING\", \"include_processes\": true}"
+          }
+        }
+      ]
+    }
+  },
+  "tool_call_default_thinking": {
+    "http_code": 200,
+    "wall_s": 2.248,
+    "usage": {
+      "prompt_tokens": 350,
+      "completion_tokens": 107,
+      "total_tokens": 457
+    },
+    "timings": {
+      "prefill_s": 0.9806,
+      "seed_s": 0.138527,
+      "decode_s": 1.122493,
+      "prefill_tok_per_s": 356.924,
+      "decode_tok_per_s": 94.433
+    },
+    "finish_reason": "tool_calls",
+    "message": {
+      "role": "assistant",
+      "content": null,
+      "reasoning_content": "The user wants me to check GPU VRAM usage and running processes on host KING. I have a tool called `get_gpu_status` that can query current VRAM usage and temperature for a named GPU host. Let me use it with `include_processes` set to true to get per-process VRAM usage as well.",
+      "tool_calls": [
+        {
+          "id": "call_47ad16da2fdc4c6c96b94ffc",
+          "type": "function",
+          "function": {
+            "name": "get_gpu_status",
+            "arguments": "{\"host\": \"KING\", \"include_processes\": true}"
+          }
+        }
+      ]
+    }
+  }
+}

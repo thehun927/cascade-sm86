@@ -3,7 +3,7 @@
 **Updated:** 2026-12-19T20:06:02.327385+00:00
 **Hardware:** KING — RTX 3070 (`sm_86`, 8 GiB VRAM, `~370 GB/s` sustained GDDR6), Ryzen 7 7800X3D (8c/16t AVX-512, `~75 GB/s` DDR5), 61 GiB RAM, PCIe Gen 4 x16, NVMe
 **Container:** `models/cascade3_iq4nl_qcore.c3k` (`shared_experts=IQ4_NL_SOA32`, `attention=IQ4_NL_SOA32` un-permuted Q/K, `lm_head=Q8_0_SOA32`, `Mamba-2=BF16` Rule 3, `KV=BF16/f16`; BF16-core v1 intact alongside)
-**Measurement Shape:** Exact Phase 1 prompt corpus (`3,835` / `32,251` / `130,554` tokens), `256` greedy generated tokens (`--ignore-eos`, `255` timed decode steps), declared clean GPU window (`mabel-voice` and `ComfyUI` stopped).
+**Measurement Shape:** Exact Phase 1 prompt corpus (`3,835` / `32,251` / `130,554` tokens), `256` greedy generated tokens (`--ignore-eos`, `255` timed decode steps), declared clean GPU window (the host's other GPU workloads stopped).
 **Note:** Step 5 progress readout for the coordinating reviewer's review — formal Gate 3 protocol (30-min soak, Mamba drift checks) comes after.
 
 ## 1. Three-Way Headline Comparison (`4k / 32k / 128k`): Phase 1 `llama.cpp` vs Phase 3 BF16-Core vs Phase 3 Step 5 Quantized-Core

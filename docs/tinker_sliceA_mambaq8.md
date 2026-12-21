@@ -5,7 +5,7 @@
 **Rule 3 Waiver:** Attila's 2026-12-20 ruling granting weight-only `Q8_0_SOA32` on Mamba-2 `in_proj`/`out_proj` with FP32 SSM/conv states and bit-exact BF16 `dt[64]` preserved (plus fused `dt[64]` launch).
 **Container:** `models/cascade3_iq4nl_qcore_mambaq8.c3k` (`17.612 GiB`: `core = 2.220 GiB`, `experts = 15.389 GiB`, `6,243` tensors, profile `iq4nl_q8lm_mambaq8_dtbf16`)
 **Binary:** `build_tinker/cascade_engine` (compiled `-arch=sm_86` only, CUDA 13.5, `f16` KV primary path untouched, `K=6` default routing, `bg=0`)
-**GPU Window Declaration:** `cascade-serve` down throughout, `mabel-voice` idle (`0 MiB` VRAM, `0%` GPU/CPU), ComfyUI stopped. Clean-window `nvidia-smi` for the formal benchmark matrix (`sliceA_bench.json`) and 30-min soak (`sliceA_soak.json`): `NVIDIA GeForce RTX 3070, 8192 MiB, 369–377 MiB used (kwin_wayland 101–109 MiB + Xwayland 3 MiB only), 0% idle GPU util, CPU idle (max proc <= 4.1%)`.
+**GPU Window Declaration:** `cascade-serve` down throughout, other GPU workloads idle (`0 MiB` VRAM, `0%` GPU/CPU) or stopped. Clean-window `nvidia-smi` for the formal benchmark matrix (`sliceA_bench.json`) and 30-min soak (`sliceA_soak.json`): `NVIDIA GeForce RTX 3070, 8192 MiB, 369–377 MiB used (kwin_wayland 101–109 MiB + Xwayland 3 MiB only), 0% idle GPU util, CPU idle (max proc <= 4.1%)`.
 *(Note: Earlier quick-sanity unit/corr runs saw transient Firefox video playback in the background; correctness is deterministic and unaffected, and Firefox was closed before the formal benchmark matrix and 30-min soak.)*
 
 **Evidence Tag Legend:**

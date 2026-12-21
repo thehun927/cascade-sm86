@@ -254,7 +254,7 @@ def main() -> int:
         f"**Evaluated:** {report['evaluated_at']}",
         f"**Config:** `{summary['config']}`",
         "**Baseline (Carbon Camouflage Rule):** Direct comparison vs frozen `tests/bf16_baseline/` (commit `a640d6a`), verified side-by-side against Step 2 uncached baseline (`tests/phase3_step2_correctness.json`).",
-        f"**GPU Window:** Start `{gpu_start['gpu']}` ({gpu_start['compute_apps']}) -> End `{gpu_end['gpu']}` ({gpu_end['compute_apps']}); `mabel-voice` and `ComfyUI` stopped.",
+        f"**GPU Window:** Start `{gpu_start['gpu']}` ({gpu_start['compute_apps']}) -> End `{gpu_end['gpu']}` ({gpu_end['compute_apps']}); the host's other GPU workloads stopped.",
         "",
         "## 1. Side-by-Side Parity: Step 4 Streaming Engine vs Step 2 Uncached Engine (Both vs Frozen `tests/bf16_baseline/`)",
         "",

@@ -16,7 +16,7 @@
 **Frozen Correctness Baseline (Carbon's Camouflage Rule):** `tests/bf16_baseline/` (`manifest.json`, commit `a640d6a`; corpus BF16 PPL `35.070062`, `4,165` TF steps, `4,072` AR tokens). All Phase 3 IQ4/kernel correctness checks compare DIRECTLY against `tests/bf16_baseline/` (never against the CPU oracle).
 **Gate 3 Bar (Go / No-Go):**
 - Decode `>= 1.5x` Phase 1 stock `llama.cpp` baseline at `128k` headline context (`59.22–63.18 tok/s` -> **`88.8–94.8 tok/s`**, stretch `2x` `~118–126 tok/s`; `32k` reference `>= 93.3 tok/s`; report `4k / 32k / 128k / 256k`).
-- Stable over a **30-minute soak**, VRAM `<= 7.5 GiB`, no RAM growth, clean GPU window (`mabel-voice` and `ComfyUI` stopped), plus long-horizon Mamba-2 FP32 SSM drift and KV integrity checks + IQ4 quality parity vs `tests/bf16_baseline/`.
+- Stable over a **30-minute soak**, VRAM `<= 7.5 GiB`, no RAM growth, clean GPU window (the host's other GPU workloads stopped), plus long-horizon Mamba-2 FP32 SSM drift and KV integrity checks + IQ4 quality parity vs `tests/bf16_baseline/`.
 
 > **Reader note:** Names in this log (Mabel — coordinating/reviewing agent; Carbon — independent review model; the build seat — implementing coding agent) are explained in `docs/DEVELOPMENT.md`.
 
@@ -29,7 +29,7 @@
 ### [2026-12-19T10:45:15-05:00] Step 0 — Branch Setup, Status Init & GPU Pre-Check (COMPLETE)
 - Created and checked out local branch `phase3-king-engine` from `phase2-correctness-skeleton` tip `c92cb32`.
 - Untracked handoff file `docs/handoffs/phase1-to-phase2.md` left untouched as-is.
-- **GPU window check (`nvidia-smi`):** `NVIDIA GeForce RTX 3070, 8192 MiB total, 211 MiB used, 7644 MiB free, 0 % util`. Active GPU processes: `3326, /usr/bin/kwin_wayland, 36 MiB` only. **`mabel-voice` and `ComfyUI` are stopped** — clean GPU window confirmed.
+- **GPU window check (`nvidia-smi`):** `NVIDIA GeForce RTX 3070, 8192 MiB total, 211 MiB used, 7644 MiB free, 0 % util`. Active GPU processes: `3326, /usr/bin/kwin_wayland, 36 MiB` only. **the host's other GPU workloads are stopped** — clean GPU window confirmed.
 - **Disk check (`df -h .`):** `593G` available on `/dev/nvme0n1p2` (plenty of headroom for the `~19.5 GiB` `.c3k` container in gitignored `models/`).
 - **Result:** PASS. Ready for Step 1 (Weight container & packer).
 - **Next action:** Implement single-file `.c3k` container format, multi-threaded C++17 `IQ4_NL` packer + SHA-256 checksums (`src/sha256.h`, `src/c3k_format.h`, `tools/pack_c3k.cpp`), pack `models/cascade3_iq4nl_bf16core.c3k`, and run mechanical dequantization validation (`tools/validate_c3k_packer.py`).
@@ -61,7 +61,7 @@
   - `tests/run_phase3_step2_eval.py`: automated Step 2 correctness & invariance harness comparing DIRECTLY against frozen `tests/bf16_baseline/` (Carbon's camouflage rule; CPU oracle not used).
 - **Build (`bash tools/build_phase2.sh`):** Clean green build on `sm_86`, CUDA `13.5.79`, GCC `16.2.1`, 0 warnings, 0 errors, clean CUDA 13 linkage (`libcudart.so.13`, `libcublas.so.13`).
 - **GPU window verified clean before and after:**
-  - Start: `NVIDIA GeForce RTX 3070, 8192 MiB, 244 MiB used, 7611 MiB free, 0 % util` (`kwin_wayland` 36 MiB only; `mabel-voice` and `ComfyUI` stopped).
+  - Start: `NVIDIA GeForce RTX 3070, 8192 MiB, 244 MiB used, 7611 MiB free, 0 % util` (`kwin_wayland` 36 MiB only; the host's other GPU workloads stopped).
   - End: `NVIDIA GeForce RTX 3070, 8192 MiB, 243 MiB used, 7612 MiB free, 0 % util` (`kwin_wayland` 36 MiB only).
   - Engine VRAM footprint (`max_seq_len=10240`, `.c3k` mode): core `4,219.0 MiB` + state `108.2 MiB` + workspace `122.8 MiB`, `2,838.2 MiB` free out of `7,853.6 MiB`.
 - **Kernel unit test (`./build/cascade_engine --test-iq4-gemv models/cascade3_iq4nl_bf16core.c3k`):**
@@ -102,7 +102,7 @@
 ### [2026-12-19T14:09:00-05:00] Step 4b Close-Out, Seat Handoff & Attila Core-Quantization Approval (COMPLETE)
 - **Commits:** `f08d1a7` (FlashDecoding Split-K Grouped-GQA, `sm_86` BF16/IQ4 GEMVs, 8-core AVX-512 pool, double-buffered prefill) + `53415e3` (46-split FlashDecoding matching `2x46` SMs, online-softmax fast branch, ping-pong uncached prefill clobber fix, plus Step 4 benchmark & correctness harnesses, JSON artifacts, and reports).
 - **Step 4b numerical transparency (`docs/phase3_step4_correctness.md`, `tests/phase3_step4_correctness.json`, direct vs frozen `tests/bf16_baseline/`):**
-  - Clean GPU window (`kwin_wayland` 58 MiB only; `mabel-voice` & `ComfyUI` stopped).
+  - Clean GPU window (`kwin_wayland` 58 MiB only; the host's other GPU workloads stopped).
   - `0` non-finite logits across `545.9M` checked; TF match **`4,056 / 4,165` (`97.38%`, `+6` vs Step 2)**; 4,165-step TF top-5 cosine mean **`0.999666`**, `p01 = 0.997624`; corpus PPL **`35.740477`** (`+1.9116%` vs frozen BF16 `35.070062`, improved from Step 2 `+2.5775%`); eval wall time `120.6s` (`2.96x` faster than Step 2).
 - **Step 4b `4k / 32k / 128k` throughput (`docs/phase3_step4_benchmark.md`, `bench/phase3_step4_bench.json`, BF16 core + BF16 KV, `256` greedy gen tok, clean GPU window):**
   - **4k** (`3,835` prompt tok): **`65.25 tok/s`** (`15.32 ms/tok`, `cpu_share=0.85`, 482 cache slots, `56.28%` hit, `51.20 MB/tok` PCIe, peak VRAM `7352/6726 MiB`) vs Phase 1 `68.58 tok/s` (`0.95x`).
@@ -123,7 +123,7 @@
   - Independent Python/NumPy validator (`tools/validate_c3k_qcore_packer.py` -> `docs/phase3_step5_packer_validation.md`, `tests/phase3_step5_packer_validation.json`): **PASS** — `284/284` unquantized core tensors **bit-exact** vs HF safetensors (`184/184` Mamba-2 BF16 Rule 3 + `100/100` embeddings/norms/routers); `24/24` Attention `IQ4_NL_SOA32` (Q/K strictly un-permuted, `cos_min = 0.996491`); `46/46` Shared Experts `IQ4_NL_SOA32` (`cos_min = 0.996253`); `lm_head` `Q8_0_SOA32` (`352.3M` weights, `cos = 0.99998531`, `SNR = 45.32 dB`, `357.00 MiB`); `2,944/2,944` routed experts contiguous.
   - Engine & kernel support (`kernels/iq4_nl.cu`, `kernels/linear.cu`, `src/c3k_loader.cpp`, `src/engine.cpp`, `src/main.cpp`): custom `sm_86` `gemv_q8_0_to_f32_sm86` (`1.037 ms`, **`361.0 GB/s`** on `lm_head`), tiled `dequant_q8_0_to_f32 + cublasSgemm` for `T > 1` NLL/PPL, residual-fused `gemv_iq4_nl_bf16` for `attn_o_proj`, and full CUDA-graph support for both BF16-core and quantized-core `.c3k` containers. KV cache stays strictly `f16` (BF16).
 - **Step 5b — Full Correctness Directly vs Frozen `tests/bf16_baseline/` (commit `8a8a367`, `docs/phase3_step5_correctness.md`, `tests/phase3_step5_correctness.json`):**
-  - Clean GPU window (`346 MiB` baseline, `kwin_wayland` `47 MiB` only; `mabel-voice` & `ComfyUI` stopped).
+  - Clean GPU window (`346 MiB` baseline, `kwin_wayland` `47 MiB` only; the host's other GPU workloads stopped).
   - `--test-qcore-gemv`: **`10/10` PASS** (`cos = 1.00000000` across `lm_head` Q8_0 + `shared_up/down` + `attn_q/k/v/o_res` IQ4_NL vs GPU dequant+SGEMM).
   - Isolated layer-type invariance vs Phase 2 BF16 safetensors: **Mamba-2 `10/10` BIT-EXACT (`0.00e+00`, Rule 3)**; **Embeddings & `norm_f` BIT-EXACT**; **MoE Router `6/6` BIT-EXACT**; `lm_head` Q8_0 `cos >= 0.999983`; Attention IQ4_NL `12/12` `out_cos_min = 0.993722`, `k_cos_min = 0.998606`, `0` NaN; MoE IQ4 (routed+shared) `decode1` `cos = 0.998488–0.999448`, `0` NaN.
   - Full 20-prompt / `4,165`-step TF + 18-prompt PPL (direct vs frozen `tests/bf16_baseline/`, streaming + graphs + `cpu_share=0.85`, `748` cache slots at 10k ctx):
@@ -163,7 +163,7 @@
   - Replaced SMEM `s_lut[16][32]` + `s_x` with pure in-register 4-nibble `PRMT` lookup (`decode_iq4nl_4nib_u8`, biased `+128` unsigned bytes `kIq4LutU0..3`) + IEEE-754 `0x4B000000u` `PRMT + FADD` (`u8_byte_to_iq4_f32`: **0 slow MIO `I2F`/`I2FP`**, **0 `SHF` sign-extends**, **0 ULP diff**) + 0-SMEM direct L1 `__ldg(x_u4)` (`0` barriers, `0` SMEM).
   - Exact Step-5 4-word partial-sum order `((s0 + s1) + s2) + s3` (`100%` bit-exact vs Step 5's `iq4_nl.cu`), `kWarpsPerBlock = 2` (`2` rows/warp = `4` rows/block, `64` thr/block) across single-matrix, multi-expert batched, and new fused Attention `gemv_iq4_nl_qkv_bf16` (`Q+K+V` sharing L1-cached `d_norm_buf_`, wired into both `init_decode_graphs()` and `forward_attention_layer()`).
   - `ptxas -v`: **`0 bytes stack frame, 0 spill stores, 0 spill loads`**, `55–56` registers, `0` barriers, `0` SMEM across all `iq4_nl` kernels.
-- **Verification & Isolated Checkpoint (clean GPU window `343 MiB`, `0%` util, `mabel-voice` & `ComfyUI` stopped):**
+- **Verification & Isolated Checkpoint (clean GPU window `343 MiB`, `0%` util, the host's other GPU workloads stopped):**
   - `--test-iq4-gemv models/cascade3_iq4nl_qcore.c3k`: **`20/20` PASS** (`cos = 1.00000000`); `up_proj = 7.89 us (356.8 GB/s)`, `down_proj = 7.35 us (383.2 GB/s)` -> **`15.24 us/expert`** (beats `16.3 us` target).
   - `--test-qcore-gemv models/cascade3_iq4nl_qcore.c3k`: **`11/11` PASS** (`cos = 1.00000000`, fused QKV `4608/4608` bit-exact): `shared_up = 16.77–16.91 us (334.6–331.9 GB/s)`, `shared_down = 16.06–16.08 us (349.5–349.1 GB/s)`, `attn_o_res = 17.88–17.91 us (346.4–345.7 GB/s)`, **`attn_qkv = 21.13 us (329.7 GB/s)`** (`<= 22 us` bar); all shapes `>= 325 GB/s`.
   - Standalone cold 23-layer `moe_shared` (`258.2 MB`, 100% L2-cold): **`0.780 ms` graphed (`33.91 us/L`, `331.0 GB/s`)** / `0.833 ms` ungraphed.
@@ -201,7 +201,7 @@
 
 ### [2026-12-20T01:35:00-05:00] Formal Gate 3 Qualification Protocol (`docs/phase3_step6_optimization_plan.md` §4) — **PHASE 3 COMPLETE (STOPPED FOR MABEL'S REVIEW & ATTILA'S RULING)**
 - **Evidence packet:** `docs/phase3_gate3_report.md`, `bench/phase3_gate3_results.json`, `tests/phase3_gate3_correctness.json`.
-- **Clean GPU window:** `mabel-voice` and `ComfyUI` stopped throughout (`0%` idle GPU util, `kwin_wayland` `69 MiB` only; desktop baseline VRAM `433 MiB`, logged before and after every stage).
+- **Clean GPU window:** the host's other GPU workloads stopped throughout (`0%` idle GPU util, `kwin_wayland` `69 MiB` only; desktop baseline VRAM `433 MiB`, logged before and after every stage).
 - **§4.1 Pre-Flight Integrity — PASS:**
   - `./build/cascade_pack --verify models/cascade3_iq4nl_qcore.c3k`: **`6,243 / 6,243` SHA-256 PASS** (`5.94s`); BF16-core `.c3k` v1 and QCore `.c3k` untouched.
   - `tests/bf16_baseline/manifest.json`: **`20 / 20` SHA-256 PASS**.

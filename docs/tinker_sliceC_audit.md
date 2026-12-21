@@ -3,7 +3,7 @@
 **Date:** 2026-12-20  
 **Branch:** `tinker-sandbox` (baseline commit `f2bb0f7`, Slice A shipped build — **zero engine code changes**)  
 **Hardware:** KING — NVIDIA GeForce RTX 3070 (`sm_86`, 8 GiB GDDR6, 46 SMs), AMD Ryzen 7 7800X3D, 61 GiB DDR5, PCIe Gen 4 x16, NVMe, CUDA 13.5 (`/opt/cuda`).  
-**GPU Window:** Clean (`375 MiB / 8,192 MiB` desktop idle, `0%` GPU util, `0` compute apps, `cascade-serve` down, `mabel-voice` `0 MiB`).  
+**GPU Window:** Clean (`375 MiB / 8,192 MiB` desktop idle, `0%` GPU util, `0` compute apps, `cascade-serve` down, other GPU workloads `0 MiB`).  
 **Artifacts:**
 - Read-only CUPTI `LD_PRELOAD` profiler: `bench/tinker/cupti_prof.cpp` (compiled to `/tmp/libcupti_prof.so`, zero engine edits)
 - Measured `128k` profile JSON: `bench/tinker/sliceC_audit_128k_cupti.json` (`dropped_records = 0`)

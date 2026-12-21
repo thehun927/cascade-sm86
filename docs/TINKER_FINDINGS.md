@@ -75,7 +75,7 @@ Phase 3 closed with a rock-solid, qualification-clean engine (`68.70 tok/s` form
 ### 1.1 Verdict
 - **Variant 1a (Static Pruning + Renorm): KILL / DO NOT BUILD.** Zero dead experts exist, hotness is flat and domain-unstable, and RAM is not scarce (`15.4 / 61 GiB`). Pruning `25%` saves `3.85 GiB` of unused host RAM while severing `12.7%–18.2%` of active expert selections on shifted workloads.
 - **Variant 1b (Merging Near-Duplicate Experts): KILLED BY DIRECT MEASUREMENT.** Across `24,384` expert pairs in `L01, L20, L51`, zero near-duplicates exist in either weight space (`max cos = 0.0508`) or permutation-invariant functional output space (`max cos = 0.4796`, `0` pairs `> 0.50`).
-- **Variant 1c (Mixed Precision by Hotness — Basalt STQ-Trellis / Dual-Resolution Host Shadow): STRONG REAL LEVER (`+5.4 to +10.8 tok/s` at `128k`, zero GPU kernel changes in shadow mode).**
+- **Variant 1c (Mixed Precision by Hotness — Dual-Resolution Host Shadow): STRONG REAL LEVER (`+5.4 to +10.8 tok/s` at `128k`, zero GPU kernel changes in shadow mode).**
 
 ### 1.2 Evidence From Existing On-Disk Artifacts (`[measured]`, [bench/tinker/lever1_expert_hotness.json](../bench/tinker/lever1_expert_hotness.json))
 
@@ -448,7 +448,7 @@ Because `Mamba Q8_0` attacks the **GDDR6 dense floor + VRAM slot count** while `
 
 ## 8. Live GPU-Window Empirical Validation (Executed 2026-12-20, Clean `431–432 MiB` Window)
 
-All four suites ran back-to-back in a verified clean GPU window (`cascade-serve`, `mabel-voice`, and `ComfyUI` stopped; start/end `nvidia-smi`: `RTX 3070, 8192 MiB, 431–432 MiB used, 7422–7423 MiB free, 0% util`). Every custom-engine probe compiled into an isolated `build_tinker/cascade_engine` binary (later removed after verification; all C++ probe hooks live strictly on `tinker-sandbox`, leaving `build/cascade_engine`, `models/*.c3k`, `tools/llama.cpp/`, and `phase3-king-engine` untouched).
+All four suites ran back-to-back in a verified clean GPU window (`cascade-serve` and the host's other GPU workloads stopped; start/end `nvidia-smi`: `RTX 3070, 8192 MiB, 431–432 MiB used, 7422–7423 MiB free, 0% util`). Every custom-engine probe compiled into an isolated `build_tinker/cascade_engine` binary (later removed after verification; all C++ probe hooks live strictly on `tinker-sandbox`, leaving `build/cascade_engine`, `models/*.c3k`, `tools/llama.cpp/`, and `phase3-king-engine` untouched).
 
 ### 8.1 Lever 4 — Live Stock `llama.cpp` Speculative Verification & N-Gram Proofs (`[measured]`, [gpu_lever4_spec.json](../bench/tinker/gpu_lever4_spec.json))
 

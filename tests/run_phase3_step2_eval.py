@@ -494,7 +494,7 @@ def main() -> int:
         f"**Evaluated:** {report['evaluated_at']}",
         f"**Container:** `{c3k_path}` (`19.496 GiB`, 32-wide `IQ4_NL_SOA32` routed experts + bit-exact BF16/F32 core)",
         f"**Baseline (Carbon Camouflage Rule):** Direct comparison against frozen `tests/bf16_baseline/` (`manifest.json`, commit `a640d6a`, corpus BF16 PPL `35.070062`, `4,165` TF steps). **CPU oracle NOT used.**",
-        f"**GPU Window (verified clean):** Start `{gpu_start['gpu']}` ({gpu_start['compute_apps']}) -> End `{gpu_end['gpu']}` ({gpu_end['compute_apps']}); `mabel-voice` and `ComfyUI` stopped.",
+        f"**GPU Window (verified clean):** Start `{gpu_start['gpu']}` ({gpu_start['compute_apps']}) -> End `{gpu_end['gpu']}` ({gpu_end['compute_apps']}); the host's other GPU workloads stopped.",
         "",
         "## 1. Kernel Unit Test & Layer-Type Invariance (Pre-Flight)",
         "",

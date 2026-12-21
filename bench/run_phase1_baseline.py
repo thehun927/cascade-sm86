@@ -417,7 +417,7 @@ def render_baseline_md(report: dict[str, Any]) -> str:
         "**Hardware:** KING — RTX 3070 (`sm_86`, 8 GB VRAM), Ryzen 7 7800X3D (8c/16t), 61 GiB RAM, PCIe Gen 4 x16, NVMe",
         f"**Upstream `llama.cpp`:** commit `{report['llama_commit']}` (CUDA 13.5, `-DCMAKE_CUDA_ARCHITECTURES=86`)",
         f"**Model GGUF:** `{report['gguf_name']}` (`18.161 GiB`, `4.9382 bpw`, Mamba-2 weights preserved BF16/F32, 32-wide `IQ4_NL` routed experts)",
-        "**GPU Window Declaration:** Clean contention-free window (`mabel-voice` and `ComfyUI` stopped).",
+        "**GPU Window Declaration:** Clean contention-free window (the host's other GPU workloads stopped).",
         f"  - Start: `{g0['vram_used_mib']} MiB` used / `{g0['vram_free_mib']} MiB` free (processes: `{g0['compute_apps']}`)",
         f"  - End: `{g1['vram_used_mib']} MiB` used / `{g1['vram_free_mib']} MiB` free (processes: `{g1['compute_apps']}`)",
         "",

@@ -68,7 +68,7 @@ Written from verified Phase 2 closure artifacts, 2026-12-19. You are a FRESH rot
    - Built-in counters: expert cache hit rate, PCIe bytes/token, per-layer time breakdown. Every performance claim comes from measured counters on KING in a declared clean GPU window.
 6. **Gate 3 (Project Go / No-Go) & Long-Horizon Soak (including Carbon's flagged items):**
    - **Throughput bar:** Decode **`>= 1.5×` the Phase 1 stock `llama.cpp` baseline at 128k context** (`59.22–63.18 tok/s` → **`88.8–94.8 tok/s`**; stretch target **2×** = `~118–126 tok/s`). Report `4k / 32k / 128k (headline) / 256k` (`32k` 1.5× reference = `93.3 tok/s`).
-   - **Stability bar:** Stable over a **30-minute soak**, VRAM **`<= 7.5 GiB`**, **no RAM growth**, in a declared clean GPU window (`mabel-voice` and `ComfyUI` stopped).
+   - **Stability bar:** Stable over a **30-minute soak**, VRAM **`<= 7.5 GiB`**, **no RAM growth**, in a declared clean GPU window (the host's other GPU workloads stopped).
    - **Long-horizon drift soak (Carbon review risk #2):** Phase 2's longest decode was 512 tokens and longest prefill 9,888 tokens (`long_02_needle_8k`). Phase 3's soak test must explicitly monitor multi-thousand-step Mamba-2 FP32 SSM state norms / NaN-Inf / drift and KV cache integrity at 32k, 128k, and 256k contexts, plus IQ4-vs-`tests/bf16_baseline/` quality parity (TF match, TF top-5 cosine, corpus PPL delta).
    - **Honest stop rule:** If custom decode lands below 1.5× stock `llama.cpp` at Gate 3, the honest outcome is "stock `llama.cpp` + our converter" and the custom engine stops there.
 
@@ -82,7 +82,7 @@ Written from verified Phase 2 closure artifacts, 2026-12-19. You are a FRESH rot
 - **Environment gotchas on KING:**
   - Interactive shell is fish: write multi-line bash/python to script files, never inline complex `$` expansions.
   - CUDA 13.5 lives at `/opt/cuda/bin` (NOT on default SSH `PATH` — always export `PATH="/opt/cuda/bin:${PATH}"` in build scripts).
-  - Always check `nvidia-smi` before GPU runs; benchmarks are ONLY valid in a declared window with `mabel-voice` and `ComfyUI` stopped.
+  - Always check `nvidia-smi` before GPU runs; benchmarks are ONLY valid in a declared window with the host's other GPU workloads stopped.
   - Compile `-arch=sm_86` only; keep Mamba weights BF16 (Rule 3).
 - **Model policy:** Default is Gemini 4 Neon xhigh. Escalation to Mabel + Carbon only on gate fail, defect surviving two fix attempts, unexplained baseline mismatch, or looping.
 - **Stop conditions:** Any gate/regression failure; anything outside `~/Projects/cascade-sm86`; new package installs beyond existing toolchain; destructive actions (never mutate `tests/golden_ref/` or `tests/bf16_baseline/`).

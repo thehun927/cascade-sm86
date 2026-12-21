@@ -7,7 +7,7 @@ Work carefully; this file is the contract.
 
 - RTX 3070, sm_86, 8 GB VRAM. Ryzen 7 7800X3D. 61 GiB RAM. PCIe Gen 4 x16. NVMe.
 - Compile for `-arch=sm_86` only. No portability work for other GPUs.
-- The GPU is shared with other services (a voice service, ComfyUI). Benchmarks are
+- The GPU is shared with other services (other local services). Benchmarks are
   only valid in a declared window with those stopped — if you benchmark, say what
   else was running, or the number doesn't count.
 

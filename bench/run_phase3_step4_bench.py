@@ -186,7 +186,7 @@ def write_markdown(doc: dict[str, Any], md_path: Path) -> None:
         f"**Updated:** {doc['updated_at']}",
         "**Hardware:** KING — RTX 3070 (`sm_86`, 8 GiB VRAM, `~370 GB/s` sustained GDDR6), Ryzen 7 7800X3D (8c/16t AVX-512, `~75 GB/s` DDR5), 61 GiB RAM, PCIe Gen 4 x16, NVMe",
         "**Container:** `models/cascade3_iq4nl_bf16core.c3k` (`19.496 GiB`: 32-wide `IQ4_NL_SOA32` routed experts + **100% BF16/F32 non-expert core** + BF16 KV cache)",
-        "**Measurement Shape:** Exact Phase 1 prompt corpus (`3,835` / `32,251` / `130,554` tokens), `256` greedy generated tokens (`--ignore-eos`, `255` timed decode steps), declared clean GPU window (`mabel-voice` and `ComfyUI` stopped).",
+        "**Measurement Shape:** Exact Phase 1 prompt corpus (`3,835` / `32,251` / `130,554` tokens), `256` greedy generated tokens (`--ignore-eos`, `255` timed decode steps), declared clean GPU window (the host's other GPU workloads stopped).",
         "**Note:** Progress readout for Steps 3–4 review — NOT the Gate 3 protocol (no 30-min soak yet).",
         "",
         "## 1. Headline Comparison vs Phase 1 Stock `llama.cpp` Baseline (`4k / 32k / 128k`)",

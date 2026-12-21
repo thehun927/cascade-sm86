@@ -646,7 +646,7 @@ int run_test_guardrails() {
         std::printf("[test-guardrails] P=64 verbatim cycle -> fired at tok %d (p=%d): PASS\n", fired_at, fired_p);
     }
 
-    // 2. Multi-sentence paragraph cycle P=110 (DSH Book Team failure shape) fires at 2*110+64=284
+    // 2. Multi-sentence paragraph cycle P=110 (downstream long-form client failure shape) fires at 2*110+64=284
     {
         RepeatCycleDetector det(64, 3, 1024);
         std::vector<int32_t> seq;

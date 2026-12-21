@@ -62,6 +62,5 @@ records and are left as written.
 ## GPU windows
 
 Benchmarks were run in declared "GPU windows" on the development
-machine: the machine's other GPU tenants (a voice service, `mabel-voice`,
-and ComfyUI) were stopped, and `nvidia-smi` state was logged before and
+machine: the machine's other GPU tenants were stopped, and `nvidia-smi` state was logged before and
 after each run. Status documents record those window checks verbatim.

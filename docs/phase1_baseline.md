@@ -4,7 +4,7 @@
 **Hardware:** KING — RTX 3070 (`sm_86`, 8 GB VRAM), Ryzen 7 7800X3D (8c/16t), 61 GiB RAM, PCIe Gen 4 x16, NVMe
 **Upstream `llama.cpp`:** commit `b1c080690dc313ba9a326cb485c6cfde5f87acc4` (CUDA 13.5, `-DCMAKE_CUDA_ARCHITECTURES=86`)
 **Model GGUF:** `Nemotron-Labs-Cascade-3-30B-A3B-IQ4_NL-ssmBF16.gguf` (`18.161 GiB`, `4.9382 bpw`, Mamba-2 weights preserved BF16/F32, 32-wide `IQ4_NL` routed experts)
-**GPU Window Declaration:** Clean contention-free window (`mabel-voice` and `ComfyUI` stopped).
+**GPU Window Declaration:** Clean contention-free window (the host's other GPU workloads stopped).
   - Start: `443 MiB` used / `7411 MiB` free (processes: `[{'pid': 3326, 'process': '/usr/bin/kwin_wayland', 'vram_mib': 69}]`)
   - End: `443 MiB` used / `7411 MiB` free (processes: `[{'pid': 3326, 'process': '/usr/bin/kwin_wayland', 'vram_mib': 69}]`)
 

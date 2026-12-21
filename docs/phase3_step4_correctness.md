@@ -3,7 +3,7 @@
 **Evaluated:** 2026-12-19T17:22:57.272741+00:00
 **Config:** `pinned RAM + LRU VRAM cache + async PCIe + 8-core AVX-512 cpu_share=0.85 + CUDA graphs + FlashDecoding + sm_86 GEMVs`
 **Baseline (Carbon's camouflage rule — see `docs/DEVELOPMENT.md`):** Direct comparison vs frozen `tests/bf16_baseline/` (commit `a640d6a`), verified side-by-side against Step 2 uncached baseline (`tests/phase3_step2_correctness.json`).
-**GPU Window:** Start `NVIDIA GeForce RTX 3070, 8192 MiB, 603 MiB, 7251 MiB, 0 %` (['3326, /usr/bin/kwin_wayland, 58 MiB']) -> End `NVIDIA GeForce RTX 3070, 8192 MiB, 610 MiB, 7245 MiB, 0 %` (['3326, /usr/bin/kwin_wayland, 58 MiB']); `mabel-voice` and `ComfyUI` stopped.
+**GPU Window:** Start `NVIDIA GeForce RTX 3070, 8192 MiB, 603 MiB, 7251 MiB, 0 %` (['3326, /usr/bin/kwin_wayland, 58 MiB']) -> End `NVIDIA GeForce RTX 3070, 8192 MiB, 610 MiB, 7245 MiB, 0 %` (['3326, /usr/bin/kwin_wayland, 58 MiB']); the host's other GPU workloads stopped.
 
 ## 1. Side-by-Side Parity: Step 4 Streaming Engine vs Step 2 Uncached Engine (Both vs Frozen `tests/bf16_baseline/`)
 

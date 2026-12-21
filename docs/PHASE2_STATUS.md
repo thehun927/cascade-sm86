@@ -13,7 +13,7 @@
 - Created and checked out local branch `phase2-correctness-skeleton` from `phase1-llamacpp-baseline` tip `93c5d68`.
 - Committed pending `docs/STEERING_BRIEF.md` amendments (standing grant, session rotation, model policy) as standalone docs commit `5018437`.
 - Note: untracked handoff file `docs/handoffs/phase1-to-phase2.md` left untouched as-is.
-- **GPU check (`nvidia-smi`):** NVIDIA GeForce RTX 3070 (`8192 MiB` total, `445 MiB` used, **`7409 MiB` free**, `0%` GPU util). Active processes: desktop/GUI only (`kwin_wayland` 70 MiB, `Xwayland` 3 MiB, `steam`/`steamwebhelper` 89 MiB). **`mabel-voice` and `ComfyUI` are not running** — GPU is available.
+- **GPU check (`nvidia-smi`):** NVIDIA GeForce RTX 3070 (`8192 MiB` total, `445 MiB` used, **`7409 MiB` free**, `0%` GPU util). Active processes: desktop/GUI only (`kwin_wayland` 70 MiB, `Xwayland` 3 MiB, `steam`/`steamwebhelper` 89 MiB). **the host's other GPU workloads are not running** — GPU is available.
 - **Result:** PASS. Branch clean and ready for Step 2.
 - **Next action:** Step 2 — Oracle & Math Audit (`tests/golden_ref/summary.json`, all 42 tensors in `tests/golden_ref/micro_oracle.npz`, checkpoint `config.json`, HF `transformers` + `llama.cpp` reference `NemotronH` math, and BF16 weight source decision) documented in `docs/phase2_audit.md`, then pause for review before starting kernel code.
 
@@ -39,7 +39,7 @@
 - **Build & empty smoke verification (`bash tools/build_phase2.sh && ./build/cascade_engine --self-test-empty`):**
   - Clean green build (0 warnings, 0 errors), CUDA `13.5.79` (`nvcc`), GCC `16.2.1`, Ninja `1.13.2`, `--generate-code=arch=compute_86,code=[compute_86,sm_86]`.
   - Clean CUDA 13 linkage: `libcudart.so.13`, `libcublas.so.13`, `libcublasLt.so.13`.
-  - GPU check (`nvidia-smi` clean: `445 MiB` used / `7410 MiB` free; `mabel-voice` and `ComfyUI` not running): detected `NVIDIA GeForce RTX 3070 (sm_86, 7.67 GiB VRAM)`, `7249.6 MiB` free via `cudaMemGetInfo`, `CUDA runtime=13050, cuBLAS=131100`, `scaffold_ping() = 86 -> PASS`.
+  - GPU check (`nvidia-smi` clean: `445 MiB` used / `7410 MiB` free; the host's other GPU workloads not running): detected `NVIDIA GeForce RTX 3070 (sm_86, 7.67 GiB VRAM)`, `7249.6 MiB` free via `cudaMemGetInfo`, `CUDA runtime=13050, cuBLAS=131100`, `scaffold_ping() = 86 -> PASS`.
 - **Result:** PASS. Empty scaffold compiles and runs cleanly on `sm_86`.
 - **Next action:** Step 4a — Implement JSON parser, `ModelConfig`, HF Safetensors BF16 loader, Embedding, RMSNorm, `linear_bf16`, and LM Head; verify against frozen `tests/golden_ref/micro_oracle.npz` (`embeddings`, `norm_f`, `last_logits`). Also generate the read-only anchored Layer-04 input fixture (`tests/phase2_layer_inputs.npz`, frozen `tests/golden_ref/` untouched) for Step 4b Attention-first bring-up.
 
@@ -151,7 +151,7 @@
 ### [2026-12-19T07:13:57-05:00] Step 5b — Full 20-Prompt Gate 2 Run (COMPLETE — GATE 2 FAIL, LINE STOPPED)
 - **Command:** `.venv/bin/python tests/run_gate2.py` (binary `build/cascade_engine`, BF16 safetensors end-to-end, `sm_86`, `max_seq_len=10240`, `max_chunk=512`; wall time `1896.3s` = `31m 36s`).
 - **GPU window verified clean before and after:**
-  - Start: `RTX 3070, 8192 MiB, 247 MiB used, 7608 MiB free, 0% util` (`kwin_wayland` 38 MiB only; `mabel-voice` and `ComfyUI` stopped).
+  - Start: `RTX 3070, 8192 MiB, 247 MiB used, 7608 MiB free, 0% util` (`kwin_wayland` 38 MiB only; the host's other GPU workloads stopped).
   - End: `RTX 3070, 8192 MiB, 211 MiB used, 7644 MiB free, 0% util` (`kwin_wayland` 36 MiB only).
   - Engine VRAM footprint (`max_seq_len=10240`): core `4,219.0 MiB` + state `108.2 MiB` + workspace `106.9 MiB`, `2,853.4 MiB` free out of `7,853.6 MiB` (`0` OOMs, `0` crashes, `20/20` prompts completed, `15/20` stopped on `EOS=11`, `0/20` on `EOS=2`, `5/20` hit `max_new_tokens` — identical stop distribution to Phase 0 reference).
 - **Artifacts:** `tests/phase2_gate2_results.json`, `docs/phase2_gate2.md`.
@@ -178,7 +178,7 @@
 ### [2026-12-19T08:26:05-05:00] Step 5c — Gate 2 Diagnostic Experiments 1–3 (COMPLETE — EVIDENCE ONLY, LINE STILL STOPPED)
 - **Scope:** Diagnosis only per Mabel's review order. Zero kernel/math edits, zero criterion changes, zero re-scoring, zero optimization work. Gate 2 status remains **FAIL** pending Mabel + Carbon review and Attila's ruling.
 - **Artifacts:** `docs/phase2_gate2_diagnostics.md`, `tests/phase2_gate2_diagnostics.json`, `tools/pt_cuda_runner.py` (with `0.0` bit-exact synthetic CUDA self-test vs upstream `NemotronHForCausalLM.from_pretrained(...).cuda()`), `tools/diag_exp3_mamba_raw01.py`, `tools/run_phase2_diagnostics.py`, read-only `--eval-teacher-forced` CLI in `src/main.cpp`.
-- **GPU window verified clean throughout:** `RTX 3070`, `211 MiB` used / `7,643–7,644 MiB` free, `0%` util (`kwin_wayland` 36 MiB only; `mabel-voice` and `ComfyUI` stopped).
+- **GPU window verified clean throughout:** `RTX 3070`, `211 MiB` used / `7,643–7,644 MiB` free, `0%` util (`kwin_wayland` 36 MiB only; the host's other GPU workloads stopped).
 - **Experiment 1 — Official PyTorch CUDA Control (`transformers==5.27.1`, BF16, `sdpa` on RTX 3070, scored identically vs Phase 0 CPU BF16 oracle):**
   - **8 × 512-tok flagship LCP % (`3,244` ref tok):** Our engine **`35.05%`** (`1,137/3,244`, pos `36.16%`) vs Official `PT-CUDA default (rpr=True)` **`30.73%`** (`997/3,244`, pos `32.33%`) vs Official `PT-CUDA rpr=off (rpr=False)` **`35.70%`** (`1,158/3,244`, pos `37.30%`).
   - **18-prompt Corpus PPL delta % (ref `35.0252`):** Our engine **`0.1282%`** (`35.0701`) vs `PT-CUDA rpr=True` **`1.3904%`** (`35.5121`) vs `PT-CUDA rpr=False` **`0.0287%`** (`35.0352`).
@@ -197,7 +197,7 @@
 ### [2026-12-19T10:27:24-05:00] Step 5d — Carbon Condition Direct Layer-by-Layer Traces & 4,165-Step Verification (COMPLETE — EVIDENCE ONLY, LINE STILL STOPPED)
 - **Scope:** Executed Carbon's exact CONDITIONAL trace specification (`docs/PHASE2_GATE2_CARBON_REVIEW.md` and `docs/PHASE2_GATE2_RULING_PACKET.md`, committed in standalone docs commit `35a29a8`). Zero kernel/math edits, zero criterion changes, zero `docs/TEST_PLAN.md` edits, zero optimization work. Gate 2 remains **FAIL** as scored pending Attila's ruling.
 - **Artifacts:** `docs/phase2_gate2_traces.md`, `tests/phase2_gate2_traces.json`, `tools/run_carbon_traces.py`, `tools/build_traces_report.py`, plus read-only `--trace-steps` and optional `ref_all_steps_top5_ids` capture in `src/main.cpp`.
-- **GPU window verified clean throughout:** `RTX 3070`, `211 MiB` used / `7,644 MiB` free, `0%` util (`kwin_wayland` 36 MiB only; `mabel-voice` and `ComfyUI` stopped).
+- **GPU window verified clean throughout:** `RTX 3070`, `211 MiB` used / `7,644 MiB` free, `0%` util (`kwin_wayland` 36 MiB only; the host's other GPU workloads stopped).
 - **Direct `L = 0..51` traces (`Our Engine` directly vs `PT-CUDA rpr=off`, NOT via CPU oracle):**
   - **`chat_01_instruct_short` (TF steps `0..34`):** First flip at `step=0, tok=22, L=10` (`our_gap |c6-c7| = 0.001346 < 2e-3`, `pre_rel = 4.03e-3`). Across all 35 steps, Mamba SSM states stay bounded (`ssm_L0 = 4.91e-4..7.07e-4`, `ssm_max = 3.05e-2..5.46e-2`, `3.94e-2` at step 34). At step 34 (`1307` vs `1059`): smooth `L00..L12` (`2.50e-3..1.49e-2`, `0` flips in `L01..L10`); `L13` flips at `pt_gap = 0.000288` / `our_gap = 0.001446` (`pre_rel = 1.49e-2 -> 3.15e-2`), cascading through 11 MoE layers (`L51 = 9.96e-2`, `top5_cos = 0.999841`).
   - **`code_04_think_algo` (prefill `T = 50`):** Smooth `L00..L02` (`6.82e-4 -> 2.14e-3`, `ssm_L0 = 4.06e-4`); first flip at `L03, tok=10` (`pt_gap = 0.000453`, `our_gap = 0.000155`, `pre_rel = 2.74e-3 -> 3.97e-2`). **One single token (`tok=42`) accounts for `+3.1557 / 49 = +0.06440 nats/tok` (`93.3%`)** of the entire `+0.069059 nats/tok` (`+6.805%`) PPL jump, initiated by a razor-thin `L13` flip (`pt_gap = 0.00015`, `our_gap = 0.00074`, 15 cascading flips on `tok=42`); the other 48 tokens sum to `+0.00466 nats/tok` (`+0.47%` PPL).

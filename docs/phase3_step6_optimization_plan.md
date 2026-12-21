@@ -227,7 +227,7 @@ Code audit of `src/engine.cpp`, `src/expert_cache.cpp`, and `src/cpu_iq4_worker.
 
 ## 2. Ranked Implementation Order & Isolated Measurement Checkpoints
 
-Each slice is committed and measured in a declared clean GPU window (`mabel-voice` and `ComfyUI` stopped) **before** stacking the next slice.
+Each slice is committed and measured in a declared clean GPU window (the host's other GPU workloads stopped) **before** stacking the next slice.
 
 | Order | Slice | Why Ranked Here | Isolated Verification & Pass Checkpoint (Before Next Slice) |
 |---:|---|---|---|
@@ -290,7 +290,7 @@ Because Layer $l+1$ depends mathematically on `d_x_out` of MoE Layer $l$ (and Mo
 After Steps 6a–6c land and pass their per-lever checkpoints, execute the formal Gate 3 qualification in a **single declared clean GPU window** and write all raw evidence to `bench/phase3_gate3_results.json`, `tests/phase3_gate3_correctness.json`, and `docs/phase3_gate3_report.md`.
 
 ### 4.1 Pre-Flight Window & Integrity Verification
-1. **Clean GPU Window Check:** Stop `mabel-voice` and `ComfyUI`. Query and log `nvidia-smi --query-gpu=name,memory.total,memory.used,memory.free,utilization.gpu,temperature.gpu,power.draw,clocks.sm,clocks.mem --format=csv` and `--query-compute-apps=pid,process_name,used_memory --format=csv` before *and* after every step (`vram_used < 400 MiB`, `gpu_util == 0%`, only `kwin_wayland` `< 80 MiB` permitted).
+1. **Clean GPU Window Check:** Stop the host's other GPU workloads. Query and log `nvidia-smi --query-gpu=name,memory.total,memory.used,memory.free,utilization.gpu,temperature.gpu,power.draw,clocks.sm,clocks.mem --format=csv` and `--query-compute-apps=pid,process_name,used_memory --format=csv` before *and* after every step (`vram_used < 400 MiB`, `gpu_util == 0%`, only `kwin_wayland` `< 80 MiB` permitted).
 2. **Artifact Checksums:**
    - `./build/cascade_pack --verify models/cascade3_iq4nl_qcore.c3k` -> must pass `6,243 / 6,243` SHA-256 checks.
    - Verify all 20 frozen baseline files in `tests/bf16_baseline/manifest.json` match their recorded SHA-256s.

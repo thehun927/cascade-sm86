@@ -13,7 +13,7 @@
 **Date:** 2026-12-19
 **Target hardware (only):** KING — CachyOS, RTX 3070 (Ampere sm_86, 8 GB VRAM), Ryzen 7 7800X3D, 61 GiB RAM, PCIe Gen 4 x16, NVMe.
 **Target model (only):** nvidia/Nemotron-Labs-Cascade-3-30B-A3B (released 2026-12-18, OpenMDW-1.1)
-**Non-goals:** No other models, no other GPUs, no batching/multi-user serving, no public exposure. Batch = 1, serialized — same posture as ProjectTilde.
+**Non-goals:** No other models, no other GPUs, no batching/multi-user serving, no public exposure. Batch = 1, serialized.
 
 ---
 
@@ -53,10 +53,10 @@ Estimates below are arithmetic from the config, to be replaced by measured value
 | Attention KV cache | 6 layers × 2 KV heads × 128 dim = 6 KB/token at BF16, 3 KB/token at INT8 | VRAM | 32k ctx ≈ 96 MB (INT8); 128k ≈ 384 MB; 1M ≈ 3 GB (INT8) — 1M is a stretch goal, not the default |
 | Expert hot cache | 1.0–1.5 GB | VRAM | Cache most-routed experts; sized by what's left |
 | Activations / workspace / CUDA context | ~0.7 GB | VRAM | Fixed buffers, no per-token allocation |
-| **VRAM total** | **≈ 6.2–7.0 GB of 8 GB** | | Leaves desktop headroom; tests run with mabel-voice stopped (GPU contention rule) |
+| **VRAM total** | **≈ 6.2–7.0 GB of 8 GB** | | Leaves desktop headroom; tests run with other GPU workloads stopped (GPU contention rule) |
 | **RAM total** | ~16 GB experts + core staging, well inside 61 GiB | | NVMe holds the container; RAM is the working set (NInfer rule: NVMe only, serialized) |
 
-**Context targets (amended 2026-12-19, Attila's directive — 128k+ is a first-class requirement, not a stretch):** default **128k**, supported 256k, stretch 1M (INT8 KV + vision-free text only). Gate 0 already verified VRAM closure at 128k (6.246 GiB, only ~35 MB above the 32k figure — the hybrid topology makes long context nearly free until KV dominates). For the 1M tier, evaluate asymmetric k8v4-style KV (K INT8 / V INT4, per Basalt-Ada) which cuts KV to ~2.3 KB/token. Marketing context is not a gate; measured context is.
+**Context targets (amended 2026-12-19, Attila's directive — 128k+ is a first-class requirement, not a stretch):** default **128k**, supported 256k, stretch 1M (INT8 KV + vision-free text only). Gate 0 already verified VRAM closure at 128k (6.246 GiB, only ~35 MB above the 32k figure — the hybrid topology makes long context nearly free until KV dominates). For the 1M tier, evaluate asymmetric k8v4-style KV (K INT8 / V INT4) which cuts KV to ~2.3 KB/token. Marketing context is not a gate; measured context is.
 
 ## 4. Engine spec (v1)
 
@@ -69,7 +69,7 @@ Estimates below are arithmetic from the config, to be replaced by measured value
   4. Attention: fused GQA decode for 2 KV heads; prefill via cuBLAS + flash-style tiling sized for sm_86 shared memory.
   5. IQ4 dequant GEMV for expert matmuls (decode is bandwidth-bound; this kernel *is* the decode speed).
   6. Runtime: single-slot, greedy + temperature/top-p sampling, CUDA graphs for the decode step, no per-token host allocation.
-- **Server shape (v1.1, after correctness):** OpenAI-compatible HTTP on a test port (18081, never 8081), loopback only. ProjectTilde `/slots` dialect compatibility is a later, separate decision — not in this plan's critical path.
+- **Server shape (v1.1, after correctness):** OpenAI-compatible HTTP on a test port (18081, never 8081), loopback only. `/slots` dialect compatibility is a later, separate decision — not in this plan's critical path.
 
 ## 5. Phases, tests, and gates
 
@@ -120,7 +120,7 @@ Each phase ends at a gate. A failed gate stops the plan; it does not get argued 
 2. **No speculative head.** Config shows no MTP block. Decode speed must come from bandwidth engineering (expert streaming, dequant GEMV), not drafting. An n-gram/self-draft trick is explicitly out of v1 scope.
 3. **Prefill will be the weak side.** Chunked Mamba scan + MoE prefill over PCIe-streamed experts; expect prefill well below NInfer-Qwen's ~2.5k tok/s. Gate 3 measures decode; prefill is reported, not gated, in v1.
 4. **Converter drift.** Cascade-3's deltas from Nano (EOS 11, scaling 2.5, 1M positions) are exactly the kind of thing a converter silently gets wrong. Phase 1 includes a deliberate diff of converted metadata against config.json.
-5. **GPU contention.** KING's card is shared with mabel-voice and ComfyUI. All benchmark phases run in a declared window with voice stopped, like ProjectTilde windows — results from a contended card are not results.
+5. **GPU contention.** KING's card is shared with other local workloads. All benchmark phases run in a declared window with those workloads stopped — results from a contended card are not results.
 
 ## 7. What Attila decides, and when
 

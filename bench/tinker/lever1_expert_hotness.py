@@ -196,7 +196,7 @@ def simulate_128k_variants(route: np.ndarray, pf_128k: np.ndarray) -> dict:
             "optimistic_no_replacement_tps": opt_res["est_tps"],
         }
 
-    # Variant 1c: Mixed precision by hotness (Basalt STQ-Trellis pattern)
+    # Variant 1c: Mixed precision by hotness
     # 652 VRAM hot slots stay IQ4_NL (3,490 MiB); cold RAM experts quantized to IQ3_S / IQ3_XXS / IQ2_S / IQ2_XS.
     # Also model ALL-experts quantized (where VRAM holds MORE slots too!) for comparison.
     mixed = {}

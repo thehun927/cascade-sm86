@@ -4,7 +4,7 @@
 **Branch:** `tinker-sandbox` (building on Slice A `f2bb0f7`; audit `e80cbe9`, plan `1cd8c3a`, implementation commits `39933bf`, `c291ccf`, `0431493`, `7114bfa`, `36a3ac5`)  
 **Container:** `models/cascade3_iq4nl_qcore_mambaq8.c3k` (`iq4nl_q8lm_mambaq8_dtbf16`, `f16` KV default — shipped `.c3k` files untouched)  
 **Hardware:** KING — NVIDIA GeForce RTX 3070 (`sm_86`, 8 GiB GDDR6, 46 SMs), AMD Ryzen 7 7800X3D, 61 GiB DDR5, PCIe Gen 4 x16 (`DMA-FQ` IOMMU), NVMe, CUDA 13.5 (`/opt/cuda`).  
-**GPU Window:** Clean (`367 MiB / 8,192 MiB` idle, `0%` GPU util, `kwin_wayland` `101 MiB`, `cascade-serve` down, `mabel-voice` `0 MiB`).
+**GPU Window:** Clean (`367 MiB / 8,192 MiB` idle, `0%` GPU util, `kwin_wayland` `101 MiB`, `cascade-serve` down, other GPU workloads `0 MiB`).
 
 Every numerical claim below is explicitly labeled `[measured]`, `[derived]`, or `[estimated]`. All correctness checks compare directly against frozen `tests/bf16_baseline/` (Camouflage Rule).
 
@@ -151,5 +151,5 @@ Exact command family (`--gen 256`, default `bg=1`, `cpu_share=1.0`, `t=8`, `grap
 
 - `f16` KV decode kernel (`gqa_flash_decode_bf16`) and KV layout `[kv_h, max_seq_len, 128]`: **untouched** (`attn` decode profile `0.441 / 0.868 / 2.322 / 4.262 ms` at `4k/32k/128k/256k` vs Slice A `0.442 / 0.873 / 2.272 / 4.260 ms`).
 - FP32 SSM/conv states & BF16 `dt[64]` slice: **untouched** (`dt_ex = 64/64`, `M2a global_max_abs = 5,805.44`).
-- Shipped `.c3k` containers, `phase3-king-engine`, `build/cascade_engine`, and the read-only sibling `cascade-mabel-3070` checkout: **untouched**.
+- Shipped `.c3k` containers, `phase3-king-engine`, `build/cascade_engine`, and the read-only sibling NInfer fork checkout: **untouched**.
 - Local commits only on `tinker-sandbox`; no pushes, no downloads, no spend.

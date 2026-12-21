@@ -258,7 +258,7 @@ def main() -> int:
         "**Hardware (KING):** RTX 3070 (`sm_86`, 8 GiB VRAM, `~370 GB/s` sustained GDDR6), Ryzen 7 7800X3D (8c/16t AVX-512, 96 MiB L3, `~61.3 GB/s` cold single-CCD FCLK/DDR5), 61 GiB RAM, PCIe Gen 4 x16, NVMe",
         "**Container:** `models/cascade3_iq4nl_qcore.c3k` (`shared_experts=IQ4_NL_SOA32`, `attention=IQ4_NL_SOA32` un-permuted Q/K, `lm_head=Q8_0_SOA32`, `Mamba-2=BF16` Rule 3, `KV=BF16/f16`, `routed_experts=IQ4_NL_SOA32`; BF16-core v1 intact alongside)",
         "**Final Engine Configuration (`bg=0`, Attila-approved `2026-12-19`):** FlashDecoding 69-split 3-stage `cp.async.cg` + Tensor-Core `mma.m16n8k16` (`kernels/attention.cu`), zero-`I2F` in-register `PRMT` `IQ4_NL` GEMV + fused QKV (`kernels/iq4_nl.cu`), Continuous Exponential LRFU (`gamma=0.96/tok`, zero-lockout `0.0f` sync margin), Tail-2048 normalized prefill seeding, `M<=2->g=0 / M>=3->g=1` miss split, prefill-only FP32 scratch tail aliasing, dual copy streams, CUDA graphs, `max_bg_promos_per_tok=0` default (async promotion machinery retained behind `--max-bg-promos N`).",
-        "**GPU Window:** `mabel-voice` and `ComfyUI` stopped throughout (`0%` idle GPU util, `kwin_wayland` `69 MiB` only; desktop baseline VRAM was `433 MiB` during the formal Gate 3 matrix/soak vs `344 MiB` during the earlier Step 6c sweep, reported transparently below).",
+        "**GPU Window:** the host's other GPU workloads stopped throughout (`0%` idle GPU util, `kwin_wayland` `69 MiB` only; desktop baseline VRAM was `433 MiB` during the formal Gate 3 matrix/soak vs `344 MiB` during the earlier Step 6c sweep, reported transparently below).",
         "",
         "---",
         "",

@@ -28,7 +28,7 @@ Replaying a bit-exact replica of the uncommitted 6c `ExpertCache` + `CascadeEngi
 
 ### 1.1 Measured Baseline Comparison (`ce794e4` Step 6b vs. Uncommitted Step 6c)
 
-All measurements below were recorded on KING in a declared benchmark window (`mabel-voice` and ComfyUI stopped, `255` greedy decode steps after full prompt prefill):
+All measurements below were recorded on KING in a declared benchmark window (the host's other GPU workloads stopped, `255` greedy decode steps after full prompt prefill):
 
 | Run / Configuration | Cache Slots | Hit Rate | `gpu_misses` (`/tok`) | `cpu_misses` (`/tok`) | Evictions (`/tok`) | `bg_promo` (`/tok`) | PCIe MB/tok | Decode `tok/s` (`ms/tok`) |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|
@@ -411,7 +411,7 @@ Grounded in `ce794e4` measured non-MoE floors (`6.74 ms` @ `4k`, `7.18 ms` @ `32
 
 ### 3.3 Mandatory Re-Implementation Checkpoint Criteria (Before Gate 3 Protocol Proceeds)
 
-All benchmark runs must execute in a declared window (`mabel-voice` and ComfyUI stopped, logged via `nvidia-smi`). The redesigned Step 6c implementation **must pass all 6 criteria below** before committing Step 6c and starting the Gate 3 run-sheet (`docs/phase3_step6_optimization_plan.md` §6):
+All benchmark runs must execute in a declared window (the host's other GPU workloads stopped, logged via `nvidia-smi`). The redesigned Step 6c implementation **must pass all 6 criteria below** before committing Step 6c and starting the Gate 3 run-sheet (`docs/phase3_step6_optimization_plan.md` §6):
 
 1. **CUDA Stream/Fence Race Verification (`0` errors):**
    `compute-sanitizer --tool synccheck ./build/cascade_engine --bench models/cascade3-iq4nl-core.c3k bench/prompts/4k.bin --ctx 4096 --gen 32` reports **`0` errors** across both post-`wait()` inter-MoE drips and end-of-token 4-slot LM-head bursts (and exercises `T > 1` aliased FP32 scratch → seeding → `T == 1` decode).

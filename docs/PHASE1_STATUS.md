@@ -13,7 +13,7 @@
 - Committed pending docs housekeeping on `master` as `cea0a04` (`README.md`, `docs/STEERING_BRIEF.md`, `docs/TEST_PLAN.md`, `docs/COMBINE_PLAN_MATT.md`, `LICENSE`).
 - Created and checked out branch `phase1-llamacpp-baseline`.
 - Added `tools/llama.cpp/` to `.gitignore`.
-- **GPU window check (`nvidia-smi`):** RTX 3070 (`8192 MiB` total, `445 MiB` used, **`7409 MiB` free**); only `kwin_wayland` (`70 MiB`) present. `mabel-voice` and `ComfyUI` are **not running** (clean benchmark window).
+- **GPU window check (`nvidia-smi`):** RTX 3070 (`8192 MiB` total, `445 MiB` used, **`7409 MiB` free**); only `kwin_wayland` (`70 MiB`) present. the host's other GPU workloads are **not running** (clean benchmark window).
 
 ### [2026-12-19T04:41:00-05:00] Step 2 — Build llama.cpp CUDA sm_86 (COMPLETE)
 - Built `llama-cli`, `llama-completion`, `llama-bench`, `llama-quantize` (389/389 targets) with `CMAKE_BUILD_TYPE=Release`, `GGML_CUDA=ON`, `CMAKE_CUDA_ARCHITECTURES=86`, CUDA `13.5.79`, `g++ 16.2.1`.
@@ -27,7 +27,7 @@
 - **Deliberate metadata diff (`tools/audit_gguf_metadata.py` -> `docs/phase1_conversion.md`, `docs/phase1_conversion.json`):**
   - **PASS — 0 critical mismatches** across all 33 checked fields on both BF16 and IQ4_NL-ssmBF16 GGUFs.
   - Verified Cascade-3 deltas exact: `general.architecture=nemotron_h_moe`, `block_count=52`, `context_length=1048576`, `expert_weights_scale=2.5`, `expert_weights_norm=True`, `expert_count=128`, `expert_used_count=6`, `eos_token_id=11`, 52-layer pattern exact, `chat_template` byte-exact.
-  - **3 informational diffs documented (non-fatal, important for consumers & `cascade-mabel-3070`):**
+  - **3 informational diffs documented (non-fatal, important for consumers & the sibling NInfer fork checkout):**
     1. `tokenizer.ggml.add_bos_token = True` (converter followed `tokenizer.json` `TemplateProcessing` post-processor instead of `tokenizer_config.json`'s `False` — chat callers must avoid prepending BOS before `<|im_start|>`).
     2. `tokenizer.ggml.padding_token_id = 11` (converter followed `special_tokens_map.json` `<|im_end|>` vs `config.json`'s `0`).
     3. `nemotron_h_moe.rope.dimension_count = 84` (written by `GraniteHybridModel` base class, confirmed ignored in `src/models/nemotron-h.cpp:278-291` — true NoPE attention).
@@ -47,7 +47,7 @@
 - **Next action:** Step 5 — verify clean GPU window (`nvidia-smi`), run offload sweep (`-ncmoe`, `-ctk/-ctv`, plus `--moe-cache-mib` / `--moe-cache-fit`) and measure decode tok/s, prefill tok/s, VRAM, and RAM at `4k / 32k / 128k (headline) / 256k` into `docs/phase1_baseline.md`.
 
 ### [2026-12-19T05:33:00-05:00] Step 5 — Stock llama.cpp Offload Sweep & Context Scaling Benchmarks (COMPLETE — GATE 1 PASS)
-- **GPU window verified clean before and after:** RTX 3070 `443 MiB` used / `7,411 MiB` free (`kwin_wayland` `69 MiB` only; `mabel-voice` and `ComfyUI` stopped throughout).
+- **GPU window verified clean before and after:** RTX 3070 `443 MiB` used / `7,411 MiB` free (`kwin_wayland` `69 MiB` only; the host's other GPU workloads stopped throughout).
 - **Model benchmarked:** `models/gguf/Nemotron-Labs-Cascade-3-30B-A3B-IQ4_NL-ssmBF16.gguf` (`18.161 GiB`, `4.9382 bpw`, Mamba BF16/F32, 32-wide `IQ4_NL` routed experts).
 - **Two major stock `llama.cpp` (`b1c0806`) baseline findings recorded in `docs/phase1_baseline.md` & `bench/phase1_baseline.json`:**
   1. Stock `llama.cpp`'s in-graph CUDA MoE VRAM cache + concurrent CPU miss sharing (`--moe-cache-fit` / `--moe-cache-mib` + `--moe-cache-cpu-share 0.85` + `-lm none` pinned host experts) outperforms classic `-ncmoe` static layer offload by **+1.6–2.0×** on decode and **+2.3–3.0×** on prefill.
@@ -67,7 +67,7 @@
 - **Gate 1 Verdict:** **PASS (Case (a))** — stock `llama.cpp` (`b1c0806`) converts and executes Cascade-3 cleanly with 0 critical metadata mismatches, exact greedy parity on code/tool-call/2.5k-needle golden checks, and **`59.2–63.2 tok/s` decode / `1,536 tok/s` prefill at 128k filled context** (`52.2 tok/s` at 256k).
 - **Artifacts delivered:**
   - `models/gguf/Nemotron-Labs-Cascade-3-30B-A3B-BF16.gguf` (gitignored, `58.842 GiB`)
-  - `models/gguf/Nemotron-Labs-Cascade-3-30B-A3B-IQ4_NL-ssmBF16.gguf` (gitignored, `18.161 GiB`, Mamba BF16/F32, 32-wide `IQ4_NL` experts — also ready for `cascade-mabel-3070`)
+  - `models/gguf/Nemotron-Labs-Cascade-3-30B-A3B-IQ4_NL-ssmBF16.gguf` (gitignored, `18.161 GiB`, Mamba BF16/F32, 32-wide `IQ4_NL` experts — also ready for the sibling NInfer fork checkout)
   - `tools/audit_gguf_metadata.py` -> `docs/phase1_conversion.md`, `docs/phase1_conversion.json`
   - `tools/check_gguf_golden.py` -> `docs/phase1_spotcheck.json`
   - `bench/run_phase1_baseline.py` -> `bench/phase1_baseline.json`, `docs/phase1_baseline.md`

@@ -21,6 +21,6 @@
 
 ## Notes carried forward (not blockers)
 
-- **Fork-spike flag:** the GGUF Q/K permutation also rides the IQ4_NL GGUF. When the cascade-mabel-3070 spike uses the GGUF converter route, check whether the target loader expects llama.cpp's permuted layout or the HF layout before comparing tensors.
+- **Fork-spike flag:** the GGUF Q/K permutation also rides the IQ4_NL GGUF. When the sibling NInfer fork spike uses the GGUF converter route, check whether the target loader expects llama.cpp's permuted layout or the HF layout before comparing tensors.
 - **MoE accumulation dtype:** §4.5 shows HF's BF16 index_add_ accumulation is bit-exact on prefill layer_06 while FP32 accumulation sits at cos 0.999968. Either passes Gate 2 tolerances; pick deliberately, document the choice in PHASE2_STATUS.md, and stay consistent between prefill and decode.
 - The decode1 ssm_state residual (rel_l2 0.0018) attributed to HF BF16 dt/dBx rounding is plausible and bounded; if Mamba bring-up shows a larger divergence, that attribution is the first hypothesis to re-test, not the last.

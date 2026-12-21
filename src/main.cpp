@@ -1640,13 +1640,12 @@ int run_bench(int argc, char** argv) {
         else if (std::strcmp(argv[i], "--no-seed-cache") == 0) { eopts.auto_seed_cache = false; eopts.track_prefill_counts = false; }
         else if (std::strcmp(argv[i], "--no-dynamic-split") == 0) eopts.dynamic_miss_partition = false;
         else if (std::strcmp(argv[i], "--max-bg-promos") == 0 && i + 1 < argc) eopts.max_bg_promos_per_tok = std::atoi(argv[++i]);
-        else if (std::strcmp(argv[i], "--k4-midlate") == 0) eopts.k4_mask = cascade::kK4MidLateMask;
         else if (std::strcmp(argv[i], "--profile") == 0) eopts.enable_profile_timing = true;
         else if (std::strcmp(argv[i], "--out") == 0 && i + 1 < argc) out_json_path = argv[++i];
         else if (std::strcmp(argv[i], "--tinker-mamba-q8") == 0) tinker_mamba_q8 = true;
         else if (std::strcmp(argv[i], "--tinker-cpu-shadow-bits") == 0 && i + 1 < argc) tinker_cpu_shadow_bits = std::atoi(argv[++i]);
-        else if (std::strcmp(argv[i], "--k4-midlate") == 0) eopts.k4_mask = cascade::kK4MidLateMask;
-        else if (std::strcmp(argv[i], "--tinker-k4-mask") == 0 && i + 1 < argc) eopts.k4_mask = static_cast<uint32_t>(std::strtoul(argv[++i], nullptr, 0));
+        else if (std::strcmp(argv[i], "--tinker-k4-mask") == 0 && i + 1 < argc) eopts.tinker_k4_mask = static_cast<uint32_t>(std::strtoul(argv[++i], nullptr, 0));
+        else if (std::strcmp(argv[i], "--tinker-k4-renorm") == 0) eopts.tinker_k4_renorm = true;
         else if (std::strcmp(argv[i], "--tinker-dynamic-tau") == 0 && i + 1 < argc) eopts.tinker_dynamic_tau = std::strtof(argv[++i], nullptr);
     }
     const bool seed_cache = eopts.auto_seed_cache;
@@ -1758,8 +1757,6 @@ int run_bench(int argc, char** argv) {
         ofs << "  \"dynamic_miss_partition\": " << (eopts.dynamic_miss_partition ? "true" : "false") << ",\n";
         ofs << "  \"cpu_threads\": " << eopts.cpu_threads << ",\n";
         ofs << "  \"use_cuda_graphs\": " << (eopts.use_cuda_graphs ? "true" : "false") << ",\n";
-        ofs << "  \"k4_midlate\": " << (eopts.k4_mask == cascade::kK4MidLateMask ? "true" : "false") << ",\n";
-        ofs << "  \"k4_mask\": " << eopts.k4_mask << ",\n";
         ofs << "  \"pin_emb\": " << (pin_emb ? "true" : "false") << ",\n";
         ofs << "  \"seed_cache\": " << (seed_cache ? "true" : "false") << ",\n";
         ofs << "  \"seeded_slots\": " << seeded_slots << ",\n";
@@ -2324,7 +2321,6 @@ int run_soak(int argc, char** argv) {
         else if (std::strcmp(argv[i], "--chunk") == 0 && i + 1 < argc) max_chunk = std::atoi(argv[++i]);
         else if (std::strcmp(argv[i], "--duration-sec") == 0 && i + 1 < argc) duration_sec = std::strtod(argv[++i], nullptr);
         else if (std::strcmp(argv[i], "--max-bg-promos") == 0 && i + 1 < argc) eopts.max_bg_promos_per_tok = std::atoi(argv[++i]);
-        else if (std::strcmp(argv[i], "--k4-midlate") == 0) eopts.k4_mask = cascade::kK4MidLateMask;
         else if (std::strcmp(argv[i], "--out") == 0 && i + 1 < argc) out_json_path = argv[++i];
     }
 
@@ -3975,8 +3971,8 @@ int main(int argc, char** argv) {
                 else if (std::strcmp(argv[i], "--pin-emb") == 0) pin_emb = true;
                 else if (std::strcmp(argv[i], "--tinker-mamba-q8") == 0) tinker_mamba_q8 = true;
                 else if (std::strcmp(argv[i], "--tinker-cpu-shadow-bits") == 0 && i + 1 < argc) tinker_cpu_shadow_bits = std::atoi(argv[++i]);
-                else if (std::strcmp(argv[i], "--k4-midlate") == 0) eopts.k4_mask = cascade::kK4MidLateMask;
-                else if (std::strcmp(argv[i], "--tinker-k4-mask") == 0 && i + 1 < argc) eopts.k4_mask = static_cast<uint32_t>(std::strtoul(argv[++i], nullptr, 0));
+                else if (std::strcmp(argv[i], "--tinker-k4-mask") == 0 && i + 1 < argc) eopts.tinker_k4_mask = static_cast<uint32_t>(std::strtoul(argv[++i], nullptr, 0));
+                else if (std::strcmp(argv[i], "--tinker-k4-renorm") == 0) eopts.tinker_k4_renorm = true;
                 else if (std::strcmp(argv[i], "--tinker-dynamic-tau") == 0 && i + 1 < argc) eopts.tinker_dynamic_tau = std::strtof(argv[++i], nullptr);
                 else if (std::strcmp(argv[i], "--tinker-dump-routing") == 0 && i + 1 < argc) tinker_dump_dir = argv[++i];
             }

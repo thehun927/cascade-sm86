@@ -67,3 +67,12 @@ Inspecting the archived tinker probe JSONs proves this failure is **intrinsic to
 4. **Accept opt-in `--k4-midlate` as-is with explicit owner/Mabel waiver on the Step-0 cosine bars** (since 4,165-step TF match `95.05%`, 4,165-step top-5 cos `0.999129 / 0.994149`, and PPL `+0.8039%` all pass, and default K=6 is bit-identical) and proceed to Slice B benchmarks + D → E → F.
 
 Standing by for Mabel's ruling before any further edits or Slice D work.
+
+---
+
+## 5. Escalation Ruling Addendum (2026-12-21 ~06:47 EST — Mabel, with Carbon Review)
+
+- **Review artifact:** [docs/tinker_sliceB_carbon_review.md](tinker_sliceB_carbon_review.md) — Carbon concurred on root cause and traced the Step-0 failure directly to a first-token control flip on `chat_05_tool_call` (`<tool_call>` id `14` → `\n` id `1010`, inverting a `+1.291` Slice C logit margin to `-0.177`), confirming `--k4-midlate` also fails Gate 2's amended `C2′′` (`step0_top5_cos_min = 0.996768 < 0.9990`, 7/20 prompts `< 0.9990`).
+- **Ruling (Option 1 — PARK SLICE B):** Engine code hunks from `3b90ef9` (`src/engine.h`, `src/engine.cpp`, `kernels/moe.cu`, `src/main.cpp`, `src/server_worker.cpp`, `tools/cascade_server.py`) are reverted back to `bba6eac` Slice C parity on `tinker-bdef`. All failure artifacts (`docs/tinker_sliceB_k4.md`, `docs/tinker_sliceB_carbon_review.md`, `bench/tinker/sliceB_correctness.json`, `bench/tinker/run_sliceB_val.py`) are preserved in git. No Slice B benchmarks run; Options 2 and 3 are not authorized tonight; Option 4 (Step-0 waiver) belongs solely to Attila (with both Carbon and Mabel recommending against it) and is deferred to the morning report.
+- **Re-sequenced overnight queue:** **`E → F → D`** (with mandatory quality pre-checks on F and D per Carbon's review).
+

@@ -144,3 +144,50 @@ curl -s http://127.0.0.1:8091/v1/chat/completions \
 ```bash
 .venv/bin/python3 tests/test_server_losslessness.py
 ```
+
+---
+
+## 6. Addendum — Server Guardrails (`tinker-server-guardrails`, 2026-12-21)
+
+Added six production guardrails after live DSH stress runs surfaced two operational failure modes (a ~5-sentence verbatim repetition attractor under reasoning with an uncapped token budget, and client-aborted subagent fan-out continuing to run server-side after UI stop). No wall-clock timeouts or auto-kill timers were added — cancellation is strictly content-based (`repeat_breaker`) or client-driven (TCP disconnect).
+
+### Guardrails Summary
+1. **Live `/health` progress visibility:** When idle, `GET /health` omits `current`. When busy, `GET /health` includes:
+   ```json
+   "current": {
+     "prompt_tokens": 64,
+     "completion_tokens_so_far": 4128,
+     "elapsed_s": 35.01,
+     "max_tokens": 8192
+   }
+   ```
+   Updated live on every token when streaming (`tok` events) and on step 0 + every 16 tokens when non-streaming (`progress` events from `--serve-worker`).
+2. **Sane default cap (`8192`):** If `max_tokens` / `max_completion_tokens` is omitted, `null`, or `0`, Sluice applies `--default-max-tokens` (default **`8192`**, clamped to remaining context). Explicit larger `max_tokens` values are honored unchanged. Applied caps are logged per request (`[sluice-req] ... max_tokens=<N> (default|explicit)` and `[serve-worker] ... gen=<done>/<cap>`).
+3. **No time-based auto-kill:** No wall-clock timeouts or automatic request abortion by duration.
+4. **Verbatim repetition circuit-breaker (`repeat_breaker`):** Deterministic 64-bit rolling hash (`RepeatCycleDetector`, `<0.5 us/tok`) with exact token-by-token verification inside `CascadeEngine::generate()`. Fires when the trailing `W = 64`-token window repeats verbatim `K = 3` consecutive times at any cycle period `P ∈ [1, 1024]` (with contiguous full-period equality for `P > 64`). Force-stops cleanly with OpenAI `finish_reason: "stop"` and logs `[serve-worker] repeat_breaker fired: ...` / `[sluice-req] repeat_breaker fired: ...`.
+5. **OpenAI `frequency_penalty` & `presence_penalty` (`[-2.0, 2.0]`, default `0.0`):** Applied to logits over seen completion tokens pre-softmax (stochastic) and pre-argmax at `temperature = 0` (greedy). Defaults `0.0 / 0.0` stay on the untouched CUDA-graphed `decode_step_greedy(..., nullptr)` fast path (bit-exact). **Client advisory:** DSH book-team / long-form reasoning workloads are advised to send **`frequency_penalty: 0.4`** (or `~0.4`) to suppress verbatim repetition attractors before the circuit-breaker is needed.
+6. **Client disconnect cancellation:** Non-blocking TCP disconnect polling (`POLLIN | POLLERR | POLLHUP | POLLRDHUP` + `MSG_PEEK | MSG_DONTWAIT`, `0.15 s` interval) on non-streaming requests and SSE queues, plus immediate abort on SSE `BrokenPipeError`/`ConnectionResetError`. In-flight requests send `{"cmd":"cancel","id":"..."}` to a background `stdin` reader thread in `--serve-worker`, aborting cleanly at the next decode token (`~10 ms`) and logging `cancelled_disconnected`. Queued requests whose clients have already disconnected decrement `queue_depth` immediately and are dropped on dequeue without generating (`dropped_disconnected`).
+
+### Guardrails Qualification Evidence (`[measured]`, `build_tinker/cascade_engine`, port `8095`)
+- **CPU Core & Mock HTTP Units (`0` VRAM):** `./build_tinker/cascade_engine --test-guardrails` **`5/5 PASS`** (`P=64` fires at `192`, `P=110` at `319`, `P=10` at `84`, `P=1` at `66`, `0` false fires, exact penalty logit math); `tests/test_server_guardrails_unit.py` **`11/11 PASS`**.
+- **Teacher-Forced Eval Invariance ([server_guardrails_eval_invariance.json](../bench/tinker/server_guardrails_eval_invariance.json)):** **`3,976 / 4,165` (`95.4622%`)**, **`0`** non-finite logits, TF top-5 cos **`0.99923354`** (`p01 = 0.99474228`), corpus PPL **`35.306334` (`+0.6737%`)** — bit-for-bit identical to Slice C (`0f40ea0`).
+- **Wrapper Losslessness Hard Gate ([server_guardrails_losslessness.json](../bench/tinker/server_guardrails_losslessness.json)):** **`7/7` PASS** (`892 / 892` exact greedy tokens, `0` divergences across `raw_01_micro` through `long_02_needle_8k`, `0.50 ms` `/health` under load showing `current`, concurrent queue + sampling + SSE all PASS).
+- **Live GPU Guardrails Smoke on Port `8095` ([server_guardrails_smoke.json](../bench/tinker/server_guardrails_smoke.json), `ctx=262144`):**
+  - *Synthetic greedy loop → `repeat_breaker`:* **PASS** — fired at `153` tokens (`2.45 s`, `109.07 tok/s`), `finish_reason: "stop"`, `repeat_breaker: {fired: true, period: 1, window: 64, repeats: 3}`.
+  - *Greedy penalty (`frequency_penalty=0.4, presence_penalty=0.1, temperature=0.0`):* **PASS** — diverged from loop at `100.03 tok/s`.
+  - *Uncapped request (`max_tokens` omitted) + `/health` `current`:* **PASS** — `69` live `/health` samples tracked `completion_tokens_so_far`: `32 (0.98 s)` → `4,128 (35.01 s)` → `8,144 (69.04 s)` (`max_tokens: 8192`); stopped cleanly at **`8,192`** tokens (`finish_reason: "length"`, `119.08 tok/s`); returned to idle without `current`.
+  - *Disconnect cancellation (in-flight non-streaming + queued client):* **PASS** — queued client dropped (`dropped_disconnected`, `requests_served` `3 -> 4`, never generated); killed in-flight client aborted at token `70/8192` (`cancelled_disconnected`) and freed the slot in **`0.101 s`**; follow-up chat request immediately returned `200 OK` (`"OK"`).
+
+### Post-Merge Rollout Command (for Mabel after fast-forward merge to `phase3-king-engine`)
+
+```bash
+bash tools/build_phase2.sh Release
+tmux kill-session -t cascade-serve 2>/dev/null || true
+tmux new-session -d -s cascade-serve \
+  "cd /home/user/Projects/cascade-sm86 && \
+   LD_LIBRARY_PATH=/opt/cuda/targets/x86_64-linux/lib:/opt/cuda/lib64 \
+   ./build/cascade_engine --serve models/cascade3_iq4nl_qcore_mambaq8.c3k \
+     --ctx 262144 --chunk 512 --host 127.0.0.1 --port 8091 \
+     --max-bg-promos 1 --cpu-share 1.0 --cpu-threads 8"
+```
+

@@ -1,0 +1,120 @@
+{
+  "evaluated_at": "2026-12-21T06:42:45.827491+00:00",
+  "cmd": "build_tinker/cascade_engine --serve /home/user/Projects/cascade-sm86/models/cascade3_iq4nl_qcore_mambaq8.c3k --ctx 262144 --chunk 512 --host 127.0.0.1 --port 8095 --max-bg-promos 1 --cpu-share 1.0 --cpu-threads 8",
+  "port": 8095,
+  "ctx": 262144,
+  "synthetic_loop_breaker": {
+    "pass": true,
+    "wall_s": 2.45,
+    "usage": {
+      "prompt_tokens": 162,
+      "completion_tokens": 153,
+      "total_tokens": 315
+    },
+    "timings": {
+      "prefill_s": 0.9137,
+      "seed_s": 0.138524,
+      "decode_s": 1.393601,
+      "prefill_tok_per_s": 177.301,
+      "decode_tok_per_s": 109.07
+    },
+    "finish_reason": "stop",
+    "repeat_breaker": {
+      "fired": true,
+      "period": 1,
+      "window": 64,
+      "repeats": 3
+    }
+  },
+  "greedy_penalty_test": {
+    "pass": true,
+    "frequency_penalty": 0.4,
+    "presence_penalty": 0.1,
+    "usage": {
+      "prompt_tokens": 162,
+      "completion_tokens": 128,
+      "total_tokens": 290
+    },
+    "timings": {
+      "prefill_s": 0.902692,
+      "seed_s": 0.138531,
+      "decode_s": 1.269673,
+      "prefill_tok_per_s": 179.463,
+      "decode_tok_per_s": 100.026
+    },
+    "diverged_from_loop": true
+  },
+  "uncapped_8192_and_health": {
+    "pass": true,
+    "wall_s": 70.06,
+    "usage": {
+      "prompt_tokens": 64,
+      "completion_tokens": 8192,
+      "total_tokens": 8256
+    },
+    "timings": {
+      "prefill_s": 0.432129,
+      "seed_s": 0.138514,
+      "decode_s": 68.786635,
+      "prefill_tok_per_s": 148.104,
+      "decode_tok_per_s": 119.078
+    },
+    "finish_reason": "length",
+    "health_idle_before": {
+      "status": "ok",
+      "model": "cascade-3",
+      "ctx": 262144,
+      "cache_slots": 660,
+      "max_bg_promos": 1,
+      "busy": false,
+      "queue_depth": 0,
+      "requests_served": 0
+    },
+    "health_busy_samples_count": 69,
+    "health_busy_first": {
+      "prompt_tokens": 64,
+      "completion_tokens_so_far": 32,
+      "elapsed_s": 0.98,
+      "max_tokens": 8192
+    },
+    "health_busy_mid": {
+      "prompt_tokens": 64,
+      "completion_tokens_so_far": 4128,
+      "elapsed_s": 35.01,
+      "max_tokens": 8192
+    },
+    "health_busy_last": {
+      "prompt_tokens": 64,
+      "completion_tokens_so_far": 8144,
+      "elapsed_s": 69.04,
+      "max_tokens": 8192
+    },
+    "health_idle_after": {
+      "status": "ok",
+      "model": "cascade-3",
+      "ctx": 262144,
+      "cache_slots": 660,
+      "max_bg_promos": 1,
+      "busy": false,
+      "queue_depth": 0,
+      "requests_served": 3
+    }
+  },
+  "disconnect_cancellation": {
+    "pass": true,
+    "inflight_current_before_kill": {
+      "prompt_tokens": 64,
+      "completion_tokens_so_far": 16,
+      "elapsed_s": 0.81,
+      "max_tokens": 8192
+    },
+    "queued_observed": true,
+    "slot_freed_s": 0.101,
+    "requests_served_before": 3,
+    "requests_served_after": 4,
+    "queued_never_generated": true,
+    "followup_http_code": 200,
+    "followup_content": "OK"
+  },
+  "all_pass": true
+}

@@ -1,0 +1,226 @@
+{
+  "evaluated_at": "2026-12-21T06:41:01.665957+00:00",
+  "gpu_start": {
+    "gpu": "NVIDIA GeForce RTX 3070, 8192 MiB, 367 MiB, 7473 MiB, 100 %, 63.19",
+    "compute_apps": [
+      "2720, /usr/bin/kwin_wayland, 101 MiB"
+    ]
+  },
+  "cli_cmd": "build_tinker/cascade_engine --generate /home/user/Projects/cascade-sm86/models/cascade3_iq4nl_qcore_mambaq8.c3k /home/user/Projects/cascade-sm86/tests/golden_prompts.json /tmp/opencode/server_gate_cli.json --ids raw_01_micro,chat_01_instruct_short,chat_02_think_logic,chat_03_multiturn_instruct,chat_05_tool_call,code_02_cuda_sm86,long_02_needle_8k --ctx 262144 --chunk 512 --max-bg-promos 1 --cpu-share 1.0 --cpu-threads 8",
+  "srv_cmd": "build_tinker/cascade_engine --serve /home/user/Projects/cascade-sm86/models/cascade3_iq4nl_qcore_mambaq8.c3k --ctx 262144 --chunk 512 --host 127.0.0.1 --port 8095 --max-bg-promos 1 --cpu-share 1.0 --cpu-threads 8",
+  "cli_wall_s": 17.05,
+  "ctx": 262144,
+  "chunk": 512,
+  "max_bg_promos": 1,
+  "prompts": [
+    {
+      "id": "raw_01_micro",
+      "mode": "raw",
+      "temperature_mode": "0.0",
+      "prompt_tokens": 6,
+      "prompt_ids_exact": true,
+      "cli_gen_tokens": 83,
+      "srv_gen_tokens": 83,
+      "gen_ids_exact": true,
+      "first_diff_step": -1,
+      "finish_reason": "stop",
+      "extra_ok": true,
+      "extra_note": "",
+      "cli_decode_tps": 94.71,
+      "srv_decode_tps": 94.8,
+      "srv_prefill_tps": 42.4,
+      "http_wall_s": 1.127,
+      "pass": true
+    },
+    {
+      "id": "chat_01_instruct_short",
+      "mode": "chat",
+      "temperature_mode": "absent",
+      "prompt_tokens": 40,
+      "prompt_ids_exact": true,
+      "cli_gen_tokens": 86,
+      "srv_gen_tokens": 86,
+      "gen_ids_exact": true,
+      "first_diff_step": -1,
+      "finish_reason": "stop",
+      "extra_ok": true,
+      "extra_note": "",
+      "cli_decode_tps": 98.81,
+      "srv_decode_tps": 98.56,
+      "srv_prefill_tps": 108.12,
+      "http_wall_s": 1.395,
+      "pass": true
+    },
+    {
+      "id": "chat_02_think_logic",
+      "mode": "chat",
+      "temperature_mode": "0.0",
+      "prompt_tokens": 67,
+      "prompt_ids_exact": true,
+      "cli_gen_tokens": 512,
+      "srv_gen_tokens": 512,
+      "gen_ids_exact": true,
+      "first_diff_step": -1,
+      "finish_reason": "length",
+      "extra_ok": true,
+      "extra_note": "reasoning_len=1725",
+      "cli_decode_tps": 100.83,
+      "srv_decode_tps": 100.73,
+      "srv_prefill_tps": 155.37,
+      "http_wall_s": 5.649,
+      "pass": true
+    },
+    {
+      "id": "chat_03_multiturn_instruct",
+      "mode": "chat",
+      "temperature_mode": "absent",
+      "prompt_tokens": 87,
+      "prompt_ids_exact": true,
+      "cli_gen_tokens": 28,
+      "srv_gen_tokens": 28,
+      "gen_ids_exact": true,
+      "first_diff_step": -1,
+      "finish_reason": "stop",
+      "extra_ok": true,
+      "extra_note": "",
+      "cli_decode_tps": 96.64,
+      "srv_decode_tps": 96.89,
+      "srv_prefill_tps": 182.88,
+      "http_wall_s": 0.899,
+      "pass": true
+    },
+    {
+      "id": "chat_05_tool_call",
+      "mode": "chat",
+      "temperature_mode": "0.0",
+      "prompt_tokens": 381,
+      "prompt_ids_exact": true,
+      "cli_gen_tokens": 52,
+      "srv_gen_tokens": 52,
+      "gen_ids_exact": true,
+      "first_diff_step": -1,
+      "finish_reason": "tool_calls",
+      "extra_ok": true,
+      "extra_note": "tool_calls=[{'id': 'call_f0f165a60d824a4aaddc6f03', 'type': 'function', 'function': {'name': 'read_file', 'arguments': '{\"path\": \"docs/TEST_PLAN.md\", \"start_line\": 1, \"end_line\": 40}'}}]",
+      "cli_decode_tps": 97.77,
+      "srv_decode_tps": 97.63,
+      "srv_prefill_tps": 389.45,
+      "http_wall_s": 1.646,
+      "pass": true
+    },
+    {
+      "id": "code_02_cuda_sm86",
+      "mode": "chat",
+      "temperature_mode": "absent",
+      "prompt_tokens": 62,
+      "prompt_ids_exact": true,
+      "cli_gen_tokens": 71,
+      "srv_gen_tokens": 71,
+      "gen_ids_exact": true,
+      "first_diff_step": -1,
+      "finish_reason": "stop",
+      "extra_ok": true,
+      "extra_note": "",
+      "cli_decode_tps": 95.94,
+      "srv_decode_tps": 94.95,
+      "srv_prefill_tps": 143.38,
+      "http_wall_s": 1.314,
+      "pass": true
+    },
+    {
+      "id": "long_02_needle_8k",
+      "mode": "chat",
+      "temperature_mode": "0.0",
+      "prompt_tokens": 9888,
+      "prompt_ids_exact": true,
+      "cli_gen_tokens": 60,
+      "srv_gen_tokens": 60,
+      "gen_ids_exact": true,
+      "first_diff_step": -1,
+      "finish_reason": "stop",
+      "extra_ok": true,
+      "extra_note": "",
+      "cli_decode_tps": 95.57,
+      "srv_decode_tps": 95.36,
+      "srv_prefill_tps": 3691.68,
+      "http_wall_s": 3.453,
+      "pass": true
+    }
+  ],
+  "extra_checks": {
+    "health": {
+      "pass": true,
+      "payload": {
+        "status": "ok",
+        "model": "cascade-3",
+        "ctx": 262144,
+        "cache_slots": 660,
+        "max_bg_promos": 1,
+        "busy": false,
+        "queue_depth": 0,
+        "requests_served": 0
+      }
+    },
+    "models": {
+      "pass": true,
+      "http_code": 200,
+      "payload": {
+        "object": "list",
+        "data": [
+          {
+            "id": "cascade-3",
+            "object": "model",
+            "created": 1797835262,
+            "owned_by": "cascade-sm86",
+            "max_model_len": 262144
+          }
+        ]
+      }
+    },
+    "concurrent_queue": {
+      "pass": true,
+      "http_codes": [
+        200,
+        200
+      ],
+      "health_during_load_ms": 0.5,
+      "health_during_load": {
+        "status": "ok",
+        "model": "cascade-3",
+        "ctx": 262144,
+        "cache_slots": 660,
+        "max_bg_promos": 1,
+        "busy": true,
+        "queue_depth": 1,
+        "requests_served": 7,
+        "current": {
+          "prompt_tokens": 29,
+          "completion_tokens_so_far": 0,
+          "elapsed_s": 0.1,
+          "max_tokens": 64
+        }
+      }
+    },
+    "sampling_temp_top_p": {
+      "pass": true,
+      "seeded_repro": true,
+      "tokens": 14,
+      "decode_tps": 88.36,
+      "sample_text": "Stars are massive spheres of gas that shine due to nuclear fusion."
+    },
+    "sse_streaming": {
+      "pass": true,
+      "n_chunks": 67,
+      "saw_done": true,
+      "exact_text_match": true
+    }
+  },
+  "all_pass": true,
+  "gpu_end": {
+    "gpu": "NVIDIA GeForce RTX 3070, 8192 MiB, 7530 MiB, 310 MiB, 88 %, 67.50",
+    "compute_apps": [
+      "2720, /usr/bin/kwin_wayland, 101 MiB",
+      "860071, /home/user/Projects/cascade-sm86/build_tinker/cascade_engine, 7124 MiB"
+    ]
+  }
+}

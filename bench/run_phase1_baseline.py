@@ -31,6 +31,13 @@ from typing import Any
 from transformers import AutoTokenizer
 
 
+# Scratch directories for prompts and raw run outputs: repo-relative by
+# default (<repo>/work/...), overridable via SLUICE_WORK_DIR /
+# SLUICE_BENCH_PROMPTS_DIR / SLUICE_PHASE1_PROMPTS_DIR (docs/DEVELOPMENT.md).
+WORK_ROOT = Path(os.environ.get("SLUICE_WORK_DIR", Path(__file__).resolve().parents[1] / "work"))
+PHASE1_PROMPTS_DIR = Path(os.environ.get("SLUICE_PHASE1_PROMPTS_DIR", WORK_ROOT / "phase1_bench_prompts"))
+
+
 PERF_PROMPT_RE = re.compile(r"prompt eval time\s*=\s*([\d.]+)\s*ms\s*/\s*(\d+)\s*tokens.*,\s*([\d.]+)\s*tokens per second")
 PERF_EVAL_RE = re.compile(r"eval time\s*=\s*([\d.]+)\s*ms\s*/\s*(\d+)\s*runs.*,\s*([\d.]+)\s*tokens per second")
 MOE_FIT_SAME_AS_RE = re.compile(r"common_moe_cache_fit:\s+same as:\s+(.*)")
@@ -570,7 +577,7 @@ def main() -> int:
     gpu_start = query_gpu_state()
     print(f"[gpu] Start window: {gpu_start}", flush=True)
 
-    prompt_dir = Path("/tmp/opencode/phase1_bench_prompts")
+    prompt_dir = PHASE1_PROMPTS_DIR
     prompts = build_realistic_prompt_files(args.model_dir, prompt_dir)
 
     # 1) Classic llama-bench offload sweep (d=0, p=512, n=128, r=2)

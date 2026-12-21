@@ -26,6 +26,14 @@ from transformers import AutoConfig, DynamicCache, NemotronHConfig, NemotronHFor
 from transformers.activations import ACT2FN
 
 
+# Scratch directories for prompts and raw run outputs: repo-relative by
+# default (<repo>/work/...), overridable via SLUICE_WORK_DIR /
+# SLUICE_BENCH_PROMPTS_DIR / SLUICE_PHASE1_PROMPTS_DIR (docs/DEVELOPMENT.md).
+import os
+
+WORK_ROOT = Path(os.environ.get("SLUICE_WORK_DIR", Path(__file__).resolve().parents[1] / "work"))
+
+
 class CudaMmapNemotronHExperts(nn.Module):
     """Exact CUDA equivalent of transformers NemotronHExperts.forward using mmap expert streaming."""
 
@@ -162,7 +170,7 @@ def load_cuda_mmap_model(
 
 def run_cuda_self_test() -> dict[str, Any]:
     """Verify CudaMmapNemotronHExperts is 0.0 bit-identical to upstream NemotronHForCausalLM on CUDA."""
-    test_dir = Path("/tmp/opencode/nemotron_h_cuda_selftest")
+    test_dir = WORK_ROOT / "nemotron_h_cuda_selftest"
     test_dir.mkdir(parents=True, exist_ok=True)
 
     cfg = NemotronHConfig(

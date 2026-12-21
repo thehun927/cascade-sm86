@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
 """Prepare deterministic Gate 3 inputs:
-  1. Verify prompt_{4k,32k,128k,256k}.bin exist under /tmp/opencode/phase3_bench_prompts/.
-  2. Build /tmp/opencode/phase3_gate3/soak_manifest.json + mixed 8k/16k code & reasoning prompt bins
+  1. Verify prompt_{4k,32k,128k,256k}.bin exist under $SLUICE_BENCH_PROMPTS_DIR.
+  2. Build work/phase3_gate3/soak_manifest.json (under $SLUICE_WORK_DIR) + mixed 8k/16k code & reasoning prompt bins
      for single-process 30-min continuous soak at --ctx 131072.
-  3. Build /tmp/opencode/phase3_gate3/needle_spec.json with 10 multi-split 6-char alphanumeric
+  3. Build work/phase3_gate3/needle_spec.json (under $SLUICE_WORK_DIR) with 10 multi-split 6-char alphanumeric
      passkey needle cases across 32k {10%,50%,90%,99%}, 128k {10%,50%,90%,99%}, 256k {25%,75%}.
 """
 
@@ -14,6 +14,15 @@ from pathlib import Path
 
 import numpy as np
 from transformers import AutoTokenizer
+
+
+# Scratch directories for prompts and raw run outputs: repo-relative by
+# default (<repo>/work/...), overridable via SLUICE_WORK_DIR /
+# SLUICE_BENCH_PROMPTS_DIR / SLUICE_PHASE1_PROMPTS_DIR (docs/DEVELOPMENT.md).
+import os
+
+WORK_ROOT = Path(os.environ.get("SLUICE_WORK_DIR", Path(__file__).resolve().parents[1] / "work"))
+BENCH_PROMPTS_DIR = Path(os.environ.get("SLUICE_BENCH_PROMPTS_DIR", WORK_ROOT / "phase3_bench_prompts"))
 
 
 def build_needle_case(
@@ -123,14 +132,14 @@ def main() -> int:
     model_dir = Path("models/Nemotron-Labs-Cascade-3-30B-A3B")
     tok = AutoTokenizer.from_pretrained(model_dir)
 
-    bench_dir = Path("/tmp/opencode/phase3_bench_prompts")
+    bench_dir = BENCH_PROMPTS_DIR
     for label in ("4k", "32k", "128k", "256k"):
         p = bench_dir / f"prompt_{label}.bin"
         assert p.is_file(), f"Missing {p}"
         n = p.stat().st_size // 4
         print(f"[check] {p.name}: {n:,d} tokens")
 
-    out_dir = Path("/tmp/opencode/phase3_gate3")
+    out_dir = WORK_ROOT / "phase3_gate3"
     out_dir.mkdir(parents=True, exist_ok=True)
 
     # 1. Build mixed code/reasoning 8k & 16k prompt bins + soak manifest for 30-min soak at --ctx 131072

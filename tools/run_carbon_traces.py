@@ -43,7 +43,15 @@ from generate_golden_ref import load_mmap_model  # type: ignore
 from pt_cuda_runner import load_cuda_mmap_model  # type: ignore
 
 
-WORK_DIR = Path("/tmp/opencode/phase2_traces")
+# Scratch directories for prompts and raw run outputs: repo-relative by
+# default (<repo>/work/...), overridable via SLUICE_WORK_DIR /
+# SLUICE_BENCH_PROMPTS_DIR / SLUICE_PHASE1_PROMPTS_DIR (docs/DEVELOPMENT.md).
+import os
+
+WORK_ROOT = Path(os.environ.get("SLUICE_WORK_DIR", Path(__file__).resolve().parents[1] / "work"))
+
+
+WORK_DIR = WORK_ROOT / "phase2_traces"
 MODEL_DIR = Path("models/Nemotron-Labs-Cascade-3-30B-A3B")
 PROMPTS_FILE = Path("tests/golden_prompts.json")
 REF_DIR = Path("tests/golden_ref")

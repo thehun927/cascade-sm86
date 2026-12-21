@@ -46,7 +46,14 @@ import numpy as np
 ENGINE_BIN = Path("build_tinker/cascade_engine")
 C3K_PATH = Path("models/cascade3_iq4nl_qcore.c3k")
 BASELINE_DIR = Path("tests/bf16_baseline")
-PROMPT_DIR = Path("/tmp/opencode/phase3_bench_prompts")
+# Scratch directories for prompts and raw run outputs: repo-relative by
+# default (<repo>/work/...), overridable via SLUICE_WORK_DIR /
+# SLUICE_BENCH_PROMPTS_DIR / SLUICE_PHASE1_PROMPTS_DIR (docs/DEVELOPMENT.md).
+WORK_ROOT = Path(os.environ.get("SLUICE_WORK_DIR", Path(__file__).resolve().parents[2] / "work"))
+BENCH_PROMPTS_DIR = Path(os.environ.get("SLUICE_BENCH_PROMPTS_DIR", WORK_ROOT / "phase3_bench_prompts"))
+
+
+PROMPT_DIR = BENCH_PROMPTS_DIR
 
 
 def env_cuda() -> dict[str, str]:

@@ -3804,6 +3804,17 @@ int run_test_fa2_prefill() {
     return (pass == total) ? 0 : 1;
 }
 
+// Bench prompt location for the self-test helpers below (the prompt files are
+// produced by bench/prepare_bench_prompts.py): $SLUICE_BENCH_PROMPTS_DIR,
+// defaulting to the repo-relative work/phase3_bench_prompts (bench commands
+// run from the repo root). read_raw_file throws with the full path when the
+// file is missing.
+static std::string bench_prompt_path(const char* file_name) {
+    const char* dir = std::getenv("SLUICE_BENCH_PROMPTS_DIR");
+    const std::string base = (dir != nullptr && *dir != '\0') ? dir : "work/phase3_bench_prompts";
+    return base + "/" + file_name;
+}
+
 int run_test_span_eq(const std::string& c3k_path) {
     std::printf("[span-eq] Verifying multi-chunk spanned prefill (2048 + 452 short-tail) vs 1-chunk prefill...\n");
     cascade::ModelWeights weights;
@@ -3817,7 +3828,7 @@ int run_test_span_eq(const std::string& c3k_path) {
 
     // Deterministic real prompt tokens from prompt_4k.bin (or synthetic fallback)
     const int T = 2500;
-    std::vector<int32_t> tokens = cascade::read_raw_file<int32_t>("/tmp/opencode/phase3_bench_prompts/prompt_4k.bin");
+    std::vector<int32_t> tokens = cascade::read_raw_file<int32_t>(bench_prompt_path("prompt_4k.bin"));
     tokens.resize(T);
 
     cascade::EngineOptions eopts;
@@ -3914,7 +3925,7 @@ int run_test_mamba_scan_gate(const std::string& c3k_path) {
     const auto& cfg = weights.config();
     const int H = cfg.hidden_size;
     const int T_total = 3349; // 3 x 1024 + 277 non-multiple-of-32 tail!
-    std::vector<int32_t> tokens = cascade::read_raw_file<int32_t>("/tmp/opencode/phase3_bench_prompts/prompt_4k.bin");
+    std::vector<int32_t> tokens = cascade::read_raw_file<int32_t>(bench_prompt_path("prompt_4k.bin"));
     tokens.resize(T_total);
 
     // Capture real hidden inputs entering ALL 23 Mamba layers via ForwardHooks!

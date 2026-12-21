@@ -27,6 +27,15 @@ from pathlib import Path
 from typing import Any
 
 
+# Scratch directories for prompts and raw run outputs: repo-relative by
+# default (<repo>/work/...), overridable via SLUICE_WORK_DIR /
+# SLUICE_BENCH_PROMPTS_DIR / SLUICE_PHASE1_PROMPTS_DIR (docs/DEVELOPMENT.md).
+import os
+
+WORK_ROOT = Path(os.environ.get("SLUICE_WORK_DIR", Path(__file__).resolve().parents[1] / "work"))
+BENCH_PROMPTS_DIR = Path(os.environ.get("SLUICE_BENCH_PROMPTS_DIR", WORK_ROOT / "phase3_bench_prompts"))
+
+
 PHASE1_REF = {
     "4k": {"decode_tps": 68.58, "prefill_tps": 2550.7, "vram_total_mib": 6789, "vram_proc_mib": 6308, "ram_gib": 17.00, "gate3_1_5x": 102.9},
     "32k": {"decode_tps": 62.19, "prefill_tps": 1821.2, "vram_total_mib": 6823, "vram_proc_mib": 6342, "ram_gib": 17.01, "gate3_1_5x": 93.3},
@@ -150,7 +159,7 @@ def run_monitored_bench(label: str, cmd: list[str], out_json: Path, timeout_s: i
 
 def build_cases() -> list[dict[str, Any]]:
     c3k = "models/cascade3_iq4nl_bf16core.c3k"
-    pdir = "/tmp/opencode/phase3_bench_prompts"
+    pdir = str(BENCH_PROMPTS_DIR)
     return [
         # 4k tier (3,835 prompt tokens, 256 gen tokens)
         {"label": "4k_gpu_only",       "tier": "4k",   "ctx": 4096,   "prompt": f"{pdir}/prompt_4k.bin",   "extra": ["--chunk", "1024", "--cpu-share", "0.00"]},
@@ -294,7 +303,7 @@ def main() -> int:
 
     out_json = Path("bench/phase3_step4_bench.json")
     md_path = Path("docs/phase3_step4_benchmark.md")
-    tmp_dir = Path("/tmp/opencode/phase3_step4_raw")
+    tmp_dir = WORK_ROOT / "phase3_step4_raw"
     tmp_dir.mkdir(parents=True, exist_ok=True)
 
     if out_json.is_file():

@@ -18,10 +18,18 @@ from typing import Any
 from transformers import AutoTokenizer
 
 
+# Scratch directories for prompts and raw run outputs: repo-relative by
+# default (<repo>/work/...), overridable via SLUICE_WORK_DIR /
+# SLUICE_BENCH_PROMPTS_DIR / SLUICE_PHASE1_PROMPTS_DIR (docs/DEVELOPMENT.md).
+import os
+
+WORK_ROOT = Path(os.environ.get("SLUICE_WORK_DIR", Path(__file__).resolve().parents[1] / "work"))
+
+
 def main() -> int:
     root = Path(".")
-    g3_dir = Path("/tmp/opencode/phase3_gate3")
-    s6c_dir = Path("/tmp/opencode/phase3_step6c_redesign_raw")
+    g3_dir = WORK_ROOT / "phase3_gate3"
+    s6c_dir = WORK_ROOT / "phase3_step6c_redesign_raw"
 
     corr = json.loads((root / "tests/phase3_gate3_correctness.json").read_text())
     bench = json.loads((g3_dir / "bench_matrix.json").read_text())

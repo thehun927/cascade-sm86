@@ -39,6 +39,12 @@ from transformers import AutoConfig, AutoTokenizer, DynamicCache, NemotronHConfi
 from transformers.activations import ACT2FN
 
 
+# Scratch directories for prompts and raw run outputs: repo-relative by
+# default (<repo>/work/...), overridable via SLUICE_WORK_DIR /
+# SLUICE_BENCH_PROMPTS_DIR / SLUICE_PHASE1_PROMPTS_DIR (docs/DEVELOPMENT.md).
+WORK_ROOT = Path(os.environ.get("SLUICE_WORK_DIR", Path(__file__).resolve().parents[1] / "work"))
+
+
 def read_proc_mem_mib() -> dict[str, float]:
     out: dict[str, float] = {}
     with open("/proc/self/status", "r", encoding="utf-8") as f:
@@ -193,7 +199,7 @@ def load_mmap_model(
 
 def run_self_test() -> dict[str, Any]:
     """Verify MmapNemotronHExperts is bit-identical to upstream NemotronHForCausalLM.from_pretrained."""
-    test_dir = Path("/tmp/opencode/nemotron_h_selftest")
+    test_dir = WORK_ROOT / "nemotron_h_selftest"
     test_dir.mkdir(parents=True, exist_ok=True)
 
     cfg = NemotronHConfig(

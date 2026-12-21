@@ -29,11 +29,17 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
+# Scratch directories for prompts and raw run outputs: repo-relative by
+# default (<repo>/work/...), overridable via SLUICE_WORK_DIR /
+# SLUICE_BENCH_PROMPTS_DIR / SLUICE_PHASE1_PROMPTS_DIR (docs/DEVELOPMENT.md).
+WORK_ROOT = Path(os.environ.get("SLUICE_WORK_DIR", Path(__file__).resolve().parents[1] / "work"))
+
+
 ROOT = Path("/home/user/Projects/cascade-sm86")
 ENGINE = ROOT / "build/cascade_engine"
 MODEL = ROOT / "models/cascade3_iq4nl_qcore_mambaq8.c3k"
 GOLDEN_PATH = ROOT / "tests/golden_prompts.json"
-CLI_OUT = Path("/tmp/opencode/server_gate_cli.json")
+CLI_OUT = WORK_ROOT / "server_gate_cli.json"
 GATE_OUT = ROOT / "bench/tinker/server_losslessness_gate.json"
 
 GATE_IDS = [

@@ -7,3 +7,4 @@ __pycache__/
 *.pyc
 tools/llama.cpp/
 build_tinker/
+work/

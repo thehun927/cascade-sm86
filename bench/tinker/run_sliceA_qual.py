@@ -37,9 +37,16 @@ PACK_BIN = Path("build_tinker/cascade_pack")
 HF_DIR = Path("models/Nemotron-Labs-Cascade-3-30B-A3B")
 C3K_PATH = Path("models/cascade3_iq4nl_qcore_mambaq8.c3k")
 BASELINE_DIR = Path("tests/bf16_baseline")
-PROMPT_DIR = Path("/tmp/opencode/phase3_bench_prompts")
-GATE3_DIR = Path("/tmp/opencode/phase3_gate3")
-WORK_DIR = Path("/tmp/opencode/tinker_sliceA")
+# Scratch directories for prompts and raw run outputs: repo-relative by
+# default (<repo>/work/...), overridable via SLUICE_WORK_DIR /
+# SLUICE_BENCH_PROMPTS_DIR / SLUICE_PHASE1_PROMPTS_DIR (docs/DEVELOPMENT.md).
+WORK_ROOT = Path(os.environ.get("SLUICE_WORK_DIR", Path(__file__).resolve().parents[2] / "work"))
+BENCH_PROMPTS_DIR = Path(os.environ.get("SLUICE_BENCH_PROMPTS_DIR", WORK_ROOT / "phase3_bench_prompts"))
+
+
+PROMPT_DIR = BENCH_PROMPTS_DIR
+GATE3_DIR = WORK_ROOT / "phase3_gate3"
+WORK_DIR = WORK_ROOT / "tinker_sliceA"
 OUT_DIR = Path("bench/tinker")
 
 

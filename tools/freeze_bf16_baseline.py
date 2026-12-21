@@ -23,6 +23,14 @@ import numpy as np
 from transformers import AutoTokenizer
 
 
+# Scratch directories for prompts and raw run outputs: repo-relative by
+# default (<repo>/work/...), overridable via SLUICE_WORK_DIR /
+# SLUICE_BENCH_PROMPTS_DIR / SLUICE_PHASE1_PROMPTS_DIR (docs/DEVELOPMENT.md).
+import os
+
+WORK_ROOT = Path(os.environ.get("SLUICE_WORK_DIR", Path(__file__).resolve().parents[1] / "work"))
+
+
 def sha256_file(path: Path) -> str:
     h = hashlib.sha256()
     with open(path, "rb") as f:
@@ -47,9 +55,9 @@ def main() -> int:
     model_dir = Path("models/Nemotron-Labs-Cascade-3-30B-A3B")
     prompts_doc = json.loads(Path("tests/golden_prompts.json").read_text())
     ref_dir = Path("tests/golden_ref")
-    ar_raw_dir = Path("/tmp/opencode/phase2_gate2_raw")
-    tf_raw_dir = Path("/tmp/opencode/phase2_traces/ours_tf_cos_raw")
-    cpu_top5_all = json.loads(Path("/tmp/opencode/phase2_traces/cpu_all4165_top5.json").read_text())
+    ar_raw_dir = WORK_ROOT / "phase2_gate2_raw"
+    tf_raw_dir = WORK_ROOT / "phase2_traces" / "ours_tf_cos_raw"
+    cpu_top5_all = json.loads((WORK_ROOT / "phase2_traces" / "cpu_all4165_top5.json").read_text())
     gate2_doc = json.loads(Path("tests/phase2_gate2_results.json").read_text())
     traces_doc = json.loads(Path("tests/phase2_gate2_traces.json").read_text())
     bin_path = Path("build/cascade_engine")

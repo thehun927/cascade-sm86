@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Phase 2 Gate 2 Diagnostics — Experiment 3 (Mamba-2 Decode Parity) + raw_01_micro Token 46 Deep Dive.
 
-Produces /tmp/opencode/diag_exp3_raw01.json with:
+Produces work/diag_exp3_raw01.json (under $SLUICE_WORK_DIR) with:
   1. Synthetic CUDA self-test confirming CudaMmapNemotronHExperts == upstream NemotronHForCausalLM (0.0 diff).
   2. Experiment 3: Sub-operation ablation of Mamba-2 decode step (mamba2_selective_state_update)
      on Layer 0 & Layer 2 of raw_01_micro (dB/dBx/S@C/D/NemotronHRMSNormGated BF16 vs FP32),
@@ -33,6 +33,14 @@ from transformers import AutoTokenizer, DynamicCache
 sys.path.insert(0, str(Path("tools").resolve()))
 from generate_golden_ref import load_mmap_model  # type: ignore
 from pt_cuda_runner import load_cuda_mmap_model, run_cuda_self_test  # type: ignore
+
+
+# Scratch directories for prompts and raw run outputs: repo-relative by
+# default (<repo>/work/...), overridable via SLUICE_WORK_DIR /
+# SLUICE_BENCH_PROMPTS_DIR / SLUICE_PHASE1_PROMPTS_DIR (docs/DEVELOPMENT.md).
+import os
+
+WORK_ROOT = Path(os.environ.get("SLUICE_WORK_DIR", Path(__file__).resolve().parents[1] / "work"))
 
 
 def top5_info(logits_1d: torch.Tensor) -> dict[str, Any]:
@@ -140,9 +148,9 @@ def run_exp3_mamba_decode_ablation(model_dir: Path) -> dict[str, Any]:
             "ssm_max_abs": ssm_max,
         })
 
-    # Compare our actual compiled CUDA engine's decode1 Layer 0 outputs from /tmp/opencode/phase2_4e
-    ours_d1_l0 = np.fromfile("/tmp/opencode/phase2_4e/decode1_layer0_out.bin", dtype=np.float32).reshape(ref_out.shape)
-    ours_d1_ssm = np.fromfile("/tmp/opencode/phase2_4e/decode1_layer0_ssm_state.bin", dtype=np.float32).reshape(ref_ssm.shape)
+    # Compare our actual compiled CUDA engine's decode1 Layer 0 outputs from work/phase2_4e (under $SLUICE_WORK_DIR)
+    ours_d1_l0 = np.fromfile(str(WORK_ROOT / "phase2_4e" / "decode1_layer0_out.bin"), dtype=np.float32).reshape(ref_out.shape)
+    ours_d1_ssm = np.fromfile(str(WORK_ROOT / "phase2_4e" / "decode1_layer0_ssm_state.bin"), dtype=np.float32).reshape(ref_ssm.shape)
     print(
         f"  {'OUR CUDA KERNEL (phase2_4e)':32s} | "
         f"out rel_l2={float(np.linalg.norm(ours_d1_l0 - ref_out)/np.linalg.norm(ref_out)):.4e} "
@@ -158,7 +166,7 @@ def run_raw01_deep_dive(model_dir: Path) -> dict[str, Any]:
     print("\n=== raw_01_micro Token-46 Deep Dive (CPU ref vs PyTorch CUDA vs Our Engine) ===", flush=True)
     tok = AutoTokenizer.from_pretrained(model_dir)
     ref_doc = json.loads(Path("tests/golden_ref/raw_01_micro.json").read_text())
-    our_doc = json.loads(Path("/tmp/opencode/phase2_gate2_raw/raw_01_micro.json").read_text())
+    our_doc = json.loads((WORK_ROOT / "phase2_gate2_raw" / "raw_01_micro.json").read_text())
     prompt_ids: list[int] = ref_doc["input_ids"]
     ref_gen: list[int] = ref_doc["generated_ids"]
     our_gen: list[int] = our_doc["generated_ids"]
@@ -312,7 +320,7 @@ def main() -> int:
     raw01 = run_raw01_deep_dive(model_dir)
 
     out = {"cuda_self_test": selftest, "exp3_mamba_decode_parity": exp3, "raw_01_micro_deep_dive": raw01}
-    out_path = Path("/tmp/opencode/diag_exp3_raw01.json")
+    out_path = WORK_ROOT / "diag_exp3_raw01.json"
     out_path.write_text(json.dumps(out, indent=2) + "\n")
     print(f"\nWrote {out_path}")
     return 0

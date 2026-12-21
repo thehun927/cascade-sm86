@@ -9,7 +9,7 @@ finalized Step 6c bg=0 defaults) with 250ms nvidia-smi VRAM and /proc/<pid>/stat
   - 256k (ctx=262144, chunk=512 ): 1x optimal,  1x optimal_profile
 
 Writes:
-  - /tmp/opencode/phase3_gate3/bench_matrix.json
+  - work/phase3_gate3/bench_matrix.json (under $SLUICE_WORK_DIR)
 """
 
 from __future__ import annotations
@@ -22,6 +22,15 @@ import time
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
+
+
+# Scratch directories for prompts and raw run outputs: repo-relative by
+# default (<repo>/work/...), overridable via SLUICE_WORK_DIR /
+# SLUICE_BENCH_PROMPTS_DIR / SLUICE_PHASE1_PROMPTS_DIR (docs/DEVELOPMENT.md).
+import os
+
+WORK_ROOT = Path(os.environ.get("SLUICE_WORK_DIR", Path(__file__).resolve().parents[1] / "work"))
+BENCH_PROMPTS_DIR = Path(os.environ.get("SLUICE_BENCH_PROMPTS_DIR", WORK_ROOT / "phase3_bench_prompts"))
 
 
 def query_gpu() -> dict[str, Any]:
@@ -125,10 +134,10 @@ def run_monitored(label: str, cmd: list[str], out_json: Path) -> dict[str, Any]:
 
 def main() -> int:
     t0 = time.monotonic()
-    out_dir = Path("/tmp/opencode/phase3_gate3/bench_raw")
+    out_dir = WORK_ROOT / "phase3_gate3" / "bench_raw"
     out_dir.mkdir(parents=True, exist_ok=True)
     c3k = "models/cascade3_iq4nl_qcore.c3k"
-    pdir = Path("/tmp/opencode/phase3_bench_prompts")
+    pdir = BENCH_PROMPTS_DIR
 
     tier_specs = [
         ("4k",   4096,   1024, pdir / "prompt_4k.bin",   True,  3),
@@ -209,7 +218,7 @@ def main() -> int:
         "tier_summary": tier_summary,
         "runs": runs,
     }
-    out_path = Path("/tmp/opencode/phase3_gate3/bench_matrix.json")
+    out_path = WORK_ROOT / "phase3_gate3" / "bench_matrix.json"
     out_path.write_text(json.dumps(doc, indent=2) + "\n")
 
     print("\n================ GATE 3 (§4.3) MULTI-TIER MATRIX SUMMARY ================", flush=True)

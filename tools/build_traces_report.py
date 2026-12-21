@@ -2,9 +2,9 @@
 """Assemble tests/phase2_gate2_traces.json and docs/phase2_gate2_traces.md (evidence only).
 
 Merges verified outputs from:
-  - /tmp/opencode/phase2_traces/part1_traces.json (direct L=0..51 traces vs PT-CUDA rpr=off)
-  - /tmp/opencode/phase2_traces/iso_checks.json (isolated Attention L05..L42 & Mamba L0 bug-exclusion tests)
-  - /tmp/opencode/phase2_traces/part2_cos4165.json (4,165-step teacher-forced top-5 logit cosine)
+  - work/phase2_traces/part1_traces.json (under $SLUICE_WORK_DIR; direct L=0..51 traces vs PT-CUDA rpr=off)
+  - work/phase2_traces/iso_checks.json (under $SLUICE_WORK_DIR; isolated Attention L05..L42 & Mamba L0 bug-exclusion tests)
+  - work/phase2_traces/part2_cos4165.json (under $SLUICE_WORK_DIR; 4,165-step teacher-forced top-5 logit cosine)
   - tests/phase2_gate2_diagnostics.json (direct 4,165-step Our Engine vs PT-CUDA rpr=off agreement & mismatch inventory)
 """
 
@@ -20,7 +20,15 @@ from typing import Any
 sys.path.insert(0, str(Path("tools").resolve()))
 from run_carbon_traces import compute_direct_tf_agreement  # type: ignore
 
-WORK_DIR = Path("/tmp/opencode/phase2_traces")
+# Scratch directories for prompts and raw run outputs: repo-relative by
+# default (<repo>/work/...), overridable via SLUICE_WORK_DIR /
+# SLUICE_BENCH_PROMPTS_DIR / SLUICE_PHASE1_PROMPTS_DIR (docs/DEVELOPMENT.md).
+import os
+
+WORK_ROOT = Path(os.environ.get("SLUICE_WORK_DIR", Path(__file__).resolve().parents[1] / "work"))
+
+
+WORK_DIR = WORK_ROOT / "phase2_traces"
 
 
 def query_gpu() -> dict[str, Any]:

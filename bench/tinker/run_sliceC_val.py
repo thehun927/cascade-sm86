@@ -27,13 +27,20 @@ from typing import Any
 
 import numpy as np
 
+# Scratch directories for prompts and raw run outputs: repo-relative by
+# default (<repo>/work/...), overridable via SLUICE_WORK_DIR /
+# SLUICE_BENCH_PROMPTS_DIR / SLUICE_PHASE1_PROMPTS_DIR (docs/DEVELOPMENT.md).
+WORK_ROOT = Path(os.environ.get("SLUICE_WORK_DIR", Path(__file__).resolve().parents[2] / "work"))
+BENCH_PROMPTS_DIR = Path(os.environ.get("SLUICE_BENCH_PROMPTS_DIR", WORK_ROOT / "phase3_bench_prompts"))
+
+
 ROOT = Path("/home/user/Projects/cascade-sm86")
 ENGINE_BIN = ROOT / "build_tinker/cascade_engine"
 C3K_PATH = ROOT / "models/cascade3_iq4nl_qcore_mambaq8.c3k"
 BASELINE_DIR = ROOT / "tests/bf16_baseline"
-PROMPT_DIR = Path("/tmp/opencode/phase3_bench_prompts")
-GATE3_DIR = Path("/tmp/opencode/phase3_gate3")
-WORK_DIR = Path("/tmp/opencode/sliceC_val")
+PROMPT_DIR = BENCH_PROMPTS_DIR
+GATE3_DIR = WORK_ROOT / "phase3_gate3"
+WORK_DIR = WORK_ROOT / "sliceC_val"
 OUT_DIR = ROOT / "bench/tinker"
 
 

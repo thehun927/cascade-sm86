@@ -24,6 +24,13 @@ import time
 from datetime import datetime, timezone
 from pathlib import Path
 
+# Scratch directories for prompts and raw run outputs: repo-relative by
+# default (<repo>/work/...), overridable via SLUICE_WORK_DIR /
+# SLUICE_BENCH_PROMPTS_DIR / SLUICE_PHASE1_PROMPTS_DIR (docs/DEVELOPMENT.md).
+WORK_ROOT = Path(os.environ.get("SLUICE_WORK_DIR", Path(__file__).resolve().parents[2] / "work"))
+PHASE1_PROMPTS_DIR = Path(os.environ.get("SLUICE_PHASE1_PROMPTS_DIR", WORK_ROOT / "phase1_bench_prompts"))
+
+
 MODEL_GGUF = "models/gguf/Nemotron-Labs-Cascade-3-30B-A3B-IQ4_NL-ssmBF16.gguf"
 LLAMA_CLI = "tools/llama.cpp/build/bin/llama-cli"
 
@@ -141,7 +148,7 @@ def main():
     results = []
 
     # --- 1. 4k Verification Scaling (B=1..5) + Partial Accept + Live N-Gram ---
-    p4k = "/tmp/opencode/phase1_bench_prompts/prompt_4k.txt"
+    p4k = str(PHASE1_PROMPTS_DIR / "prompt_4k.txt")
     cases_4k = [
         ("4k_none_B1", 4096, 1450, p4k, 256, ["--spec-type", "none"]),
         ("4k_synth_k1_a100_B2", 4096, 1450, p4k, 256, [
@@ -178,7 +185,7 @@ def main():
         results.append(run_case(*c))
 
     # --- 2. 128k Headline Verification Scaling (B=1,3,5) + Partial Accept + Live N-Gram ---
-    p128k = "/tmp/opencode/phase1_bench_prompts/prompt_128k.txt"
+    p128k = str(PHASE1_PROMPTS_DIR / "prompt_128k.txt")
     cases_128k = [
         ("128k_none_B1", 131072, 2200, p128k, 256, ["--spec-type", "none"]),
         ("128k_synth_k2_a100_B3", 131072, 2200, p128k, 256, [

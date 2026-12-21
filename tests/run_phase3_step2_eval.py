@@ -39,6 +39,14 @@ from typing import Any
 import numpy as np
 
 
+# Scratch directories for prompts and raw run outputs: repo-relative by
+# default (<repo>/work/...), overridable via SLUICE_WORK_DIR /
+# SLUICE_BENCH_PROMPTS_DIR / SLUICE_PHASE1_PROMPTS_DIR (docs/DEVELOPMENT.md).
+import os
+
+WORK_ROOT = Path(os.environ.get("SLUICE_WORK_DIR", Path(__file__).resolve().parents[1] / "work"))
+
+
 def query_gpu() -> dict[str, Any]:
     out = subprocess.check_output(
         ["nvidia-smi", "--query-gpu=name,memory.total,memory.used,memory.free,utilization.gpu", "--format=csv,noheader"],
@@ -228,7 +236,7 @@ def main() -> int:
     hf_dir = Path("models/Nemotron-Labs-Cascade-3-30B-A3B")
     c3k_path = Path("models/cascade3_iq4nl_bf16core.c3k")
     baseline_dir = Path("tests/bf16_baseline")
-    work_dir = Path("/tmp/opencode/phase3_step2_eval")
+    work_dir = WORK_ROOT / "phase3_step2_eval"
     work_dir.mkdir(parents=True, exist_ok=True)
 
     gpu_start = query_gpu()

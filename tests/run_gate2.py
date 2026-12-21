@@ -25,6 +25,14 @@ from typing import Any
 import numpy as np
 
 
+# Scratch directories for prompts and raw run outputs: repo-relative by
+# default (<repo>/work/...), overridable via SLUICE_WORK_DIR /
+# SLUICE_BENCH_PROMPTS_DIR / SLUICE_PHASE1_PROMPTS_DIR (docs/DEVELOPMENT.md).
+import os
+
+WORK_ROOT = Path(os.environ.get("SLUICE_WORK_DIR", Path(__file__).resolve().parents[1] / "work"))
+
+
 def cosine(a: list[float], b: list[float]) -> float:
     va = np.asarray(a, dtype=np.float64)
     vb = np.asarray(b, dtype=np.float64)
@@ -183,7 +191,7 @@ def main() -> int:
     parser.add_argument("--model-dir", type=Path, default=Path("models/Nemotron-Labs-Cascade-3-30B-A3B"))
     parser.add_argument("--prompts-file", type=Path, default=Path("tests/golden_prompts.json"))
     parser.add_argument("--ref-dir", type=Path, default=Path("tests/golden_ref"))
-    parser.add_argument("--out-dir", type=Path, default=Path("/tmp/opencode/phase2_gate2_raw"))
+    parser.add_argument("--out-dir", type=Path, default=WORK_ROOT / "phase2_gate2_raw")
     parser.add_argument("--out-json", type=Path, default=Path("tests/phase2_gate2_results.json"))
     parser.add_argument("--out-md", type=Path, default=Path("docs/phase2_gate2.md"))
     parser.add_argument("--prompt-ids", nargs="*", default=None, help="Optional subset for quick smoke checks")

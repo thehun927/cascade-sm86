@@ -6,7 +6,7 @@ NO GPU execution. Uses only on-disk traces, Gate 3 measured timings, and exact a
 Inputs (all on disk):
   - /tmp/route_{4k,32k,128k}.bin        : 255 x 23 x 6 int16 exact Gate 3 decode expert traces
   - /tmp/pf_{4k,32k,128k}.bin           : 2944 uint64 prefill routing counts
-  - /tmp/opencode/phase3_bench_prompts/prompt_{4k,32k,128k}.bin : uint32 prompt token IDs
+  - $SLUICE_BENCH_PROMPTS_DIR/prompt_{4k,32k,128k}.bin : uint32 prompt token IDs
   - bench/phase3_gate3_results.json     : measured Gate 3 per-stage timings & generated token IDs
   - models/Nemotron-Labs-Cascade-3-30B-A3B/{config.json,tokenizer_config.json}
 
@@ -22,6 +22,13 @@ import numpy as np
 
 N_LAYERS_MOE = 23
 N_EXPERTS = 128
+# Scratch directories for prompts and raw run outputs: repo-relative by
+# default (<repo>/work/...), overridable via SLUICE_WORK_DIR /
+# SLUICE_BENCH_PROMPTS_DIR / SLUICE_PHASE1_PROMPTS_DIR (docs/DEVELOPMENT.md).
+WORK_ROOT = Path(os.environ.get("SLUICE_WORK_DIR", Path(__file__).resolve().parents[2] / "work"))
+BENCH_PROMPTS_DIR = Path(os.environ.get("SLUICE_BENCH_PROMPTS_DIR", WORK_ROOT / "phase3_bench_prompts"))
+
+
 TOP_K = 6
 TOTAL_EXPERTS = N_LAYERS_MOE * N_EXPERTS  # 2944
 EXPERT_BYTES_IQ4 = 5_611_520  # 5.3515625 MiB = 5.61152 MB decimal (measured .c3k stride)
@@ -529,7 +536,7 @@ def analyze_ngram_real_outputs(verify_ms_tiers: dict):
 
     out = {"gate3_bench_prompts": {}, "bf16_golden_20_prompts": {}}
     for tier in ["4k", "32k", "128k"]:
-        prompt_ids = np.fromfile(f"/tmp/opencode/phase3_bench_prompts/prompt_{tier}.bin", dtype=np.int32).tolist()
+        prompt_ids = np.fromfile(str(BENCH_PROMPTS_DIR / f"prompt_{tier}.bin"), dtype=np.int32).tolist()
         gen_ids = g3["benchmark_matrix"]["runs"][tier]["optimal_reps"][0]["gen_ids"]
         tier_res = {}
         for n_gram in [4, 6]:

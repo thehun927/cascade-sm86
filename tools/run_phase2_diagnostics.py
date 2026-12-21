@@ -11,7 +11,7 @@ Runs:
       * Official PyTorch CUDA control (allow_bf16_rpr=False, matching our pedantic FP32 cuBLAS setting)
       * Exact PyTorch CPU BF16 reference step-by-step margin replay for EVERY mismatching step
         of EITHER engine (recording ref_top1_top2_margin, ref_gap_to_cand, cand_margin_1_2, cand_gap_to_ref).
-  - Exp 3 (Mamba-2 decode parity ablation + raw_01_micro step 46 deep dive, merged from /tmp/opencode/diag_exp3_raw01.json).
+  - Exp 3 (Mamba-2 decode parity ablation + raw_01_micro step 46 deep dive, merged from work/diag_exp3_raw01.json (under $SLUICE_WORK_DIR)).
 
 Writes:
   - tests/phase2_gate2_diagnostics.json
@@ -41,7 +41,15 @@ from generate_golden_ref import load_mmap_model  # type: ignore
 from pt_cuda_runner import load_cuda_mmap_model  # type: ignore
 
 
-WORK_DIR = Path("/tmp/opencode/phase2_diag")
+# Scratch directories for prompts and raw run outputs: repo-relative by
+# default (<repo>/work/...), overridable via SLUICE_WORK_DIR /
+# SLUICE_BENCH_PROMPTS_DIR / SLUICE_PHASE1_PROMPTS_DIR (docs/DEVELOPMENT.md).
+import os
+
+WORK_ROOT = Path(os.environ.get("SLUICE_WORK_DIR", Path(__file__).resolve().parents[1] / "work"))
+
+
+WORK_DIR = WORK_ROOT / "phase2_diag"
 MODEL_DIR = Path("models/Nemotron-Labs-Cascade-3-30B-A3B")
 PROMPTS_FILE = Path("tests/golden_prompts.json")
 REF_DIR = Path("tests/golden_ref")
@@ -789,7 +797,7 @@ def main() -> int:
     if args.part in ("all", "cpu_and_report"):
         cpu_ref_map = enrich_with_cpu_ref_margins(prompts_doc, refs_by_id, ours_tf, pt_tf)
         tok = AutoTokenizer.from_pretrained(MODEL_DIR)
-        exp3_raw01 = json.loads(Path("/tmp/opencode/diag_exp3_raw01.json").read_text())
+        exp3_raw01 = json.loads((WORK_ROOT / "diag_exp3_raw01.json").read_text())
         gpu_end = query_gpu()
 
         tf_ours_summary = summarize_tf_margins(ours_tf, cpu_ref_map, tok)

@@ -8,10 +8,20 @@ import numpy as np
 from transformers import AutoTokenizer
 
 
+# Scratch directories for prompts and raw run outputs: repo-relative by
+# default (<repo>/work/...), overridable via SLUICE_WORK_DIR /
+# SLUICE_BENCH_PROMPTS_DIR / SLUICE_PHASE1_PROMPTS_DIR (docs/DEVELOPMENT.md).
+import os
+
+WORK_ROOT = Path(os.environ.get("SLUICE_WORK_DIR", Path(__file__).resolve().parents[1] / "work"))
+BENCH_PROMPTS_DIR = Path(os.environ.get("SLUICE_BENCH_PROMPTS_DIR", WORK_ROOT / "phase3_bench_prompts"))
+PHASE1_PROMPTS_DIR = Path(os.environ.get("SLUICE_PHASE1_PROMPTS_DIR", WORK_ROOT / "phase1_bench_prompts"))
+
+
 def main() -> int:
     model_dir = Path("models/Nemotron-Labs-Cascade-3-30B-A3B")
-    in_dir = Path("/tmp/opencode/phase1_bench_prompts")
-    out_dir = Path("/tmp/opencode/phase3_bench_prompts")
+    in_dir = PHASE1_PROMPTS_DIR
+    out_dir = BENCH_PROMPTS_DIR
     out_dir.mkdir(parents=True, exist_ok=True)
 
     tok = AutoTokenizer.from_pretrained(model_dir)

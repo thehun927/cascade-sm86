@@ -12,6 +12,14 @@ from pathlib import Path
 import numpy as np
 
 
+# Scratch directories for prompts and raw run outputs: repo-relative by
+# default (<repo>/work/...), overridable via SLUICE_WORK_DIR /
+# SLUICE_BENCH_PROMPTS_DIR / SLUICE_PHASE1_PROMPTS_DIR (docs/DEVELOPMENT.md).
+import os
+
+WORK_ROOT = Path(os.environ.get("SLUICE_WORK_DIR", Path(__file__).resolve().parents[1] / "work"))
+
+
 def cosine(a: np.ndarray, b: np.ndarray) -> float:
     af = a.astype(np.float64).ravel()
     bf = b.astype(np.float64).ravel()
@@ -41,7 +49,7 @@ def run_foundation(bin_path: Path, model_dir: Path, all_core: bool) -> bool:
     oracle = np.load("tests/golden_ref/micro_oracle.npz")
     meta = json.loads(Path("tests/golden_ref/micro_oracle_meta.json").read_text())
 
-    io_dir = Path("/tmp/opencode/phase2_4a")
+    io_dir = WORK_ROOT / "phase2_4a"
     io_dir.mkdir(parents=True, exist_ok=True)
 
     np.array(meta["input_ids"], dtype=np.int32).tofile(io_dir / "prefill_input_ids.bin")
@@ -82,7 +90,7 @@ def run_attention(bin_path: Path, model_dir: Path) -> bool:
     fixture = np.load("tests/phase2_layer_inputs.npz")
     attn_layers = [5, 12, 19, 26, 33, 42]
 
-    io_dir = Path("/tmp/opencode/phase2_4b")
+    io_dir = WORK_ROOT / "phase2_4b"
     io_dir.mkdir(parents=True, exist_ok=True)
 
     for lidx in attn_layers:
@@ -121,7 +129,7 @@ def run_moe(bin_path: Path, model_dir: Path) -> bool:
     frozen = np.load("tests/golden_ref/micro_oracle.npz")
     fixture = np.load("tests/phase2_layer_inputs.npz")
 
-    io_dir = Path("/tmp/opencode/phase2_4c")
+    io_dir = WORK_ROOT / "phase2_4c"
     io_dir.mkdir(parents=True, exist_ok=True)
 
     # Layer 1 input = frozen layer_00_mamba; Layer 6 input = frozen layer_05_attention; Layer 51 input = fixture layer_50_mamba
@@ -176,7 +184,7 @@ def run_non_mamba(bin_path: Path, model_dir: Path) -> bool:
     fixture = np.load("tests/phase2_layer_inputs.npz")
     meta = json.loads(Path("tests/golden_ref/micro_oracle_meta.json").read_text())
 
-    io_dir = Path("/tmp/opencode/phase2_4d")
+    io_dir = WORK_ROOT / "phase2_4d"
     io_dir.mkdir(parents=True, exist_ok=True)
 
     np.array(meta["input_ids"], dtype=np.int32).tofile(io_dir / "prefill_input_ids.bin")
@@ -233,7 +241,7 @@ def run_mamba(bin_path: Path, model_dir: Path) -> bool:
     prompts_doc = json.loads(Path("tests/golden_prompts.json").read_text())
     mc_prompt = next(p for p in prompts_doc["prompts"] if p["id"] == "raw_03_mamba_multichunk")
 
-    io_dir = Path("/tmp/opencode/phase2_4e")
+    io_dir = WORK_ROOT / "phase2_4e"
     io_dir.mkdir(parents=True, exist_ok=True)
 
     for tag in ("prefill", "decode1"):
@@ -316,7 +324,7 @@ def run_full52(bin_path: Path, model_dir: Path) -> bool:
     meta = json.loads(Path("tests/golden_ref/micro_oracle_meta.json").read_text())
     ref_raw01 = json.loads(Path("tests/golden_ref/raw_01_micro.json").read_text())
 
-    io_dir = Path("/tmp/opencode/phase2_4f")
+    io_dir = WORK_ROOT / "phase2_4f"
     io_dir.mkdir(parents=True, exist_ok=True)
     np.array(meta["input_ids"], dtype=np.int32).tofile(io_dir / "prefill_input_ids.bin")
 

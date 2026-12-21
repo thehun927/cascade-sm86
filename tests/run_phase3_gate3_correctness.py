@@ -30,6 +30,15 @@ from typing import Any
 import numpy as np
 
 
+# Scratch directories for prompts and raw run outputs: repo-relative by
+# default (<repo>/work/...), overridable via SLUICE_WORK_DIR /
+# SLUICE_BENCH_PROMPTS_DIR / SLUICE_PHASE1_PROMPTS_DIR (docs/DEVELOPMENT.md).
+import os
+
+WORK_ROOT = Path(os.environ.get("SLUICE_WORK_DIR", Path(__file__).resolve().parents[1] / "work"))
+BENCH_PROMPTS_DIR = Path(os.environ.get("SLUICE_BENCH_PROMPTS_DIR", WORK_ROOT / "phase3_bench_prompts"))
+
+
 def query_gpu() -> dict[str, Any]:
     out = subprocess.check_output(
         [
@@ -106,7 +115,7 @@ def run_preflight_integrity(c3k_path: Path, baseline_dir: Path) -> dict[str, Any
 
     prompt_counts = {}
     for label in ("4k", "32k", "128k", "256k"):
-        p = Path(f"/tmp/opencode/phase3_bench_prompts/prompt_{label}.bin")
+        p = BENCH_PROMPTS_DIR / f"prompt_{label}.bin"
         assert p.is_file(), f"Missing prompt bin: {p}"
         prompt_counts[label] = p.stat().st_size // 4
     return {
@@ -314,7 +323,7 @@ def main() -> int:
     c3k_path = Path("models/cascade3_iq4nl_qcore.c3k")
     baseline_dir = Path("tests/bf16_baseline")
     step5_doc = json.loads(Path("tests/phase3_step5_correctness.json").read_text())
-    work_dir = Path("/tmp/opencode/phase3_gate3/correctness")
+    work_dir = WORK_ROOT / "phase3_gate3" / "correctness"
     work_dir.mkdir(parents=True, exist_ok=True)
 
     gpu_start = query_gpu()

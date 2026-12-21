@@ -2,7 +2,7 @@
 """Tinker Sandbox — Lever 2 (Per-Layer Top-K 6->4 & Router Entropy Analysis).
 
 100% CPU-only analysis (ZERO GPU usage) over:
-  1. /tmp/opencode/phase2_all52/ (exact all-52-layer BF16 hidden states on raw_01_micro, T=6 prefill + T=1 decode1)
+  1. work/phase2_all52/ (under $SLUICE_WORK_DIR; exact all-52-layer BF16 hidden states on raw_01_micro, T=6 prefill + T=1 decode1)
      + models/Nemotron-Labs-Cascade-3-30B-A3B/ safetensors (norm, gate.weight, e_score_correction_bias, experts, shared_experts)
      -> computes EXACT 128-expert router logits, sigmoid scores, top-6 weights w1..w6, top-4 mass fraction,
         rank-4..7 margins, router entropy across ALL 23 MoE layers (verified against saved L01/L06/L51 bins!).
@@ -38,9 +38,17 @@ def sigmoid(x: np.ndarray) -> np.ndarray:
     return 1.0 / (1.0 + np.exp(-np.clip(x, -60.0, 60.0)))
 
 
+# Scratch directories for prompts and raw run outputs: repo-relative by
+# default (<repo>/work/...), overridable via SLUICE_WORK_DIR /
+# SLUICE_BENCH_PROMPTS_DIR / SLUICE_PHASE1_PROMPTS_DIR (docs/DEVELOPMENT.md).
+import os
+
+WORK_ROOT = Path(os.environ.get("SLUICE_WORK_DIR", Path(__file__).resolve().parents[2] / "work"))
+
+
 def main() -> int:
     model_dir = Path("models/Nemotron-Labs-Cascade-3-30B-A3B")
-    all52_dir = Path("/tmp/opencode/phase2_all52")
+    all52_dir = WORK_ROOT / "phase2_all52"
     cfg = json.loads((model_dir / "config.json").read_text())
     wmap = json.loads((model_dir / "model.safetensors.index.json").read_text())["weight_map"]
     pattern = cfg["hybrid_override_pattern"]

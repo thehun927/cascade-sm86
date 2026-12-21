@@ -1,5 +1,7 @@
 #include "engine.h"
 #include "kernels.h"
+#include "memcpy_batch.h"
+#include "vmm_arena.h"
 
 #include <algorithm>
 #include <chrono>
@@ -61,6 +63,10 @@ void CascadeEngine::init(const ModelWeights& weights, int max_seq_len, int max_c
         bypass_used_[i] = false;
         CUDA_CHECK(cudaEventCreateWithFlags(&ev_pf_buf_ready_[i], cudaEventDisableTiming));
         CUDA_CHECK(cudaEventCreateWithFlags(&ev_pf_buf_done_[i], cudaEventDisableTiming));
+        CUDA_CHECK(cudaEventCreateWithFlags(&ev_bank_done_[i], cudaEventDisableTiming));
+        for (int b = 0; b < kSpanBankBatches; ++b) {
+            CUDA_CHECK(cudaEventCreateWithFlags(&ev_bank_batch_ready_[i][b], cudaEventDisableTiming));
+        }
     }
     for (int i = 0; i < 23; ++i) {
         CUDA_CHECK(cudaEventCreateWithFlags(&ev_eslot_hits_done_[i], cudaEventDisableTiming));
@@ -202,7 +208,9 @@ void CascadeEngine::init(const ModelWeights& weights, int max_seq_len, int max_c
             const size_t reserve_b = 320ULL * 1024ULL * 1024ULL;
             if (free_b > reserve_b) {
                 const size_t avail_b = free_b - reserve_b;
-                num_slots = static_cast<int>(avail_b / slot_b);
+                const size_t gran = VmmPool::query_granularity();
+                const size_t aligned_avail = (avail_b / gran) * gran;
+                num_slots = static_cast<int>(aligned_avail / slot_b);
             }
         }
 
@@ -545,6 +553,11 @@ void CascadeEngine::release() {
     free_host(h_pf_topk_w_);
     free_host(h_pf_bucket_tok_);
     free_host(h_pf_bucket_w_);
+    free_host(h_span_topk_idx_);
+    free_host(h_span_topk_w_);
+    free_host(h_span_buck_tok_);
+    free_host(h_span_buck_w_);
+    span_host_cap_ = 0;
 
     free_ptr(d_token_ids_);
     free_ptr(d_past_len_);
@@ -601,6 +614,10 @@ void CascadeEngine::release() {
         destroy_ev(ev_bypass_done_[i]);
         destroy_ev(ev_pf_buf_ready_[i]);
         destroy_ev(ev_pf_buf_done_[i]);
+        destroy_ev(ev_bank_done_[i]);
+        for (int b = 0; b < kSpanBankBatches; ++b) {
+            destroy_ev(ev_bank_batch_ready_[i][b]);
+        }
     }
     for (int i = 0; i < 23; ++i) destroy_ev(ev_eslot_hits_done_[i]);
     for (int i = 0; i < kBgPromoEventRing; ++i) destroy_ev(ev_bg_promo_done_[i]);
@@ -1700,6 +1717,552 @@ int CascadeEngine::seed_cache_from_prefill() {
     return seeded;
 }
 
+void CascadeEngine::ensure_span_host_buffers(int span_tokens) {
+    if (span_tokens <= span_host_cap_) return;
+    auto free_h = [](auto*& p) {
+        if (p) { cudaFreeHost(p); p = nullptr; }
+    };
+    free_h(h_span_topk_idx_);
+    free_h(h_span_topk_w_);
+    free_h(h_span_buck_tok_);
+    free_h(h_span_buck_w_);
+    const size_t n = static_cast<size_t>(span_tokens) * weights_->config().num_experts_per_tok;
+    CUDA_CHECK(cudaMallocHost(&h_span_topk_idx_, n * sizeof(int32_t)));
+    CUDA_CHECK(cudaMallocHost(&h_span_topk_w_, n * sizeof(float)));
+    CUDA_CHECK(cudaMallocHost(&h_span_buck_tok_, n * sizeof(int32_t)));
+    CUDA_CHECK(cudaMallocHost(&h_span_buck_w_, n * sizeof(float)));
+    span_host_cap_ = span_tokens;
+}
+
+bool CascadeEngine::forward_tokens_spanned(const int32_t* h_token_ids, int T,
+                                           std::vector<float>& h_last_logits_out,
+                                           double* out_mean_nll) {
+    if (opts_.disable_span_prefill || T < 128 || !weights_->experts_are_iq4() || !expert_cache_.enabled()) {
+        return false;
+    }
+
+    const auto& cfg = weights_->config();
+    const int H = cfg.hidden_size;
+    const int V = cfg.vocab_size;
+    const int E = cfg.n_routed_experts;
+    const int K = cfg.num_experts_per_tok;
+    const int I_exp = cfg.moe_intermediate_size;
+    const int I_sh = cfg.moe_shared_expert_intermediate_size;
+    const int q_dim = cfg.num_attention_heads * cfg.head_dim;
+    const int kv_dim = cfg.num_key_value_heads * cfg.head_dim;
+    const size_t stride = weights_->expert_stride_bytes();
+    if (E != 128 || (E % kSpanBankBatches) != 0) return false;
+
+    auto align256 = [](size_t n) -> size_t { return (n + 255ULL) & ~255ULL; };
+    constexpr int kExpTileM = 2048;
+    constexpr int kDefaultMaxSpan = 32768;
+    const int span_cap = (opts_.force_span_tokens > 0) ? opts_.force_span_tokens : kDefaultMaxSpan;
+
+    // Single-charge borrow-refusal gate (upstream d85e63059):
+    // Charge ONLY the prefill borrow against (backed_cache - locked - reserved_f32_tail).
+    // Never double-charge RuntimeState KV/SSM which was already allocated before cache sizing!
+    const size_t reserved_tail = f32_scratch_aliased_
+        ? (static_cast<size_t>(n_scratch_slots_) * expert_cache_.slot_bytes()) : 0ULL;
+    const size_t locked_b = expert_cache_.locked_bytes();
+    const size_t backed_b = expert_cache_.backed_bytes();
+    const size_t avail_borrow = (backed_b > locked_b + reserved_tail)
+        ? (backed_b - locked_b - reserved_tail) : 0ULL;
+
+    const size_t bank_bytes = align256(static_cast<size_t>(E) * stride);
+    const size_t w_mat_bytes = align256(static_cast<size_t>(std::max(I_sh, I_exp)) * H * sizeof(bf16_t));
+    const size_t exp_in_bytes = align256(static_cast<size_t>(kExpTileM) * H * sizeof(bf16_t));
+    const size_t exp_mid_bytes = align256(static_cast<size_t>(kExpTileM) * I_exp * sizeof(bf16_t));
+    const size_t exp_out_bytes = align256(static_cast<size_t>(kExpTileM) * H * sizeof(bf16_t));
+
+    // Optional words-tail (upstream 88dbb98c6): caches dequantized BF16 dense weights across all chunks of a span.
+    const size_t words_in_bytes = align256(static_cast<size_t>(cfg.mamba_in_proj_dim) * H * sizeof(bf16_t));
+    const size_t words_out_bytes = align256(static_cast<size_t>(H) * cfg.mamba_d_inner * sizeof(bf16_t));
+    const size_t words_total_bytes = words_in_bytes + words_out_bytes; // ~73.8 MiB (also fits Attn Q+K+V+O = 44.6 MiB)
+
+    auto mandatory_borrow_bytes = [&](int S) -> size_t {
+        const size_t hidden_bytes = align256(static_cast<size_t>(S) * H * sizeof(bf16_t));
+        const size_t meta_bytes = align256(static_cast<size_t>(S) * K * sizeof(int32_t));
+        return 2ULL * bank_bytes + 4ULL * hidden_bytes + 2ULL * w_mat_bytes +
+               exp_in_bytes + exp_mid_bytes + exp_out_bytes + 4ULL * meta_bytes;
+    };
+
+    // Graceful step-down to widest whole-chunk multi-chunk span that fits (never collapse all-or-nothing to 1-chunk!)
+    int chosen_span = 0;
+    const int max_s = std::min(T, span_cap);
+    if (mandatory_borrow_bytes(max_s) <= avail_borrow) {
+        chosen_span = max_s;
+    } else {
+        for (int s = (max_s / max_chunk_tokens_) * max_chunk_tokens_; s >= max_chunk_tokens_; s -= max_chunk_tokens_) {
+            if (s > 0 && mandatory_borrow_bytes(s) <= avail_borrow) {
+                chosen_span = s;
+                break;
+            }
+        }
+    }
+    if (chosen_span < std::min(T, max_chunk_tokens_)) {
+        return false;
+    }
+
+    // Streams-tail without words-tail fallback (upstream 88dbb98c6)
+    const bool use_words_cache = (mandatory_borrow_bytes(chosen_span) + words_total_bytes <= avail_borrow);
+
+    // Drain elastic cache behind its fixed VA (decode CUDA Graphs never reference d_pool_!)
+    CUDA_CHECK(cudaStreamSynchronize(compute_stream_));
+    CUDA_CHECK(cudaStreamSynchronize(d2h_stream_));
+    CUDA_CHECK(cudaStreamSynchronize(h2d_stream_));
+    size_t arena_bytes = 0;
+    uint8_t* arena = expert_cache_.drain_for_prefill(&arena_bytes);
+    if (arena == nullptr || arena_bytes < mandatory_borrow_bytes(chosen_span) + reserved_tail) {
+        expert_cache_.return_from_prefill();
+        return false;
+    }
+    ensure_span_host_buffers(chosen_span);
+
+    // Slice borrowed buffers sequentially from fixed-VA arena (256-byte aligned; reserved_tail untouched!)
+    size_t cur_off = 0;
+    auto take = [&](size_t nb) -> uint8_t* {
+        uint8_t* p = arena + cur_off;
+        cur_off += align256(nb);
+        return p;
+    };
+    uint8_t* d_bank[2] = {take(bank_bytes), take(bank_bytes)};
+    const size_t hidden_bytes = align256(static_cast<size_t>(chosen_span) * H * sizeof(bf16_t));
+    bf16_t* d_span_hidden_a = reinterpret_cast<bf16_t*>(take(hidden_bytes));
+    bf16_t* d_span_hidden_b = reinterpret_cast<bf16_t*>(take(hidden_bytes));
+    bf16_t* d_span_norm = reinterpret_cast<bf16_t*>(take(hidden_bytes));
+    bf16_t* d_span_shared_out = reinterpret_cast<bf16_t*>(take(hidden_bytes));
+    bf16_t* d_span_w0 = reinterpret_cast<bf16_t*>(take(w_mat_bytes));
+    bf16_t* d_span_w1 = reinterpret_cast<bf16_t*>(take(w_mat_bytes));
+    bf16_t* d_span_exp_in = reinterpret_cast<bf16_t*>(take(exp_in_bytes));
+    bf16_t* d_span_exp_mid = reinterpret_cast<bf16_t*>(take(exp_mid_bytes));
+    bf16_t* d_span_exp_out = reinterpret_cast<bf16_t*>(take(exp_out_bytes));
+    const size_t meta_bytes = align256(static_cast<size_t>(chosen_span) * K * sizeof(int32_t));
+    int32_t* d_span_topk_idx = reinterpret_cast<int32_t*>(take(meta_bytes));
+    float* d_span_topk_w = reinterpret_cast<float*>(take(meta_bytes));
+    int32_t* d_span_buck_tok = reinterpret_cast<int32_t*>(take(meta_bytes));
+    float* d_span_buck_w = reinterpret_cast<float*>(take(meta_bytes));
+
+    bf16_t* d_words_in = nullptr;
+    bf16_t* d_words_out = nullptr;
+    if (use_words_cache) {
+        d_words_in = reinterpret_cast<bf16_t*>(take(words_in_bytes));
+        d_words_out = reinterpret_cast<bf16_t*>(take(words_out_bytes));
+    }
+
+    // Build eslot -> layer_idx lookup table
+    int eslot_to_lidx[23];
+    for (int i = 0; i < cfg.num_hidden_layers; ++i) {
+        if (cfg.layer_types[i] == LayerType::MoE) {
+            eslot_to_lidx[cfg.layer_type_slot[i]] = i;
+        }
+    }
+
+    // Double-buffered layer-ahead bank prefetch state (survives short tail spans & span boundaries, #1146 / 34f5fc3bd)
+    int bank_eslot[2] = {-1, -1};
+    bool bank_needs_done_wait[2] = {false, false};
+    constexpr int kBatchExperts = 128 / kSpanBankBatches; // 8 experts/batch (42.8 MiB)
+
+    auto start_bank_prefetch = [&](int bank, int target_eslot) {
+        if (target_eslot < 0 || bank_eslot[bank] == target_eslot) {
+            return; // Already resident or in-flight: resume without re-copying!
+        }
+        if (bank_needs_done_wait[bank]) {
+            CUDA_CHECK(cudaStreamWaitEvent(h2d_stream_, ev_bank_done_[bank], 0));
+            bank_needs_done_wait[bank] = false;
+        }
+        const auto& mlw = weights_->layers[eslot_to_lidx[target_eslot]];
+        void* dsts[kBatchExperts];
+        const void* srcs[kBatchExperts];
+        size_t lens[kBatchExperts];
+        for (int bi = 0; bi < kSpanBankBatches; ++bi) {
+            for (int j = 0; j < kBatchExperts; ++j) {
+                const int e = bi * kBatchExperts + j;
+                dsts[j] = d_bank[bank] + static_cast<size_t>(e) * stride;
+                srcs[j] = mlw.h_expert_iq4[e];
+                lens[j] = stride;
+            }
+            memcpy_batch_h2d_async(dsts, srcs, lens, kBatchExperts, h2d_stream_);
+            CUDA_CHECK(cudaEventRecord(ev_bank_batch_ready_[bank][bi], h2d_stream_));
+        }
+        bank_eslot[bank] = target_eslot;
+    };
+
+    double nll_sum = 0.0;
+    int nll_count = 0;
+    std::vector<float> h_slice;
+    if (out_mean_nll != nullptr && T > 1) {
+        h_slice.resize(static_cast<size_t>(32) * V);
+    }
+
+    const float attn_scale = 1.0f / std::sqrt(static_cast<float>(cfg.head_dim));
+    int cur_bank = 0;
+    // Prime MoE layer 0 immediately on h2d_stream_ (overlaps with embeddings + L0 Mamba!)
+    start_bank_prefetch(cur_bank, 0);
+
+    for (int span_off = 0; span_off < T; span_off += chosen_span) {
+        const int span_T = std::min(chosen_span, T - span_off);
+        const bool is_last_span = (span_off + span_T == T);
+
+        bf16_t* d_cur = d_span_hidden_a;
+        bf16_t* d_nxt = d_span_hidden_b;
+
+        // Embeddings for full span in chunks of max_chunk_tokens_.
+        // When embeddings live on host, forward_embeddings stages through single h_emb_stage_, so wait
+        // for each async H2D copy to finish before the CPU overwrites h_emb_stage_ for the next chunk!
+        for (int c0 = 0; c0 < span_T; c0 += max_chunk_tokens_) {
+            const int cT = std::min(max_chunk_tokens_, span_T - c0);
+            forward_embeddings(h_token_ids + span_off + c0, cT, d_cur + static_cast<int64_t>(c0) * H);
+            if (weights_->embeddings_on_host() && c0 + cT < span_T) {
+                CUDA_CHECK(cudaStreamSynchronize(compute_stream_));
+            }
+        }
+
+        for (int lidx = 0; lidx < cfg.num_hidden_layers; ++lidx) {
+            const LayerType lt = cfg.layer_types[lidx];
+            const auto& lw = weights_->layers[lidx];
+
+            if (lt == LayerType::Mamba2) {
+                const int mslot = cfg.layer_type_slot[lidx];
+                if (use_words_cache && lw.mamba_is_q8) {
+                    const int n_q8 = (lw.mamba_in_q8_rows > 0) ? lw.mamba_in_q8_rows : cfg.mamba_in_proj_dim;
+                    const int n_dt = (lw.d_ssm_in_dt_bf16 != nullptr) ? (cfg.mamba_in_proj_dim - n_q8) : 0;
+                    kernels::dequant_q8_0_to_bf16(lw.d_ssm_in_q8.qs, lw.d_ssm_in_q8.scales, d_words_in, n_q8, H, compute_stream_);
+                    kernels::dequant_q8_0_to_bf16(lw.d_ssm_out_q8.qs, lw.d_ssm_out_q8.scales, d_words_out, H, cfg.mamba_d_inner, compute_stream_);
+                    for (int c0 = 0; c0 < span_T; c0 += max_chunk_tokens_) {
+                        const int cT = std::min(max_chunk_tokens_, span_T - c0);
+                        const bf16_t* x_in = d_cur + static_cast<int64_t>(c0) * H;
+                        bf16_t* x_out = d_nxt + static_cast<int64_t>(c0) * H;
+                        kernels::rms_norm_bf16(x_in, lw.d_norm, d_norm_buf_, cT, H, cfg.rms_norm_eps, compute_stream_);
+                        kernels::linear_bf16_ldc(cublas_, d_norm_buf_, d_words_in, d_ssm_proj_, cT, n_q8, H, cfg.mamba_in_proj_dim);
+                        if (n_dt > 0) {
+                            kernels::linear_bf16_ldc(cublas_, d_norm_buf_, lw.d_ssm_in_dt_bf16, d_ssm_proj_ + n_q8,
+                                                     cT, n_dt, H, cfg.mamba_in_proj_dim);
+                        }
+                        kernels::mamba2_conv1d_silu(
+                            d_ssm_proj_, lw.d_conv1d_w, lw.d_conv1d_b,
+                            state_.d_conv_state[mslot], d_ssm_xbc_,
+                            cT, cfg.mamba_in_proj_dim, cfg.mamba_d_inner, cfg.mamba_conv_dim, cfg.conv_kernel, compute_stream_);
+                        kernels::mamba2_ssm_scan_f32(
+                            d_ssm_xbc_, d_ssm_proj_,
+                            lw.d_dt_bias, lw.d_ssm_a, lw.d_ssm_d,
+                            state_.d_ssm_state[mslot], d_ssm_y_,
+                            cT, cfg.mamba_in_proj_dim, cfg.mamba_d_inner, cfg.mamba_conv_dim,
+                            cfg.mamba_num_heads, cfg.mamba_head_dim, cfg.ssm_state_size, cfg.n_groups, compute_stream_);
+                        kernels::mamba2_gated_group_rmsnorm(
+                            d_ssm_y_, d_ssm_proj_, lw.d_ssm_norm, d_ssm_normed_,
+                            cT, cfg.mamba_in_proj_dim, cfg.mamba_d_inner, cfg.n_groups, cfg.rms_norm_eps, compute_stream_);
+                        kernels::linear_bf16(cublas_, d_ssm_normed_, d_words_out, d_mixer_out_, cT, H, cfg.mamba_d_inner);
+                        kernels::add_residual_bf16(x_in, d_mixer_out_, x_out, static_cast<int64_t>(cT) * H, compute_stream_);
+                    }
+                } else {
+                    for (int c0 = 0; c0 < span_T; c0 += max_chunk_tokens_) {
+                        const int cT = std::min(max_chunk_tokens_, span_T - c0);
+                        forward_mamba_layer(lidx, d_cur + static_cast<int64_t>(c0) * H, cT, d_nxt + static_cast<int64_t>(c0) * H);
+                    }
+                }
+            } else if (lt == LayerType::Attention) {
+                const int aslot = cfg.layer_type_slot[lidx];
+                if (use_words_cache && lw.attn_is_iq4) {
+                    // Dequant Q, K, V, O ONCE for the entire span into the 73.8 MiB words-tail scratch!
+                    bf16_t* d_w_q = d_words_in; // 21.0 MiB
+                    bf16_t* d_w_k = d_w_q + static_cast<size_t>(q_dim) * H; // 1.31 MiB
+                    bf16_t* d_w_v = d_w_k + static_cast<size_t>(kv_dim) * H; // 1.31 MiB
+                    bf16_t* d_w_o = d_words_out; // 21.0 MiB
+                    kernels::dequant_iq4_nl_to_bf16(lw.d_q_proj_iq4.qs, lw.d_q_proj_iq4.scales, d_w_q, q_dim, H, compute_stream_, true);
+                    kernels::dequant_iq4_nl_to_bf16(lw.d_k_proj_iq4.qs, lw.d_k_proj_iq4.scales, d_w_k, kv_dim, H, compute_stream_, true);
+                    kernels::dequant_iq4_nl_to_bf16(lw.d_v_proj_iq4.qs, lw.d_v_proj_iq4.scales, d_w_v, kv_dim, H, compute_stream_, true);
+                    kernels::dequant_iq4_nl_to_bf16(lw.d_o_proj_iq4.qs, lw.d_o_proj_iq4.scales, d_w_o, H, q_dim, compute_stream_, true);
+                    bf16_t* k_cache = state_.d_k_cache[aslot];
+                    bf16_t* v_cache = state_.d_v_cache[aslot];
+                    for (int c0 = 0; c0 < span_T; c0 += max_chunk_tokens_) {
+                        const int cT = std::min(max_chunk_tokens_, span_T - c0);
+                        const int past_len = state_.attn_seq_len(aslot);
+                        if (past_len + cT > state_.max_seq_len()) {
+                            expert_cache_.return_from_prefill();
+                            throw std::runtime_error("forward_tokens_spanned: KV cache overflow");
+                        }
+                        const bf16_t* x_in = d_cur + static_cast<int64_t>(c0) * H;
+                        bf16_t* x_out = d_nxt + static_cast<int64_t>(c0) * H;
+                        kernels::rms_norm_bf16(x_in, lw.d_norm, d_norm_buf_, cT, H, cfg.rms_norm_eps, compute_stream_);
+                        kernels::linear_bf16(cublas_, d_norm_buf_, d_w_q, d_q_, cT, q_dim, H);
+                        kernels::linear_bf16(cublas_, d_norm_buf_, d_w_k, d_k_, cT, kv_dim, H);
+                        kernels::linear_bf16(cublas_, d_norm_buf_, d_w_v, d_v_, cT, kv_dim, H);
+                        kernels::kv_cache_append_bf16(d_k_, d_v_, k_cache, v_cache, cT, past_len, state_.max_seq_len(),
+                                                      cfg.num_key_value_heads, cfg.head_dim, compute_stream_);
+                        kernels::gqa_causal_attention_bf16(
+                            d_q_, k_cache, v_cache, d_attn_out_, cT, past_len, state_.max_seq_len(),
+                            cfg.num_attention_heads, cfg.num_key_value_heads, cfg.head_dim, attn_scale, compute_stream_);
+                        state_.set_attn_seq_len(aslot, past_len + cT);
+                        kernels::linear_bf16(cublas_, d_attn_out_, d_w_o, d_mixer_out_, cT, H, q_dim);
+                        kernels::add_residual_bf16(x_in, d_mixer_out_, x_out, static_cast<int64_t>(cT) * H, compute_stream_);
+                    }
+                } else {
+                    for (int c0 = 0; c0 < span_T; c0 += max_chunk_tokens_) {
+                        const int cT = std::min(max_chunk_tokens_, span_T - c0);
+                        forward_attention_layer(lidx, d_cur + static_cast<int64_t>(c0) * H, cT, d_nxt + static_cast<int64_t>(c0) * H);
+                    }
+                }
+            } else {
+                // MoE layer across the full span_T tokens:
+                const int eslot = cfg.layer_type_slot[lidx];
+
+                // Ensure current bank has eslot (no-op if already prefetched) and IMMEDIATELY start
+                // layer-ahead prefetch for next_eslot into the twin bank!
+                start_bank_prefetch(cur_bank, eslot);
+                const int nxt_bank = cur_bank ^ 1;
+                const int next_eslot = (eslot + 1 < cfg.num_moe_layers) ? (eslot + 1) : (!is_last_span ? 0 : -1);
+                if (next_eslot >= 0) {
+                    start_bank_prefetch(nxt_bank, next_eslot);
+                }
+
+                // 1. RMSNorm + FP32 Router + Top-K across full span, then pinned async D2H doorbell BEFORE shared expert!
+                kernels::rms_norm_bf16(d_cur, lw.d_norm, d_span_norm, span_T, H, cfg.rms_norm_eps, compute_stream_);
+                for (int c0 = 0; c0 < span_T; c0 += max_chunk_tokens_) {
+                    const int cT = std::min(max_chunk_tokens_, span_T - c0);
+                    kernels::cast_bf16_to_f32(d_span_norm + static_cast<int64_t>(c0) * H, d_norm_f32_,
+                                              static_cast<int64_t>(cT) * H, compute_stream_);
+                    kernels::linear_f32(cublas_, d_norm_f32_, lw.d_gate_weight, d_router_logits_, cT, E, H);
+                    kernels::moe_router_topk_f32(
+                        d_router_logits_, lw.d_e_score_correction_bias,
+                        d_span_topk_idx + static_cast<int64_t>(c0) * K,
+                        d_span_topk_w + static_cast<int64_t>(c0) * K,
+                        cT, E, K, cfg.routed_scaling_factor, compute_stream_);
+                }
+                const size_t tk_elems = static_cast<size_t>(span_T) * K;
+                CUDA_CHECK(cudaEventRecord(ev_router_done_, compute_stream_));
+                CUDA_CHECK(cudaStreamWaitEvent(d2h_stream_, ev_router_done_, 0));
+                CUDA_CHECK(cudaMemcpyAsync(h_span_topk_idx_, d_span_topk_idx, tk_elems * sizeof(int32_t), cudaMemcpyDeviceToHost, d2h_stream_));
+                CUDA_CHECK(cudaMemcpyAsync(h_span_topk_w_, d_span_topk_w, tk_elems * sizeof(float), cudaMemcpyDeviceToHost, d2h_stream_));
+                CUDA_CHECK(cudaEventRecord(ev_d2h_done_, d2h_stream_));
+
+                // 2. IMMEDIATELY run shared expert (dequantized ONCE per span!) + zero d_nxt on compute_stream_!
+                if (lw.shared_is_iq4) {
+                    kernels::dequant_iq4_nl_to_bf16(lw.d_shared_up_iq4.qs, lw.d_shared_up_iq4.scales, d_span_w0, I_sh, H, compute_stream_, true);
+                    kernels::dequant_iq4_nl_to_bf16(lw.d_shared_down_iq4.qs, lw.d_shared_down_iq4.scales, d_span_w1, H, I_sh, compute_stream_, true);
+                    for (int c0 = 0; c0 < span_T; c0 += max_chunk_tokens_) {
+                        const int cT = std::min(max_chunk_tokens_, span_T - c0);
+                        kernels::linear_bf16(cublas_, d_span_norm + static_cast<int64_t>(c0) * H, d_span_w0, d_shared_mid_, cT, I_sh, H);
+                        kernels::relu2_bf16_inplace(d_shared_mid_, static_cast<int64_t>(cT) * I_sh, compute_stream_);
+                        kernels::linear_bf16(cublas_, d_shared_mid_, d_span_w1, d_span_shared_out + static_cast<int64_t>(c0) * H, cT, H, I_sh);
+                    }
+                } else {
+                    for (int c0 = 0; c0 < span_T; c0 += max_chunk_tokens_) {
+                        const int cT = std::min(max_chunk_tokens_, span_T - c0);
+                        kernels::linear_bf16(cublas_, d_span_norm + static_cast<int64_t>(c0) * H, lw.d_shared_up, d_shared_mid_, cT, I_sh, H);
+                        kernels::relu2_bf16_inplace(d_shared_mid_, static_cast<int64_t>(cT) * I_sh, compute_stream_);
+                        kernels::linear_bf16(cublas_, d_shared_mid_, lw.d_shared_down, d_span_shared_out + static_cast<int64_t>(c0) * H, cT, H, I_sh);
+                    }
+                }
+                CUDA_CHECK(cudaMemsetAsync(d_nxt, 0, static_cast<size_t>(span_T) * H * sizeof(bf16_t), compute_stream_));
+
+                // 3. Wait for router D2H while shared expert computes, bucketize in flat pinned buffers, upload packed buckets
+                CUDA_CHECK(cudaEventSynchronize(ev_d2h_done_));
+
+                if (opts_.tinker_dump_routing) {
+                    if (tinker_pf_counts_.size() != 2944) tinker_pf_counts_.assign(2944, 0);
+                    for (int t = 0; t < span_T; ++t) {
+                        for (int k = 0; k < K; ++k) {
+                            ++tinker_pf_counts_[static_cast<size_t>(eslot) * E + h_span_topk_idx_[t * K + k]];
+                        }
+                    }
+                }
+                if (opts_.track_prefill_counts && T > 1) {
+                    const int tail_start = std::max(0, T - 2048);
+                    const int hot_start = std::max(0, T - 512);
+                    if (span_off + span_T > tail_start) {
+                        const int t0 = std::max(0, tail_start - span_off);
+                        for (int t = t0; t < span_T; ++t) {
+                            const uint32_t w = ((span_off + t) >= hot_start) ? 4u : 1u;
+                            for (int k = 0; k < K; ++k) {
+                                expert_cache_.record_prefill_use(eslot * E + h_span_topk_idx_[t * K + k], w);
+                            }
+                        }
+                    }
+                }
+
+                const bool layer_k4 = ((opts_.tinker_k4_mask >> eslot) & 1u) != 0u;
+                int exp_cnt[128] = {};
+                int exp_off[128] = {};
+                int exp_cur[128] = {};
+                int total_pairs = 0;
+                auto token_k_keep = [&](int t, float& out_renorm) -> int {
+                    int k_keep = layer_k4 ? 4 : K;
+                    float sum_all = 0.0f;
+                    for (int k = 0; k < K; ++k) sum_all += h_span_topk_w_[t * K + k];
+                    if (!layer_k4 && opts_.tinker_dynamic_tau > 0.0f && eslot > 0 && sum_all > 0.0f) {
+                        while (k_keep > 4 && (h_span_topk_w_[t * K + (k_keep - 1)] / sum_all) < opts_.tinker_dynamic_tau) {
+                            --k_keep;
+                        }
+                    }
+                    out_renorm = 1.0f;
+                    if (k_keep < K && opts_.tinker_k4_renorm) {
+                        float sum_k = 0.0f;
+                        for (int k = 0; k < k_keep; ++k) sum_k += h_span_topk_w_[t * K + k];
+                        if (sum_k > 1e-12f) out_renorm = sum_all / sum_k;
+                    }
+                    return k_keep;
+                };
+                for (int t = 0; t < span_T; ++t) {
+                    float dummy_rn = 1.0f;
+                    const int k_keep = token_k_keep(t, dummy_rn);
+                    for (int k = 0; k < k_keep; ++k) {
+                        ++exp_cnt[h_span_topk_idx_[t * K + k]];
+                    }
+                }
+                for (int e = 0; e < E; ++e) {
+                    exp_off[e] = total_pairs;
+                    exp_cur[e] = total_pairs;
+                    total_pairs += exp_cnt[e];
+                }
+                for (int t = 0; t < span_T; ++t) {
+                    float renorm_scale = 1.0f;
+                    const int k_keep = token_k_keep(t, renorm_scale);
+                    for (int k = 0; k < k_keep; ++k) {
+                        const int e = h_span_topk_idx_[t * K + k];
+                        const int pos = exp_cur[e]++;
+                        h_span_buck_tok_[pos] = t;
+                        h_span_buck_w_[pos] = h_span_topk_w_[t * K + k] * renorm_scale;
+                    }
+                }
+
+                if (total_pairs > 0) {
+                    CUDA_CHECK(cudaMemcpyAsync(d_span_buck_tok, h_span_buck_tok_, static_cast<size_t>(total_pairs) * sizeof(int32_t),
+                                               cudaMemcpyHostToDevice, d2h_stream_));
+                    CUDA_CHECK(cudaMemcpyAsync(d_span_buck_w, h_span_buck_w_, static_cast<size_t>(total_pairs) * sizeof(float),
+                                               cudaMemcpyHostToDevice, d2h_stream_));
+                    CUDA_CHECK(cudaEventRecord(ev_w_ready_, d2h_stream_));
+                    CUDA_CHECK(cudaStreamWaitEvent(compute_stream_, ev_w_ready_, 0));
+                }
+
+                // 4. Execute all 128 routed experts in ascending ID order (0..127), waiting per 8-expert batch!
+                //    Each active expert is dequantized (__ldcs) ONCE for the entire span and tiled at kExpTileM=2048.
+                for (int bi = 0; bi < kSpanBankBatches; ++bi) {
+                    bool batch_has_work = false;
+                    for (int j = 0; j < kBatchExperts; ++j) {
+                        if (exp_cnt[bi * kBatchExperts + j] > 0) { batch_has_work = true; break; }
+                    }
+                    if (!batch_has_work) continue;
+                    CUDA_CHECK(cudaStreamWaitEvent(compute_stream_, ev_bank_batch_ready_[cur_bank][bi], 0));
+
+                    for (int j = 0; j < kBatchExperts; ++j) {
+                        const int e = bi * kBatchExperts + j;
+                        const int M = exp_cnt[e];
+                        if (M == 0) continue;
+
+                        const uint8_t* d_slab = d_bank[cur_bank] + static_cast<size_t>(e) * stride;
+                        const uint8_t* d_up_qs = d_slab;
+                        const uint16_t* d_up_sc = reinterpret_cast<const uint16_t*>(d_slab + weights_->expert_up_qs_bytes());
+                        const uint8_t* d_dn_qs = d_slab + weights_->expert_up_bytes();
+                        const uint16_t* d_dn_sc = reinterpret_cast<const uint16_t*>(d_dn_qs + weights_->expert_dn_qs_bytes());
+                        const int32_t* d_tok_e = d_span_buck_tok + exp_off[e];
+                        const float* d_w_e = d_span_buck_w + exp_off[e];
+
+                        if (M == 1) {
+                            kernels::moe_gather_tokens_bf16(d_span_norm, d_tok_e, d_span_exp_in, 1, H, compute_stream_);
+                            kernels::gemv_iq4_nl_bf16(d_span_exp_in, d_up_qs, d_up_sc, d_span_exp_mid, 1, I_exp, H, /*fuse_relu2=*/true, compute_stream_);
+                            kernels::gemv_iq4_nl_bf16(d_span_exp_mid, d_dn_qs, d_dn_sc, d_span_exp_out, 1, H, I_exp, /*fuse_relu2=*/false, compute_stream_);
+                            kernels::moe_scatter_weighted_add_bf16(d_span_exp_out, d_tok_e, d_w_e, d_nxt, 1, H, compute_stream_);
+                        } else {
+                            kernels::dequant_iq4_nl_to_bf16(d_up_qs, d_up_sc, d_span_w0, I_exp, H, compute_stream_, /*streaming_ldcs=*/true);
+                            kernels::dequant_iq4_nl_to_bf16(d_dn_qs, d_dn_sc, d_span_w1, H, I_exp, compute_stream_, /*streaming_ldcs=*/true);
+                            for (int m0 = 0; m0 < M; m0 += kExpTileM) {
+                                const int mt = std::min(kExpTileM, M - m0);
+                                kernels::moe_gather_tokens_bf16(d_span_norm, d_tok_e + m0, d_span_exp_in, mt, H, compute_stream_);
+                                kernels::linear_bf16(cublas_, d_span_exp_in, d_span_w0, d_span_exp_mid, mt, I_exp, H);
+                                kernels::relu2_bf16_inplace(d_span_exp_mid, static_cast<int64_t>(mt) * I_exp, compute_stream_);
+                                kernels::linear_bf16(cublas_, d_span_exp_mid, d_span_w1, d_span_exp_out, mt, H, I_exp);
+                                kernels::moe_scatter_weighted_add_bf16(d_span_exp_out, d_tok_e + m0, d_w_e + m0, d_nxt, mt, H, compute_stream_);
+                            }
+                        }
+                    }
+                }
+                CUDA_CHECK(cudaEventRecord(ev_bank_done_[cur_bank], compute_stream_));
+                bank_needs_done_wait[cur_bank] = true;
+                cur_bank = nxt_bank;
+
+                // Exact BF16 combine order: mixer_out = bf16(routed + shared), x_out = bf16(x_in + mixer_out)
+                kernels::add_residual_bf16(d_nxt, d_span_shared_out, d_nxt, static_cast<int64_t>(span_T) * H, compute_stream_);
+                kernels::add_residual_bf16(d_cur, d_nxt, d_nxt, static_cast<int64_t>(span_T) * H, compute_stream_);
+            }
+            std::swap(d_cur, d_nxt);
+        }
+
+        // Final norm + optional NLL + last logits (d_exp_w_f32_ sits untouched in reserved_tail!)
+        if (out_mean_nll != nullptr && T > 1) {
+            const int n_nll_in_span = is_last_span ? (span_T - 1) : span_T;
+            for (int c0 = 0; c0 < span_T; c0 += max_chunk_tokens_) {
+                const int cT = std::min(max_chunk_tokens_, span_T - c0);
+                kernels::rms_norm_bf16(d_cur + static_cast<int64_t>(c0) * H, weights_->d_norm_f, d_norm_buf_,
+                                       cT, H, cfg.rms_norm_eps, compute_stream_);
+                const int n_nll_chunk = std::max(0, std::min(cT, n_nll_in_span - c0));
+                for (int s0 = 0; s0 < n_nll_chunk; s0 += 32) {
+                    const int sT = std::min(32, n_nll_chunk - s0);
+                    const bf16_t* x_sub = d_norm_buf_ + static_cast<int64_t>(s0) * H;
+                    if (weights_->lm_head_is_q8()) {
+                        launch_q8_lm_head_f32(x_sub, d_logits_slice_, sT);
+                    } else {
+                        kernels::linear_bf16_to_f32(cublas_, x_sub, weights_->d_lm_head, d_logits_slice_, sT, V, H);
+                    }
+                    CUDA_CHECK(cudaMemcpyAsync(h_slice.data(), d_logits_slice_,
+                                               static_cast<size_t>(sT) * V * sizeof(float), cudaMemcpyDeviceToHost, compute_stream_));
+                    CUDA_CHECK(cudaStreamSynchronize(compute_stream_));
+                    for (int r = 0; r < sT; ++r) {
+                        const float* row = h_slice.data() + static_cast<size_t>(r) * V;
+                        const int target = h_token_ids[span_off + c0 + s0 + r + 1];
+                        float max_v = row[0];
+                        for (int v = 1; v < V; ++v) {
+                            if (row[v] > max_v) max_v = row[v];
+                        }
+                        double sum_exp = 0.0;
+                        for (int v = 0; v < V; ++v) {
+                            sum_exp += std::exp(static_cast<double>(row[v] - max_v));
+                        }
+                        const double log_z = static_cast<double>(max_v) + std::log(sum_exp);
+                        nll_sum += log_z - static_cast<double>(row[target]);
+                        ++nll_count;
+                    }
+                }
+                if (is_last_span && c0 + cT == span_T) {
+                    const bf16_t* last_row = d_norm_buf_ + static_cast<int64_t>(cT - 1) * H;
+                    if (weights_->lm_head_is_q8()) {
+                        launch_q8_lm_head_f32(last_row, d_logits_slice_, 1);
+                    } else {
+                        kernels::linear_bf16_to_f32(cublas_, last_row, weights_->d_lm_head, d_logits_slice_, 1, V, H);
+                    }
+                    h_last_logits_out.resize(V);
+                    CUDA_CHECK(cudaMemcpyAsync(h_last_logits_out.data(), d_logits_slice_,
+                                               static_cast<size_t>(V) * sizeof(float), cudaMemcpyDeviceToHost, compute_stream_));
+                    CUDA_CHECK(cudaStreamSynchronize(compute_stream_));
+                }
+            }
+        } else if (is_last_span) {
+            kernels::rms_norm_bf16(d_cur + static_cast<int64_t>(span_T - 1) * H, weights_->d_norm_f, d_norm_buf_,
+                                   1, H, cfg.rms_norm_eps, compute_stream_);
+            if (weights_->lm_head_is_q8()) {
+                launch_q8_lm_head_f32(d_norm_buf_, d_logits_slice_, 1);
+            } else {
+                kernels::linear_bf16_to_f32(cublas_, d_norm_buf_, weights_->d_lm_head, d_logits_slice_, 1, V, H);
+            }
+            h_last_logits_out.resize(V);
+            CUDA_CHECK(cudaMemcpyAsync(h_last_logits_out.data(), d_logits_slice_,
+                                       static_cast<size_t>(V) * sizeof(float), cudaMemcpyDeviceToHost, compute_stream_));
+            CUDA_CHECK(cudaStreamSynchronize(compute_stream_));
+        }
+    }
+
+    if (out_mean_nll != nullptr) {
+        *out_mean_nll = (nll_count > 0) ? (nll_sum / static_cast<double>(nll_count)) : 0.0;
+    }
+
+    // Return borrowed fixed-VA arena cleanly to ExpertCache for decode seeding
+    CUDA_CHECK(cudaStreamSynchronize(h2d_stream_));
+    CUDA_CHECK(cudaStreamSynchronize(d2h_stream_));
+    CUDA_CHECK(cudaStreamSynchronize(compute_stream_));
+    expert_cache_.return_from_prefill();
+    needs_seed_ = true;
+    return true;
+}
+
 void CascadeEngine::forward_tokens(const int32_t* h_token_ids, int T,
                                    std::vector<float>& h_last_logits_out,
                                    double* out_mean_nll,
@@ -1728,6 +2291,15 @@ void CascadeEngine::forward_tokens(const int32_t* h_token_ids, int T,
         n_tok_cpu_misses_ = 0;
         drip_head_ = 0;
         drip_count_ = 0;
+    }
+
+    // Wide-span multi-chunk prefill via fixed-VA elastic cache borrow & double-buffered layer-ahead banks
+    if (hooks == nullptr && forward_tokens_spanned(h_token_ids, T, h_last_logits_out, out_mean_nll)) {
+        if (T > 1 && weights_->experts_are_iq4() &&
+            expert_cache_.enabled() && opts_.auto_seed_cache && needs_seed_) {
+            seed_cache_from_prefill();
+        }
+        return;
     }
 
     const auto& cfg = weights_->config();

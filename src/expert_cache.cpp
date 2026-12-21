@@ -1,4 +1,5 @@
 #include "expert_cache.h"
+#include "memcpy_batch.h"
 
 #include <algorithm>
 #include <limits>
@@ -24,7 +25,8 @@ void ExpertCache::allocate(int num_total_keys, int num_slots, size_t slot_bytes)
         return;
     }
 
-    CUDA_CHECK(cudaMalloc(&d_pool_, static_cast<size_t>(num_slots_) * slot_bytes_));
+    d_pool_ = vmm_pool_.allocate(static_cast<size_t>(num_slots_) * slot_bytes_);
+    borrowed_for_prefill_ = false;
     slot_to_key_.assign(static_cast<size_t>(num_slots_), -1);
     pinned_.assign(static_cast<size_t>(num_slots_), 0);
     pinned_list_.reserve(32);
@@ -36,10 +38,9 @@ void ExpertCache::allocate(int num_total_keys, int num_slots, size_t slot_bytes)
 }
 
 void ExpertCache::release() {
-    if (d_pool_ != nullptr) {
-        cudaFree(d_pool_);
-        d_pool_ = nullptr;
-    }
+    vmm_pool_.release();
+    d_pool_ = nullptr;
+    borrowed_for_prefill_ = false;
     num_total_keys_ = 0;
     num_slots_ = 0;
     cached_count_ = 0;
@@ -91,6 +92,24 @@ void ExpertCache::evict_tail_slots(int n_tail) {
         slot_inflight_ev_[s] = -1;
         slot_inflight_seq_[s] = 0ULL;
     }
+}
+
+uint8_t* ExpertCache::drain_for_prefill(size_t* out_backed_bytes) {
+    if (!enabled()) {
+        if (out_backed_bytes != nullptr) *out_backed_bytes = 0;
+        return nullptr;
+    }
+    clear();
+    borrowed_for_prefill_ = true;
+    if (out_backed_bytes != nullptr) {
+        *out_backed_bytes = vmm_pool_.mapped_bytes();
+    }
+    return d_pool_;
+}
+
+void ExpertCache::return_from_prefill() {
+    borrowed_for_prefill_ = false;
+    reset_fence_metadata();
 }
 
 void ExpertCache::begin_decode_token() {
@@ -239,14 +258,23 @@ int ExpertCache::seed_from_prefill_counts(const std::vector<const uint8_t*>& h_k
         return 0;
     }
 
+    std::vector<void*> dsts;
+    std::vector<const void*> srcs;
+    std::vector<size_t> lens;
+    dsts.reserve(static_cast<size_t>(n_seed));
+    srcs.reserve(static_cast<size_t>(n_seed));
+    lens.reserve(static_cast<size_t>(n_seed));
     for (int i = 0; i < n_seed; ++i) {
         const int key = chosen[i];
         slot_to_key_[i] = key;
         key_to_slot_[key] = i;
         ++cached_count_;
         score_[key] = kSeedScoreMin + kSeedScoreSpan * norm_pf[key]; // [0.25f, 1.00f]
-        CUDA_CHECK(cudaMemcpyAsync(slot_ptr(i), h_key_ptrs[key], slot_bytes_, cudaMemcpyHostToDevice, stream));
+        dsts.push_back(slot_ptr(i));
+        srcs.push_back(h_key_ptrs[key]);
+        lens.push_back(slot_bytes_);
     }
+    memcpy_batch_h2d_async(dsts.data(), srcs.data(), lens.data(), dsts.size(), stream);
 
     CUDA_CHECK(cudaStreamSynchronize(stream));
     reset_fence_metadata();

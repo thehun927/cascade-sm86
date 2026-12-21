@@ -65,6 +65,7 @@ target_compile_options(cascade_core PRIVATE
 target_link_libraries(cascade_core PUBLIC
     cascade_kernels
     CUDA::cudart
+    CUDA::cuda_driver
     CUDA::cublas
     OpenMP::OpenMP_CXX
 )

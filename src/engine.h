@@ -46,6 +46,8 @@ struct EngineOptions {
     uint32_t tinker_k4_mask = 0;        // bit eslot (0..22): drop ranks 4,5 (K=6->4) on that MoE layer
     bool tinker_k4_renorm = false;      // true: rescale surviving weights to sum6; false: no-renorm (lower rel_l2!)
     float tinker_dynamic_tau = 0.0f;    // >0: on eslot>0, drop ranks 4/5 if w_rank / sum6 < tau
+    bool disable_span_prefill = false;  // test-only override to force 1-chunk prefill for equivalence verification
+    int force_span_tokens = 0;          // test-only cap on span tokens (0 = auto widest fitting up to 32768)
 };
 
 struct DecodeStats {
@@ -149,6 +151,10 @@ private:
     void init_decode_graphs();
     void destroy_decode_graphs();
     void forward_moe_decode_streaming(int layer_idx, int eslot, const bf16_t* d_x_in, bf16_t* d_x_out);
+    bool forward_tokens_spanned(const int32_t* h_token_ids, int T,
+                                std::vector<float>& h_last_logits_out,
+                                double* out_mean_nll);
+    void ensure_span_host_buffers(int span_tokens);
     void launch_iq4_linear_bf16(const bf16_t* d_x, const Iq4DeviceMatrix& w, bf16_t* d_y,
                                 int T, int N, int K, bool fuse_relu2 = false, const bf16_t* residual = nullptr);
     void launch_q8_lm_head_f32(const bf16_t* d_x, float* d_logits, int T);
@@ -190,6 +196,10 @@ private:
     int n_scratch_slots_ = 0;
     cudaEvent_t ev_pf_buf_ready_[2] = {};
     cudaEvent_t ev_pf_buf_done_[2] = {};
+    // Multi-chunk span layer-ahead double-buffered bank prefetch events (16 batches x 8 experts/bank)
+    static constexpr int kSpanBankBatches = 16;
+    cudaEvent_t ev_bank_batch_ready_[2][kSpanBankBatches] = {};
+    cudaEvent_t ev_bank_done_[2] = {};
     // Optional profiling events
     cudaEvent_t ev_prof_a_ = nullptr;
     cudaEvent_t ev_prof_b_ = nullptr;
@@ -220,6 +230,12 @@ private:
     float* h_pf_topk_w_ = nullptr;          // [max_chunk_tokens * 6]
     int32_t* h_pf_bucket_tok_ = nullptr;    // [max_chunk_tokens * 6]
     float* h_pf_bucket_w_ = nullptr;        // [max_chunk_tokens * 6]
+    // Lazily allocated pinned host routing/bucket buffers for wide-span prefill (up to 32,768 tokens)
+    int span_host_cap_ = 0;
+    int32_t* h_span_topk_idx_ = nullptr;
+    float* h_span_topk_w_ = nullptr;
+    int32_t* h_span_buck_tok_ = nullptr;
+    float* h_span_buck_w_ = nullptr;
 
     // Shared scratch buffers allocated once in init()
     int32_t* d_token_ids_ = nullptr; // [max_chunk_tokens]

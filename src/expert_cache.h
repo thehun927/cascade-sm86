@@ -1,6 +1,7 @@
 #pragma once
 
 #include "common.h"
+#include "vmm_arena.h"
 
 #include <cstddef>
 #include <cstdint>
@@ -53,11 +54,20 @@ public:
     // prefill-only FP32 scratch buffers alias onto the tail of d_pool_).
     void evict_tail_slots(int n_tail);
 
+    // Elastic fixed-VA borrow for multi-chunk span prefill (upstream 71648837c / d85e63059 pattern):
+    // drains LRFU mappings while preserving the fixed VA and backing handles; returns arena for decode.
+    uint8_t* drain_for_prefill(size_t* out_backed_bytes = nullptr);
+    void return_from_prefill();
+    bool is_borrowed() const { return borrowed_for_prefill_; }
+    bool is_vmm_backed() const { return vmm_pool_.is_vmm(); }
+
     int num_slots() const { return num_slots_; }
     int cached_count() const { return cached_count_; }
     bool has_any_cached() const { return cached_count_ > 0; }
     size_t slot_bytes() const { return slot_bytes_; }
     size_t vram_bytes() const { return static_cast<size_t>(num_slots_) * slot_bytes_; }
+    size_t backed_bytes() const { return vmm_pool_.mapped_bytes(); }
+    size_t locked_bytes() const { return 0; }
     bool enabled() const { return num_slots_ > 0 && d_pool_ != nullptr; }
 
     // Read-only slot lookup (does not update stats, LRFU score, or active pins; used during T>1 prefill & ranking).
@@ -108,7 +118,9 @@ public:
 private:
     int find_victim(float* out_victim_score = nullptr) const;
 
+    VmmPool vmm_pool_;
     uint8_t* d_pool_ = nullptr;
+    bool borrowed_for_prefill_ = false;
     int num_total_keys_ = 0;
     int num_slots_ = 0;
     int cached_count_ = 0;

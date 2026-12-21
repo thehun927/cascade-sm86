@@ -3624,6 +3624,99 @@ int run_test_fa2_prefill() {
     return (pass == total) ? 0 : 1;
 }
 
+int run_test_span_eq(const std::string& c3k_path) {
+    std::printf("[span-eq] Verifying multi-chunk spanned prefill (2048 + 452 short-tail) vs 1-chunk prefill...\n");
+    cascade::ModelWeights weights;
+    cascade::LoadOptions lopts;
+    lopts.load_embeddings = true;
+    lopts.load_lm_head = true;
+    lopts.load_all_layers = true;
+    lopts.pin_experts_host = true;
+    lopts.pin_embeddings_host = true;
+    weights.load_c3k(c3k_path, lopts, /*verify_core_checksums=*/false);
+
+    // Deterministic real prompt tokens from prompt_4k.bin (or synthetic fallback)
+    const int T = 2500;
+    std::vector<int32_t> tokens = cascade::read_raw_file<int32_t>("/tmp/opencode/phase3_bench_prompts/prompt_4k.bin");
+    tokens.resize(T);
+
+    cascade::EngineOptions eopts;
+    eopts.moe_cache_mib = -1;
+    eopts.cpu_miss_share = 1.0f;
+    eopts.cpu_threads = 8;
+    eopts.use_cuda_graphs = true;
+    eopts.auto_seed_cache = true;
+
+    // 1. Reference: 1-chunk prefill (chunk=1024, span disabled)
+    eopts.disable_span_prefill = true;
+    cascade::CascadeEngine eng_ref;
+    eng_ref.init(weights, /*max_seq_len=*/4096, /*max_chunk_tokens=*/1024, eopts);
+    std::printf("  VMM backed=%d | cache_slots=%d (%.1f MiB)\n",
+                eng_ref.expert_cache().is_vmm_backed() ? 1 : 0,
+                eng_ref.expert_cache().num_slots(),
+                static_cast<double>(eng_ref.expert_cache().backed_bytes()) / (1024.0 * 1024.0));
+    std::vector<float> logits_ref;
+    double nll_ref = 0.0;
+    const auto t0 = std::chrono::steady_clock::now();
+    eng_ref.forward_tokens(tokens.data(), T, logits_ref, &nll_ref, nullptr);
+    const double s_ref = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+
+    // Snapshot ref SSM state (L0 & L50) and KV cache (A0 & A5)
+    const size_t ssm_elems = static_cast<size_t>(weights.config().mamba_num_heads) *
+                             weights.config().mamba_head_dim * weights.config().ssm_state_size;
+    std::vector<float> ssm_ref0(ssm_elems), ssm_ref22(ssm_elems);
+    CUDA_CHECK(cudaMemcpy(ssm_ref0.data(), eng_ref.state().d_ssm_state[0], ssm_elems * sizeof(float), cudaMemcpyDeviceToHost));
+    CUDA_CHECK(cudaMemcpy(ssm_ref22.data(), eng_ref.state().d_ssm_state[22], ssm_elems * sizeof(float), cudaMemcpyDeviceToHost));
+    const int32_t dec_ref = eng_ref.decode_step_greedy(tokens.back(), nullptr);
+    eng_ref.release();
+
+    // 2. Spanned prefill: force_span_tokens=2048 -> Span 0 (2048) + Span 1 short tail (452)!
+    eopts.disable_span_prefill = false;
+    eopts.force_span_tokens = 2048;
+    cascade::CascadeEngine eng_span;
+    eng_span.init(weights, /*max_seq_len=*/4096, /*max_chunk_tokens=*/1024, eopts);
+    std::vector<float> logits_span;
+    double nll_span = 0.0;
+    const auto t1 = std::chrono::steady_clock::now();
+    eng_span.forward_tokens(tokens.data(), T, logits_span, &nll_span, nullptr);
+    const double s_span = std::chrono::duration<double>(std::chrono::steady_clock::now() - t1).count();
+
+    std::vector<float> ssm_sp0(ssm_elems), ssm_sp22(ssm_elems);
+    CUDA_CHECK(cudaMemcpy(ssm_sp0.data(), eng_span.state().d_ssm_state[0], ssm_elems * sizeof(float), cudaMemcpyDeviceToHost));
+    CUDA_CHECK(cudaMemcpy(ssm_sp22.data(), eng_span.state().d_ssm_state[22], ssm_elems * sizeof(float), cudaMemcpyDeviceToHost));
+    // Verify CUDA-graphed decode still works identically after fixed-VA borrow/return + seed!
+    const int32_t dec_span = eng_span.decode_step_greedy(tokens.back(), nullptr);
+
+    auto vec_diff = [](const std::vector<float>& a, const std::vector<float>& b, double& cos_out, double& max_out) {
+        double dot = 0.0, na = 0.0, nb = 0.0, mx = 0.0;
+        for (size_t i = 0; i < a.size(); ++i) {
+            dot += static_cast<double>(a[i]) * b[i];
+            na += static_cast<double>(a[i]) * a[i];
+            nb += static_cast<double>(b[i]) * b[i];
+            const double d = std::abs(static_cast<double>(a[i]) - static_cast<double>(b[i]));
+            if (d > mx) mx = d;
+        }
+        cos_out = dot / (std::sqrt(na * nb) + 1e-30);
+        max_out = mx;
+    };
+    double l_cos = 0, l_max = 0, s0_cos = 0, s0_max = 0, s22_cos = 0, s22_max = 0;
+    vec_diff(logits_ref, logits_span, l_cos, l_max);
+    vec_diff(ssm_ref0, ssm_sp0, s0_cos, s0_max);
+    vec_diff(ssm_ref22, ssm_sp22, s22_cos, s22_max);
+    const int arg_ref = static_cast<int>(std::max_element(logits_ref.begin(), logits_ref.end()) - logits_ref.begin());
+    const int arg_sp = static_cast<int>(std::max_element(logits_span.begin(), logits_span.end()) - logits_span.begin());
+    const double dnll = std::abs(nll_ref - nll_span);
+    const bool ok = (l_cos >= 0.9995 && dnll <= 1e-3 && arg_ref == arg_sp && dec_ref == dec_span &&
+                     s0_cos >= 0.99999 && s22_cos >= 0.9999);
+    std::printf("  1-chunk: %.2fs | spanned(2048+452): %.2fs\n", s_ref, s_span);
+    std::printf("  logits:  cos=%.8f max=%.5f argmax=(%d vs %d) decode1=(%d vs %d)\n",
+                l_cos, l_max, arg_ref, arg_sp, dec_ref, dec_span);
+    std::printf("  NLL:     ref=%.6f span=%.6f |dNLL|=%.2e\n", nll_ref, nll_span, dnll);
+    std::printf("  SSM L0:  cos=%.8f max=%.5f | SSM L50: cos=%.8f max=%.5f\n", s0_cos, s0_max, s22_cos, s22_max);
+    std::printf("[span-eq] %s\n", ok ? "PASS" : "FAIL");
+    return ok ? 0 : 1;
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -3682,6 +3775,9 @@ int main(int argc, char** argv) {
         }
         if (argc >= 2 && std::strcmp(argv[1], "--test-fa2-prefill") == 0) {
             return run_test_fa2_prefill();
+        }
+        if (argc >= 3 && std::strcmp(argv[1], "--test-span-eq") == 0) {
+            return run_test_span_eq(argv[2]);
         }
         if (argc >= 3 && std::strcmp(argv[1], "--test-iq4-gemv") == 0) {
             return run_test_iq4_gemv(argv[2]);

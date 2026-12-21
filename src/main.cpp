@@ -4030,6 +4030,9 @@ int main(int argc, char** argv) {
         if (argc >= 2 && std::strcmp(argv[1], "--serve") == 0) {
             return cascade::run_serve_launcher(argc, argv);
         }
+        if (argc >= 2 && std::strcmp(argv[1], "--test-guardrails") == 0) {
+            return cascade::run_test_guardrails();
+        }
         std::printf("cascade_engine (Cascade-Mabel Phase 3 sm_86 engine)\n");
         std::printf("Usage:\n");
         std::printf("  %s --self-test-empty\n", argv[0]);

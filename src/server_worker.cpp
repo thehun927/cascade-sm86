@@ -358,6 +358,11 @@ int run_serve_worker(int argc, char** argv) {
             if (req.has("max_tokens")) gparams.max_tokens = static_cast<int>(req.at("max_tokens").int_val);
             if (req.has("temperature")) gparams.temperature = static_cast<float>(req.at("temperature").num_val);
             if (req.has("top_p")) gparams.top_p = static_cast<float>(req.at("top_p").num_val);
+            if (req.has("frequency_penalty")) gparams.frequency_penalty = static_cast<float>(req.at("frequency_penalty").num_val);
+            if (req.has("presence_penalty")) gparams.presence_penalty = static_cast<float>(req.at("presence_penalty").num_val);
+            if (req.has("repeat_window")) gparams.repeat_window = static_cast<int>(req.at("repeat_window").int_val);
+            if (req.has("repeat_count")) gparams.repeat_count = static_cast<int>(req.at("repeat_count").int_val);
+            if (req.has("repeat_max_period")) gparams.repeat_max_period = static_cast<int>(req.at("repeat_max_period").int_val);
             if (req.has("has_seed") && req.at("has_seed").bool_val && req.has("seed")) {
                 gparams.has_seed = true;
                 gparams.seed = static_cast<uint64_t>(req.at("seed").int_val);
@@ -400,21 +405,31 @@ int run_serve_worker(int argc, char** argv) {
             std::fprintf(proto_fp,
                          "{\"event\":\"done\",\"id\":\"%s\",\"generated_ids\":%s,"
                          "\"stop_reason\":\"%s\",\"eos_token_hit\":%d,"
+                         "\"repeat_breaker\":%s,\"repeat_period\":%d,\"repeat_window\":%d,\"repeat_count\":%d,"
                          "\"prompt_tokens\":%d,\"completion_tokens\":%d,"
                          "\"prefill_s\":%.6f,\"seed_s\":%.6f,\"decode_s\":%.6f,"
                          "\"prefill_tps\":%.3f,\"decode_tps\":%.3f}\n",
                          esc_id.c_str(), ids_str.c_str(),
                          json_escape(res.stop_reason).c_str(), res.eos_token_hit,
+                         res.repeat_breaker_fired ? "true" : "false",
+                         res.repeat_period, res.repeat_window, res.repeat_count,
                          res.prompt_tokens, res.completion_tokens,
                          res.prefill_s, res.seed_s, res.decode_s,
                          res.prefill_tps, res.decode_tps);
             std::fflush(proto_fp);
 
+            if (res.repeat_breaker_fired) {
+                std::fprintf(stderr,
+                             "[serve-worker] repeat_breaker fired: id=%s period=%d window=%d repeats=%d completion_tokens=%d\n",
+                             req_id.c_str(), res.repeat_period, res.repeat_window, res.repeat_count,
+                             res.completion_tokens);
+            }
             std::fprintf(stderr,
-                         "[serve-worker] id=%s prompt=%d gen=%d/%d (%s) temp=%.2f pf=%.2fs (%.1f t/s) dec=%.2fs (%.2f t/s)\n",
+                         "[serve-worker] id=%s prompt=%d gen=%d/%d (%s) temp=%.2f fp=%.2f pp=%.2f pf=%.2fs (%.1f t/s) dec=%.2fs (%.2f t/s)\n",
                          req_id.c_str(), res.prompt_tokens, res.completion_tokens, gparams.max_tokens,
                          res.stop_reason.c_str(),
-                         gparams.temperature, res.prefill_s, res.prefill_tps, res.decode_s, res.decode_tps);
+                         gparams.temperature, gparams.frequency_penalty, gparams.presence_penalty,
+                         res.prefill_s, res.prefill_tps, res.decode_s, res.decode_tps);
             std::fflush(stderr);
         } catch (const std::exception& e) {
             std::fprintf(proto_fp, "{\"event\":\"error\",\"id\":\"%s\",\"message\":\"%s\"}\n",
@@ -471,6 +486,126 @@ int run_serve_launcher(int argc, char** argv) {
 
     execv(py_bin.c_str(), c_argv.data());
     throw std::runtime_error("execv failed for " + py_bin);
+}
+
+int run_test_guardrails() {
+    auto check = [](bool cond, const char* msg) {
+        if (!cond) {
+            std::fprintf(stderr, "[test-guardrails] FAIL: %s\n", msg);
+            std::exit(1);
+        }
+    };
+
+    // 1. Exact period P=64, W=64, K=3 fires at exact token 192 (3*64)
+    {
+        RepeatCycleDetector det(64, 3, 1024);
+        std::vector<int32_t> seq;
+        int fired_at = -1, fired_p = 0;
+        for (int i = 0; i < 256; ++i) {
+            seq.push_back(1000 + (i % 64));
+            const int p = det.push_and_check(seq);
+            if (p > 0) { fired_at = static_cast<int>(seq.size()); fired_p = p; break; }
+        }
+        check(fired_at == 192 && fired_p == 64, "P=64 must fire at token 192 with period 64");
+        std::printf("[test-guardrails] P=64 verbatim cycle -> fired at tok %d (p=%d): PASS\n", fired_at, fired_p);
+    }
+
+    // 2. Multi-sentence paragraph cycle P=110 (DSH Book Team failure shape) fires at 2*110+64=284
+    {
+        RepeatCycleDetector det(64, 3, 1024);
+        std::vector<int32_t> seq;
+        int fired_at = -1, fired_p = 0;
+        // 35 unique preamble tokens followed by verbatim 110-token loop
+        for (int i = 0; i < 35; ++i) {
+            seq.push_back(5000 + i);
+            check(det.push_and_check(seq) == 0, "preamble must not fire");
+        }
+        for (int i = 0; i < 400; ++i) {
+            seq.push_back(2000 + (i % 110));
+            const int p = det.push_and_check(seq);
+            if (p > 0) { fired_at = static_cast<int>(seq.size()); fired_p = p; break; }
+        }
+        check(fired_at == 35 + 2 * 110 + 64 && fired_p == 110, "P=110 cycle after preamble must fire at 35+284=319");
+        std::printf("[test-guardrails] P=110 multi-sentence cycle -> fired at tok %d (p=%d): PASS\n", fired_at, fired_p);
+    }
+
+    // 3. Short stuck cycle P=10 fires at 2*10+64=84; P=1 fires at 66
+    {
+        RepeatCycleDetector det10(64, 3, 1024);
+        std::vector<int32_t> seq;
+        int fired_at = -1, fired_p = 0;
+        for (int i = 0; i < 200; ++i) {
+            seq.push_back(300 + (i % 10));
+            const int p = det10.push_and_check(seq);
+            if (p > 0) { fired_at = static_cast<int>(seq.size()); fired_p = p; break; }
+        }
+        check(fired_at == 84 && fired_p == 10, "P=10 cycle must fire at tok 84");
+        std::printf("[test-guardrails] P=10 short cycle -> fired at tok %d (p=%d): PASS\n", fired_at, fired_p);
+
+        RepeatCycleDetector det1(64, 3, 1024);
+        seq.clear();
+        fired_at = -1; fired_p = 0;
+        for (int i = 0; i < 100; ++i) {
+            seq.push_back(42);
+            const int p = det1.push_and_check(seq);
+            if (p > 0) { fired_at = static_cast<int>(seq.size()); fired_p = p; break; }
+        }
+        check(fired_at == 66 && fired_p == 1, "P=1 stuck token must fire at tok 66");
+        std::printf("[test-guardrails] P=1 stuck token -> fired at tok %d (p=%d): PASS\n", fired_at, fired_p);
+    }
+
+    // 4. Non-looping and 2-copy-only sequences must NEVER fire
+    {
+        RepeatCycleDetector det(64, 3, 1024);
+        std::vector<int32_t> seq;
+        for (int i = 0; i < 128; ++i) {
+            seq.push_back(1000 + (i % 64)); // only 2 copies!
+            check(det.push_and_check(seq) == 0, "2 copies only must not fire");
+        }
+        for (int i = 0; i < 1000; ++i) {
+            seq.push_back(10000 + i);
+            check(det.push_and_check(seq) == 0, "non-repeating sequence must not fire");
+        }
+        // Repeated 64-tok phrase with DIFFERENT middle text (non-contiguous gap) must NOT fire!
+        RepeatCycleDetector det_gap(64, 3, 1024);
+        std::vector<int32_t> gseq;
+        for (int rep = 0; rep < 3; ++rep) {
+            for (int j = 0; j < 64; ++j) {
+                gseq.push_back(700 + j);
+                check(det_gap.push_and_check(gseq) == 0, "non-contiguous gap repeat must not fire");
+            }
+            for (int j = 0; j < 20; ++j) {
+                gseq.push_back(9000 + rep * 100 + j); // different separator each time!
+                check(det_gap.push_and_check(gseq) == 0, "gap separator must not fire");
+            }
+        }
+        std::printf("[test-guardrails] Non-looping / 2-copy / gapped non-cycle -> 0 false fires: PASS\n");
+    }
+
+    // 5. OpenAI frequency_penalty & presence_penalty logit adjustments
+    {
+        std::vector<float> logits = {5.0f, 4.8f, 4.5f, 1.0f};
+        std::vector<int32_t> counts = {3, 1, 0, 0};
+        std::vector<int32_t> seen = {0, 1};
+        // Zero penalties -> bit-exact no-op
+        auto l0 = logits;
+        apply_logit_penalties(l0, seen, counts, 0.0f, 0.0f);
+        check(l0 == logits, "0.0 penalties must leave logits bit-identical");
+        // frequency_penalty=0.4, presence_penalty=0.2:
+        // tok 0: 5.0 - (0.4*3 + 0.2) = 3.6
+        // tok 1: 4.8 - (0.4*1 + 0.2) = 4.2
+        // tok 2: 4.5 (unseen -> becomes new greedy argmax!)
+        apply_logit_penalties(logits, seen, counts, 0.4f, 0.2f);
+        check(std::abs(logits[0] - 3.6f) < 1e-6f && std::abs(logits[1] - 4.2f) < 1e-6f && logits[2] == 4.5f,
+              "penalty arithmetic mismatch");
+        int best = 0;
+        for (int i = 1; i < 4; ++i) if (logits[i] > logits[best]) best = i;
+        check(best == 2, "greedy argmax after penalty should switch from tok 0 to unseen tok 2");
+        std::printf("[test-guardrails] frequency_penalty=0.4 / presence_penalty=0.2 logit shift & greedy flip: PASS\n");
+    }
+
+    std::printf("[test-guardrails] ALL 5 C++ GUARDRAIL CORE CHECKS PASS\n");
+    return 0;
 }
 
 } // namespace cascade

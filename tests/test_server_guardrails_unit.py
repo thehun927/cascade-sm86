@@ -24,6 +24,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import urllib.error
 import urllib.request
 from pathlib import Path
 
@@ -62,10 +63,17 @@ for line in sys.stdin:
 
     # For small slow test (seed=777), sleep slightly so /health observes mid-flight progress
     slow = (req.get("has_seed") and int(req.get("seed", 0)) == 777)
+    # For synthetic repeat_breaker mock test (seed=888), emit repeat_breaker done event at 192 tokens
+    mock_loop = (req.get("has_seed") and int(req.get("seed", 0)) == 888)
+    fp = float(req.get("frequency_penalty", 0.0))
+    pp = float(req.get("presence_penalty", 0.0))
     tok_id = 1049  # "1"
+    if fp > 0.0 or pp > 0.0:
+        tok_id = 1050  # "2" to prove penalties reached worker cleanly
     gen_ids = []
     t0 = time.monotonic()
-    for step in range(max_tokens):
+    limit = 192 if mock_loop else max_tokens
+    for step in range(limit):
         gen_ids.append(tok_id)
         if slow:
             time.sleep(0.015)
@@ -82,8 +90,12 @@ for line in sys.stdin:
         "event": "done",
         "id": req_id,
         "generated_ids": gen_ids,
-        "stop_reason": "length",
+        "stop_reason": "repeat_breaker" if mock_loop else "length",
         "eos_token_hit": -1,
+        "repeat_breaker": mock_loop,
+        "repeat_period": 64 if mock_loop else 0,
+        "repeat_window": 64 if mock_loop else 0,
+        "repeat_count": 3 if mock_loop else 0,
         "prompt_tokens": len(input_ids),
         "completion_tokens": len(gen_ids),
         "prefill_s": 0.001,
@@ -278,10 +290,60 @@ def main() -> int:
                 assert r_big["usage"]["completion_tokens"] == 12000
                 print("[unit] 5. explicit max_tokens=12000 preserved: PASS")
 
-                # 6. Returned to idle (no current)
+                # 6. repeat_breaker maps cleanly to finish_reason="stop" and logs repeat_breaker fired
+                r_loop = post_json(
+                    base,
+                    "/v1/chat/completions",
+                    {
+                        "model": "cascade-3",
+                        "messages": [{"role": "user", "content": "Loop breaker mapping test"}],
+                        "temperature": 0.0,
+                        "seed": 888,
+                        "return_token_ids": True,
+                        "chat_template_kwargs": {"enable_thinking": False},
+                    },
+                )
+                assert r_loop["choices"][0]["finish_reason"] == "stop"
+                assert r_loop["choices"][0]["repeat_breaker"]["fired"] is True
+                assert r_loop["usage"]["completion_tokens"] == 192
+                print("[unit] 6. repeat_breaker -> finish_reason='stop' & metadata: PASS")
+
+                # 7. frequency_penalty & presence_penalty forwarded & range-validated
+                r_pen = post_json(
+                    base,
+                    "/v1/chat/completions",
+                    {
+                        "model": "cascade-3",
+                        "messages": [{"role": "user", "content": "Penalty test"}],
+                        "max_tokens": 8,
+                        "temperature": 0.0,
+                        "frequency_penalty": 0.4,
+                        "presence_penalty": 0.2,
+                        "return_token_ids": True,
+                        "chat_template_kwargs": {"enable_thinking": False},
+                    },
+                )
+                assert r_pen["choices"][0]["token_ids"] == [1050] * 8
+                # Out-of-range penalty returns 400
+                try:
+                    post_json(
+                        base,
+                        "/v1/chat/completions",
+                        {
+                            "model": "cascade-3",
+                            "messages": [{"role": "user", "content": "Bad penalty"}],
+                            "frequency_penalty": 3.5,
+                        },
+                    )
+                    raise AssertionError("Expected HTTP 400 on out-of-range frequency_penalty")
+                except urllib.error.HTTPError as he:
+                    assert he.code == 400
+                print("[unit] 7. frequency_penalty/presence_penalty forwarding & 400 validation: PASS")
+
+                # 8. Returned to idle (no current)
                 h_end = get_json(base, "/health")
                 assert h_end["busy"] is False and "current" not in h_end
-                print("[unit] 6. post-request idle /health clean: PASS")
+                print("[unit] 8. post-request idle /health clean: PASS")
             finally:
                 proc.send_signal(signal.SIGTERM)
                 proc.wait(timeout=5)
@@ -289,7 +351,9 @@ def main() -> int:
         logs = stderr_log.read_text()
         assert "max_tokens=8192 (default)" in logs, f"Missing default cap log line:\n{logs}"
         assert "max_tokens=12000 (explicit)" in logs, f"Missing explicit cap log line:\n{logs}"
-        print("[unit] 7. applied cap logged in [sluice-req] lines: PASS")
+        assert "repeat_breaker fired:" in logs, f"Missing repeat_breaker log line:\n{logs}"
+        assert "fp=0.40 pp=0.20" in logs, f"Missing penalty log fields:\n{logs}"
+        print("[unit] 9. applied cap, penalties & repeat_breaker logged in [sluice-req] lines: PASS")
         print("[unit] ALL GUARDRAIL UNIT TESTS PASS")
     return 0
 

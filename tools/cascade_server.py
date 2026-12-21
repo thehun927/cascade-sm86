@@ -654,11 +654,23 @@ class CascadeRequestHandler(BaseHTTPRequestHandler):
         has_seed = body.get("seed") is not None
         seed = int(body["seed"]) if has_seed else 0
 
+        fp_val = body.get("frequency_penalty")
+        frequency_penalty = 0.0 if fp_val is None else float(fp_val)
+        if frequency_penalty < -2.0 or frequency_penalty > 2.0:
+            raise ValueError("frequency_penalty must be in [-2.0, 2.0]")
+
+        pp_val = body.get("presence_penalty")
+        presence_penalty = 0.0 if pp_val is None else float(pp_val)
+        if presence_penalty < -2.0 or presence_penalty > 2.0:
+            raise ValueError("presence_penalty must be in [-2.0, 2.0]")
+
         return (
             {
                 "max_tokens": max_tokens,
                 "temperature": temperature,
                 "top_p": top_p,
+                "frequency_penalty": frequency_penalty,
+                "presence_penalty": presence_penalty,
                 "has_seed": has_seed,
                 "seed": seed,
                 "eos_ids": DEFAULT_EOS_IDS,
@@ -711,7 +723,7 @@ class CascadeRequestHandler(BaseHTTPRequestHandler):
         print(
             f"[sluice-req] id={req_id} endpoint=/v1/chat/completions prompt_tokens={len(input_ids)} "
             f"max_tokens={gparams['max_tokens']} ({cap_source}) temp={gparams['temperature']:.2f} "
-            f"stream={stream}",
+            f"fp={gparams['frequency_penalty']:.2f} pp={gparams['presence_penalty']:.2f} stream={stream}",
             file=sys.stderr,
             flush=True,
         )
@@ -764,9 +776,17 @@ class CascadeRequestHandler(BaseHTTPRequestHandler):
 
         content, tool_calls = parse_tool_calls(after_think, tools)
         w_stop = res.get("stop_reason", "length")
+        if res.get("repeat_breaker"):
+            print(
+                f"[sluice-req] repeat_breaker fired: id={req_id} period={res.get('repeat_period')} "
+                f"window={res.get('repeat_window')} repeats={res.get('repeat_count')} "
+                f"completion_tokens={res.get('completion_tokens')}",
+                file=sys.stderr,
+                flush=True,
+            )
         if tool_calls:
             finish_reason = "tool_calls"
-        elif stop_hit or w_stop in ("eos", "stop"):
+        elif stop_hit or w_stop in ("eos", "stop", "repeat_breaker"):
             finish_reason = "stop"
         else:
             finish_reason = "length"
@@ -784,6 +804,13 @@ class CascadeRequestHandler(BaseHTTPRequestHandler):
         }
         if return_token_ids:
             choice["token_ids"] = gen_ids
+            if res.get("repeat_breaker"):
+                choice["repeat_breaker"] = {
+                    "fired": True,
+                    "period": res.get("repeat_period"),
+                    "window": res.get("repeat_window"),
+                    "repeats": res.get("repeat_count"),
+                }
 
         resp: dict[str, Any] = {
             "id": req_id,
@@ -960,9 +987,17 @@ class CascadeRequestHandler(BaseHTTPRequestHandler):
 
         res = item.result or {}
         w_stop = res.get("stop_reason", "length")
+        if res.get("repeat_breaker"):
+            print(
+                f"[sluice-req] repeat_breaker fired: id={req_id} period={res.get('repeat_period')} "
+                f"window={res.get('repeat_window')} repeats={res.get('repeat_count')} "
+                f"completion_tokens={res.get('completion_tokens')}",
+                file=sys.stderr,
+                flush=True,
+            )
         if tool_calls:
             finish_reason = "tool_calls"
-        elif stop_triggered or w_stop in ("eos", "stop"):
+        elif stop_triggered or w_stop in ("eos", "stop", "repeat_breaker"):
             finish_reason = "stop"
         else:
             finish_reason = "length"
@@ -1012,7 +1047,7 @@ class CascadeRequestHandler(BaseHTTPRequestHandler):
         print(
             f"[sluice-req] id={req_id} endpoint=/v1/completions prompt_tokens={len(input_ids)} "
             f"max_tokens={gparams['max_tokens']} ({cap_source}) temp={gparams['temperature']:.2f} "
-            f"stream={stream}",
+            f"fp={gparams['frequency_penalty']:.2f} pp={gparams['presence_penalty']:.2f} stream={stream}",
             file=sys.stderr,
             flush=True,
         )
@@ -1047,7 +1082,15 @@ class CascadeRequestHandler(BaseHTTPRequestHandler):
             text = body["prompt"] + text
 
         w_stop = res.get("stop_reason", "length")
-        finish_reason = "stop" if (stop_hit or w_stop in ("eos", "stop")) else "length"
+        if res.get("repeat_breaker"):
+            print(
+                f"[sluice-req] repeat_breaker fired: id={req_id} period={res.get('repeat_period')} "
+                f"window={res.get('repeat_window')} repeats={res.get('repeat_count')} "
+                f"completion_tokens={res.get('completion_tokens')}",
+                file=sys.stderr,
+                flush=True,
+            )
+        finish_reason = "stop" if (stop_hit or w_stop in ("eos", "stop", "repeat_breaker")) else "length"
 
         choice: dict[str, Any] = {
             "index": 0,
@@ -1056,6 +1099,13 @@ class CascadeRequestHandler(BaseHTTPRequestHandler):
         }
         if return_token_ids:
             choice["token_ids"] = gen_ids
+            if res.get("repeat_breaker"):
+                choice["repeat_breaker"] = {
+                    "fired": True,
+                    "period": res.get("repeat_period"),
+                    "window": res.get("repeat_window"),
+                    "repeats": res.get("repeat_count"),
+                }
 
         resp: dict[str, Any] = {
             "id": req_id,
@@ -1142,7 +1192,15 @@ class CascadeRequestHandler(BaseHTTPRequestHandler):
 
         res = item.result or {}
         w_stop = res.get("stop_reason", "length")
-        finish_reason = "stop" if (stop_triggered or w_stop in ("eos", "stop")) else "length"
+        if res.get("repeat_breaker"):
+            print(
+                f"[sluice-req] repeat_breaker fired: id={req_id} period={res.get('repeat_period')} "
+                f"window={res.get('repeat_window')} repeats={res.get('repeat_count')} "
+                f"completion_tokens={res.get('completion_tokens')}",
+                file=sys.stderr,
+                flush=True,
+            )
+        finish_reason = "stop" if (stop_triggered or w_stop in ("eos", "stop", "repeat_breaker")) else "length"
         self._write_sse(make_chunk("", finish_reason=finish_reason))
         self._write_sse("[DONE]")
 

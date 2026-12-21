@@ -82,18 +82,28 @@ struct ForwardHooks {
 
 struct GenerateParams {
     int max_tokens = 256;
-    float temperature = 0.0f;       // <= 0.0f -> greedy argmax (CUDA-graphed fast path)
+    float temperature = 0.0f;       // <= 0.0f -> greedy argmax (CUDA-graphed fast path when penalties == 0)
     float top_p = 1.0f;             // (0, 1.0] nucleus sampling when temperature > 0
+    float frequency_penalty = 0.0f; // OpenAI [-2.0, 2.0]; 0.0 = bit-exact default fast path
+    float presence_penalty = 0.0f;  // OpenAI [-2.0, 2.0]; 0.0 = bit-exact default fast path
     uint64_t seed = 0;              // explicit RNG seed when has_seed == true
     bool has_seed = false;
     std::vector<int32_t> eos_token_ids = {11, 2};
     bool clear_expert_cache = true; // per-request determinism & zero cross-request state leakage
+    // Verbatim token-span repetition circuit-breaker (0 disables)
+    int repeat_window = 64;         // trailing window W that must repeat verbatim
+    int repeat_count = 3;           // consecutive verbatim repeats K required to fire
+    int repeat_max_period = 1024;   // max cycle period P searched (catches 1..1024-tok loops)
 };
 
 struct GenerateResult {
     std::vector<int32_t> generated_ids; // includes EOS token if hit
-    std::string stop_reason;            // "eos", "length", "stop", "ctx_limit"
+    std::string stop_reason;            // "eos", "length", "stop", "ctx_limit", "repeat_breaker"
     int32_t eos_token_hit = -1;
+    bool repeat_breaker_fired = false;
+    int repeat_period = 0;
+    int repeat_window = 0;
+    int repeat_count = 0;
     int prompt_tokens = 0;
     int completion_tokens = 0;
     double prefill_s = 0.0;
@@ -102,6 +112,32 @@ struct GenerateResult {
     double prefill_tps = 0.0;
     double decode_tps = 0.0;
 };
+
+// Deterministic rolling-hash detector for exact verbatim token-span repetition cycles.
+// Fires when a W-token trailing window repeats verbatim K consecutive times at constant period P in [1, max_period]
+// (plus contiguous full-period equality for P > W). Returns detected period P > 0, or 0 if no cycle.
+class RepeatCycleDetector {
+public:
+    RepeatCycleDetector(int window = 64, int repeats = 3, int max_period = 1024);
+    bool enabled() const { return window_ > 0 && repeats_ >= 2 && max_period_ >= 1; }
+    // Push latest token (already appended to gen_ids) and check for verbatim cycle.
+    int push_and_check(const std::vector<int32_t>& gen_ids);
+
+private:
+    int window_ = 64;
+    int repeats_ = 3;
+    int max_period_ = 1024;
+    uint64_t pow_base_ = 1ULL;
+    uint64_t cur_hash_ = 0ULL;
+    std::vector<uint64_t> win_hashes_;
+};
+
+// Apply OpenAI frequency_penalty and presence_penalty to logits in-place for all seen completion tokens.
+void apply_logit_penalties(std::vector<float>& logits,
+                           const std::vector<int32_t>& seen_tokens,
+                           const std::vector<int32_t>& tok_counts,
+                           float frequency_penalty,
+                           float presence_penalty);
 
 class CascadeEngine {
 public:

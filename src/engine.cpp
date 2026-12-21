@@ -2521,6 +2521,91 @@ int32_t sample_next_token_f32(const std::vector<float>& logits, float temperatur
 
 } // namespace
 
+RepeatCycleDetector::RepeatCycleDetector(int window, int repeats, int max_period)
+    : window_(window), repeats_(repeats), max_period_(max_period) {
+    if (!enabled()) return;
+    constexpr uint64_t kBase = 1315423911ULL | 1ULL;
+    pow_base_ = 1ULL;
+    for (int i = 0; i < window_; ++i) {
+        pow_base_ *= kBase;
+    }
+}
+
+int RepeatCycleDetector::push_and_check(const std::vector<int32_t>& gen_ids) {
+    if (!enabled() || gen_ids.empty()) return 0;
+    constexpr uint64_t kBase = 1315423911ULL | 1ULL;
+    auto mix = [](int32_t tok) -> uint64_t {
+        return static_cast<uint64_t>(static_cast<uint32_t>(tok)) + 0x9e3779b97f4a7c15ULL;
+    };
+
+    const int n = static_cast<int>(gen_ids.size());
+    const int idx = n - 1;
+    const uint64_t m_in = mix(gen_ids[idx]);
+    if (idx < window_) {
+        cur_hash_ = cur_hash_ * kBase + m_in;
+    } else {
+        cur_hash_ = cur_hash_ * kBase + m_in - mix(gen_ids[idx - window_]) * pow_base_;
+    }
+    win_hashes_.push_back(cur_hash_);
+
+    if (n < window_ + (repeats_ - 1)) return 0;
+    const int max_p = std::min(max_period_, (n - window_) / (repeats_ - 1));
+    const uint64_t h0 = win_hashes_[idx];
+
+    for (int p = 1; p <= max_p; ++p) {
+        bool hash_match = true;
+        for (int k = 1; k < repeats_; ++k) {
+            if (win_hashes_[idx - k * p] != h0) {
+                hash_match = false;
+                break;
+            }
+        }
+        if (!hash_match) continue;
+
+        // Exact token-by-token verification (zero hash-collision risk)
+        bool exact = true;
+        const int off_cur = n - window_;
+        for (int k = 1; k < repeats_ && exact; ++k) {
+            const int off_prev = n - k * p - window_;
+            for (int j = 0; j < window_; ++j) {
+                if (gen_ids[off_cur + j] != gen_ids[off_prev + j]) {
+                    exact = false;
+                    break;
+                }
+            }
+        }
+        // For periods longer than W, verify contiguous full-period equality so non-repeating gaps cannot false-fire
+        if (exact && p > window_) {
+            const int off_a = n - p;
+            const int off_b = n - 2 * p;
+            for (int j = 0; j < p; ++j) {
+                if (gen_ids[off_a + j] != gen_ids[off_b + j]) {
+                    exact = false;
+                    break;
+                }
+            }
+        }
+        if (exact) return p;
+    }
+    return 0;
+}
+
+void apply_logit_penalties(std::vector<float>& logits,
+                           const std::vector<int32_t>& seen_tokens,
+                           const std::vector<int32_t>& tok_counts,
+                           float frequency_penalty,
+                           float presence_penalty) {
+    if (frequency_penalty == 0.0f && presence_penalty == 0.0f) return;
+    const int V = static_cast<int>(logits.size());
+    for (int32_t v : seen_tokens) {
+        if (v < 0 || v >= V) continue;
+        const int32_t c = tok_counts[v];
+        if (c > 0) {
+            logits[v] -= frequency_penalty * static_cast<float>(c) + presence_penalty;
+        }
+    }
+}
+
 GenerateResult CascadeEngine::generate(const std::vector<int32_t>& prompt_ids,
                                        const GenerateParams& params,
                                        const std::function<bool(int32_t, int)>& on_token) {
@@ -2574,6 +2659,7 @@ GenerateResult CascadeEngine::generate(const std::vector<int32_t>& prompt_ids,
     res.prefill_tps = static_cast<double>(T) / res.prefill_s;
 
     const bool greedy = (params.temperature <= 0.0f);
+    const bool has_penalties = (params.frequency_penalty != 0.0f || params.presence_penalty != 0.0f);
     std::mt19937_64 rng;
     if (!greedy) {
         const uint64_t seed_val = params.has_seed
@@ -2583,9 +2669,26 @@ GenerateResult CascadeEngine::generate(const std::vector<int32_t>& prompt_ids,
         rng.seed(seed_val);
     }
 
+    std::vector<int32_t> tok_counts;
+    std::vector<int32_t> seen_tokens;
+    if (has_penalties) {
+        tok_counts.assign(static_cast<size_t>(V), 0);
+        seen_tokens.reserve(std::min(eff_max, 1024));
+    }
+    auto record_seen = [&](int32_t tok) {
+        if (has_penalties && tok >= 0 && tok < V) {
+            if (tok_counts[tok] == 0) seen_tokens.push_back(tok);
+            ++tok_counts[tok];
+        }
+    };
+
+    RepeatCycleDetector repeat_det(params.repeat_window, params.repeat_count, params.repeat_max_period);
+
     res.generated_ids.reserve(static_cast<size_t>(eff_max));
     int32_t next_tok = sample_next_token_f32(logits, params.temperature, params.top_p, rng);
     res.generated_ids.push_back(next_tok);
+    record_seen(next_tok);
+    repeat_det.push_and_check(res.generated_ids);
 
     if (is_eos(next_tok)) {
         res.stop_reason = "eos";
@@ -2596,14 +2699,19 @@ GenerateResult CascadeEngine::generate(const std::vector<int32_t>& prompt_ids,
         int dec_steps = 0;
         const auto t_dec0 = std::chrono::steady_clock::now();
         for (int step = 1; step < eff_max; ++step) {
-            if (greedy) {
+            if (greedy && !has_penalties) {
                 next_tok = decode_step_greedy(next_tok, nullptr);
             } else {
                 decode_step_greedy(next_tok, &logits);
+                if (has_penalties) {
+                    apply_logit_penalties(logits, seen_tokens, tok_counts,
+                                          params.frequency_penalty, params.presence_penalty);
+                }
                 next_tok = sample_next_token_f32(logits, params.temperature, params.top_p, rng);
             }
             ++dec_steps;
             res.generated_ids.push_back(next_tok);
+            record_seen(next_tok);
             if (is_eos(next_tok)) {
                 res.stop_reason = "eos";
                 res.eos_token_hit = next_tok;
@@ -2611,6 +2719,15 @@ GenerateResult CascadeEngine::generate(const std::vector<int32_t>& prompt_ids,
             }
             if (on_token && !on_token(next_tok, step)) {
                 res.stop_reason = "stop";
+                break;
+            }
+            const int rep_period = repeat_det.push_and_check(res.generated_ids);
+            if (rep_period > 0) {
+                res.stop_reason = "repeat_breaker";
+                res.repeat_breaker_fired = true;
+                res.repeat_period = rep_period;
+                res.repeat_window = params.repeat_window;
+                res.repeat_count = params.repeat_count;
                 break;
             }
         }

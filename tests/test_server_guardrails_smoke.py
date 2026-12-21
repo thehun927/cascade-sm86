@@ -97,7 +97,77 @@ def main() -> int:
         assert health0["busy"] is False and "current" not in health0
         print(f"[guardrails-smoke] Idle /health OK: {health0}", flush=True)
 
-        # Uncapped prompt designed to run past 8192 tokens so we verify BOTH:
+        # 1. Synthetic looping test (greedy, engineered looping prompt -> must terminate via repeat_breaker!)
+        loop_block = (
+            "The archive record confirms that sector alpha completed its scheduled checksum sweep "
+            "with zero anomalies reported across all sixteen mirrored storage bays, while telemetry "
+            "channel seven maintained steady voltage regulation, nominal thermal headroom, and clean "
+            "packet framing through the entire midnight verification window.\n"
+        )
+        loop_prompt = (
+            "Continue the following verbatim log archive exactly as formatted:\n\n"
+            + loop_block
+            + loop_block
+            + loop_block
+        )
+        t_lp0 = time.monotonic()
+        lp_code, lp_resp = post_json(
+            base,
+            "/v1/completions",
+            {
+                "model": "cascade-3",
+                "prompt": loop_prompt,
+                "temperature": 0.0,
+                "return_token_ids": True,
+            },
+            timeout=120.0,
+        )
+        lp_wall = time.monotonic() - t_lp0
+        assert lp_code == 200, f"Loop test HTTP {lp_code}: {lp_resp}"
+        lp_choice = lp_resp["choices"][0]
+        lp_rb = lp_choice.get("repeat_breaker", {})
+        lp_ok = (
+            lp_choice.get("finish_reason") == "stop"
+            and lp_rb.get("fired") is True
+            and lp_resp["usage"]["completion_tokens"] < 1000
+        )
+        print(
+            f"[guardrails-smoke] Synthetic loop test: tokens={lp_resp['usage']['completion_tokens']} "
+            f"finish={lp_choice.get('finish_reason')} breaker={lp_rb} wall={lp_wall:.2f}s | "
+            f"{'PASS' if lp_ok else 'FAIL'}",
+            flush=True,
+        )
+
+        # 2. Greedy penalty test (frequency_penalty=0.4 at temperature=0.0 alters/breaks greedy output vs 0.0)
+        pen_code, pen_resp = post_json(
+            base,
+            "/v1/completions",
+            {
+                "model": "cascade-3",
+                "prompt": loop_prompt,
+                "max_tokens": 128,
+                "temperature": 0.0,
+                "frequency_penalty": 0.4,
+                "presence_penalty": 0.1,
+                "return_token_ids": True,
+            },
+            timeout=120.0,
+        )
+        assert pen_code == 200, f"Penalty test HTTP {pen_code}: {pen_resp}"
+        pen_toks = pen_resp["choices"][0]["token_ids"]
+        lp_toks = lp_choice["token_ids"]
+        pen_ok = (
+            len(pen_toks) > 0
+            and pen_toks[: min(len(pen_toks), len(lp_toks))] != lp_toks[: min(len(pen_toks), len(lp_toks))]
+        )
+        print(
+            f"[guardrails-smoke] Greedy penalty test (fp=0.4, pp=0.1, T=0): tokens={len(pen_toks)} "
+            f"diverged_from_loop={pen_ok} dec={pen_resp['timings']['decode_tok_per_s']:.2f} t/s | "
+            f"{'PASS' if pen_ok else 'FAIL'}",
+            flush=True,
+        )
+
+        # 3. Uncapped prompt designed to run past 8192 non-repeating tokens so we verify BOTH:
         #   - live /health `current` updates during long non-streaming generation
         #   - exact stop at default max_tokens=8192 with finish_reason=="length"
         uncapped_body = {
@@ -143,7 +213,7 @@ def main() -> int:
         finish = resp["choices"][0]["finish_reason"]
         prog_vals = [s["completion_tokens_so_far"] for s in samples]
 
-        ok = (
+        cap_ok = (
             comp_toks == 8192
             and finish == "length"
             and len(samples) >= 3
@@ -153,22 +223,42 @@ def main() -> int:
             and h_after["busy"] is False
             and "current" not in h_after
         )
+        ok = lp_ok and pen_ok and cap_ok
 
         out = {
             "evaluated_at": datetime.now(timezone.utc).isoformat(),
             "cmd": " ".join(srv_cmd),
             "port": args.port,
             "ctx": args.ctx,
-            "wall_s": round(wall_s, 2),
-            "usage": resp["usage"],
-            "timings": resp["timings"],
-            "finish_reason": finish,
-            "health_idle_before": health0,
-            "health_busy_samples_count": len(samples),
-            "health_busy_first": samples[0] if samples else None,
-            "health_busy_mid": samples[len(samples) // 2] if samples else None,
-            "health_busy_last": samples[-1] if samples else None,
-            "health_idle_after": h_after,
+            "synthetic_loop_breaker": {
+                "pass": lp_ok,
+                "wall_s": round(lp_wall, 2),
+                "usage": lp_resp["usage"],
+                "timings": lp_resp["timings"],
+                "finish_reason": lp_choice.get("finish_reason"),
+                "repeat_breaker": lp_rb,
+            },
+            "greedy_penalty_test": {
+                "pass": pen_ok,
+                "frequency_penalty": 0.4,
+                "presence_penalty": 0.1,
+                "usage": pen_resp["usage"],
+                "timings": pen_resp["timings"],
+                "diverged_from_loop": pen_ok,
+            },
+            "uncapped_8192_and_health": {
+                "pass": cap_ok,
+                "wall_s": round(wall_s, 2),
+                "usage": resp["usage"],
+                "timings": resp["timings"],
+                "finish_reason": finish,
+                "health_idle_before": health0,
+                "health_busy_samples_count": len(samples),
+                "health_busy_first": samples[0] if samples else None,
+                "health_busy_mid": samples[len(samples) // 2] if samples else None,
+                "health_busy_last": samples[-1] if samples else None,
+                "health_idle_after": h_after,
+            },
             "all_pass": ok,
         }
         Path(args.out).write_text(json.dumps(out, indent=2) + "\n")

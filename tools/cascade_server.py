@@ -1158,6 +1158,15 @@ class CascadeRequestHandler(BaseHTTPRequestHandler):
             item.done_event.wait()
         if item.cancel_event.is_set() and not stop_triggered:
             return
+        if (item.error or item.result is None) and not stop_triggered:
+            err_msg = item.error or "Generation failed"
+            print(
+                f"[sluice-req] stream_error: id={req_id} endpoint=/v1/chat/completions error={err_msg}",
+                file=sys.stderr,
+                flush=True,
+            )
+            self._write_sse({"error": {"message": err_msg, "type": "server_error"}})
+            return
         # Flush any trailing buffered characters (from stop-string lookahead, partial tags, or incomplete UTF-8)
         if not stop_triggered and so_far:
             decoded = ctx.tokenizer.decode(so_far, skip_special_tokens=True)
@@ -1404,6 +1413,15 @@ class CascadeRequestHandler(BaseHTTPRequestHandler):
         else:
             item.done_event.wait()
         if item.cancel_event.is_set() and not stop_triggered:
+            return
+        if (item.error or item.result is None) and not stop_triggered:
+            err_msg = item.error or "Generation failed"
+            print(
+                f"[sluice-req] stream_error: id={req_id} endpoint=/v1/completions error={err_msg}",
+                file=sys.stderr,
+                flush=True,
+            )
+            self._write_sse({"error": {"message": err_msg, "type": "server_error"}})
             return
         if not stop_triggered and so_far:
             decoded = ctx.tokenizer.decode(so_far, skip_special_tokens=True)

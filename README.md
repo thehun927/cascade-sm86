@@ -117,6 +117,29 @@ build/cascade_engine --serve models/cascade3_iq4nl_qcore_mambaq8.c3k \
   --max-bg-promos 1 --cpu-share 1.0 --cpu-threads 8
 ```
 
+`--serve` has two prerequisites beyond the engine binary:
+
+- **A Python virtualenv at the repo root.** The launcher
+  (`src/server_worker.cpp`) execs `.venv/bin/python3` (repo-root
+  relative) and throws `Cannot find .venv/bin/python3` if it is not
+  there - there is no system-`python3` fallback. Create it once:
+
+  ```bash
+  python3 -m venv .venv
+  .venv/bin/pip install transformers tokenizers jinja2
+  ```
+
+  `tools/cascade_server.py` uses `transformers` (`AutoTokenizer` and
+  chat-template rendering); `tokenizers` and `jinja2` are its
+  dependencies for that.
+- **A tokenizer directory.** `tools/cascade_server.py` takes
+  `--tokenizer-dir <hf_model_dir>` for the HF tokenizer / chat-template
+  directory, defaulting to `models/Nemotron-Labs-Cascade-3-30B-A3B`
+  (the downloaded checkpoint directory). Remaining `--serve` arguments
+  are forwarded to `tools/cascade_server.py`, so pass
+  `--tokenizer-dir <hf_model_dir>` on the `--serve` command line to
+  override the default.
+
 `--serve` launches `tools/cascade_server.py`, a single-slot sequential
 OpenAI-compatible front-end (requests queue; they are never rejected):
 

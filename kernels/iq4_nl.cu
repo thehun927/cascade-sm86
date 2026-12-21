@@ -111,6 +111,239 @@ __device__ __forceinline__ void iq4_nl_2row_warp_reduce_l1(
     }
 }
 
+// Slice E: Bit-exact (0-ULP vs T=1) decode + dot helpers for B<=5 batched IQ4_NL verify.
+__device__ __forceinline__ void decode_word_iq4_nl_f32(uint32_t w, float out[8]) {
+    const uint32_t p0 = decode_iq4nl_4nib_u8(w & 0xFFFFu);
+    const uint32_t p1 = decode_iq4nl_4nib_u8(w >> 16);
+    out[0] = u8_byte_to_iq4_f32(p0, 0x7650u);
+    out[1] = u8_byte_to_iq4_f32(p0, 0x7651u);
+    out[2] = u8_byte_to_iq4_f32(p0, 0x7652u);
+    out[3] = u8_byte_to_iq4_f32(p0, 0x7653u);
+    out[4] = u8_byte_to_iq4_f32(p1, 0x7650u);
+    out[5] = u8_byte_to_iq4_f32(p1, 0x7651u);
+    out[6] = u8_byte_to_iq4_f32(p1, 0x7652u);
+    out[7] = u8_byte_to_iq4_f32(p1, 0x7653u);
+}
+
+__device__ __forceinline__ float dot_decoded_iq4_f32(const float w[8], const float4& xlo, const float4& xhi) {
+    float s = 0.0f;
+    s = fmaf(w[0], xlo.x, s);
+    s = fmaf(w[1], xhi.x, s);
+    s = fmaf(w[2], xlo.y, s);
+    s = fmaf(w[3], xhi.y, s);
+    s = fmaf(w[4], xlo.z, s);
+    s = fmaf(w[5], xhi.z, s);
+    s = fmaf(w[6], xlo.w, s);
+    s = fmaf(w[7], xhi.w, s);
+    return s;
+}
+
+template <int B>
+__device__ __forceinline__ void iq4_nl_1row_batched_warp_reduce_l1(
+    const uint4* __restrict__ x_u4,
+    int K_u4,
+    const uint8_t* __restrict__ qs,
+    const uint16_t* __restrict__ scales_u16,
+    int row, int nb, int lane,
+    float acc[B]) {
+    const uint4* qs_r = reinterpret_cast<const uint4*>(qs) + static_cast<int64_t>(row) * nb;
+    const __half* sc_r = reinterpret_cast<const __half*>(scales_u16) + static_cast<int64_t>(row) * nb;
+
+    #pragma unroll
+    for (int m = 0; m < B; ++m) acc[m] = 0.0f;
+
+    for (int b0 = 0; b0 < nb; b0 += 32) {
+        const int b = b0 + lane;
+        if (b < nb) {
+            const uint4 qv = __ldg(qs_r + b);
+            const float d = __half2float(__ldg(sc_r + b));
+
+            float w0[8], w1[8];
+            decode_word_iq4_nl_f32(qv.x, w0);
+            decode_word_iq4_nl_f32(qv.y, w1);
+
+            float bsum[B];
+            #pragma unroll
+            for (int m = 0; m < B; ++m) {
+                const uint4* xb = x_u4 + static_cast<int64_t>(m) * K_u4 + (b << 2);
+                float4 xlo0, xlo1, xhi0, xhi1;
+                unpack_u4_bf16_to_2f4(__ldg(xb + 0), xlo0, xlo1);
+                unpack_u4_bf16_to_2f4(__ldg(xb + 2), xhi0, xhi1);
+                bsum[m] = dot_decoded_iq4_f32(w0, xlo0, xhi0) + dot_decoded_iq4_f32(w1, xlo1, xhi1);
+            }
+
+            decode_word_iq4_nl_f32(qv.z, w0);
+            decode_word_iq4_nl_f32(qv.w, w1);
+
+            #pragma unroll
+            for (int m = 0; m < B; ++m) {
+                const uint4* xb = x_u4 + static_cast<int64_t>(m) * K_u4 + (b << 2);
+                float4 xlo0, xlo1, xhi0, xhi1;
+                unpack_u4_bf16_to_2f4(__ldg(xb + 1), xlo0, xlo1);
+                unpack_u4_bf16_to_2f4(__ldg(xb + 3), xhi0, xhi1);
+                bsum[m] = (bsum[m] + dot_decoded_iq4_f32(w0, xlo0, xhi0)) + dot_decoded_iq4_f32(w1, xlo1, xhi1);
+                acc[m] = fmaf(d, bsum[m], acc[m]);
+            }
+        }
+    }
+
+    #pragma unroll
+    for (int m = 0; m < B; ++m) {
+        #pragma unroll
+        for (int offset = 16; offset > 0; offset >>= 1) {
+            acc[m] += __shfl_down_sync(0xFFFFFFFFu, acc[m], offset);
+        }
+    }
+}
+
+template <int WARPS_PER_BLOCK, int B, bool FUSE_RELU2, bool FUSE_RESIDUAL>
+__global__ void gemv_iq4_nl_batched_bf16_kernel(const bf16_t* __restrict__ x,
+                                                const uint8_t* __restrict__ qs,
+                                                const uint16_t* __restrict__ scales_u16,
+                                                const bf16_t* __restrict__ residual,
+                                                bf16_t* __restrict__ y,
+                                                int N, int K, int nb) {
+    const int warp_id = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const int row = blockIdx.x * WARPS_PER_BLOCK + warp_id;
+    if (row >= N) return;
+
+    const uint4* x_u4 = reinterpret_cast<const uint4*>(x);
+    const int K_u4 = K >> 3;
+    float acc[B];
+    iq4_nl_1row_batched_warp_reduce_l1<B>(x_u4, K_u4, qs, scales_u16, row, nb, lane, acc);
+
+    if (lane == 0) {
+        #pragma unroll
+        for (int m = 0; m < B; ++m) {
+            const int64_t idx = static_cast<int64_t>(m) * N + row;
+            if constexpr (FUSE_RELU2) {
+                const float bf_mid = __bfloat162float(__float2bfloat16(acc[m]));
+                const float r2 = (bf_mid > 0.0f) ? (bf_mid * bf_mid) : 0.0f;
+                y[idx] = __float2bfloat16(r2);
+            } else if constexpr (FUSE_RESIDUAL) {
+                const float bf_mid = __bfloat162float(__float2bfloat16(acc[m]));
+                const float res = __bfloat162float(residual[idx]);
+                y[idx] = __float2bfloat16(res + bf_mid);
+            } else {
+                y[idx] = __float2bfloat16(acc[m]);
+            }
+        }
+    }
+}
+
+template <int WARPS_PER_BLOCK, int B>
+__global__ void gemv_iq4_nl_qkv_batched_bf16_kernel(const bf16_t* __restrict__ x,
+                                                    const uint8_t* __restrict__ q_qs, const uint16_t* __restrict__ q_sc, bf16_t* __restrict__ q_y, int N_q,
+                                                    const uint8_t* __restrict__ k_qs, const uint16_t* __restrict__ k_sc, bf16_t* __restrict__ k_y, int N_k,
+                                                    const uint8_t* __restrict__ v_qs, const uint16_t* __restrict__ v_sc, bf16_t* __restrict__ v_y, int N_v,
+                                                    int K, int nb) {
+    const int warp_id = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const int vrow = blockIdx.x * WARPS_PER_BLOCK + warp_id;
+
+    const uint8_t* qs = nullptr;
+    const uint16_t* sc = nullptr;
+    bf16_t* y = nullptr;
+    int row = 0;
+    int N = 0;
+    if (vrow < N_q) {
+        qs = q_qs; sc = q_sc; y = q_y; row = vrow; N = N_q;
+    } else if (vrow < N_q + N_k) {
+        qs = k_qs; sc = k_sc; y = k_y; row = vrow - N_q; N = N_k;
+    } else if (vrow < N_q + N_k + N_v) {
+        qs = v_qs; sc = v_sc; y = v_y; row = vrow - N_q - N_k; N = N_v;
+    } else {
+        return;
+    }
+
+    const uint4* x_u4 = reinterpret_cast<const uint4*>(x);
+    const int K_u4 = K >> 3;
+    float acc[B];
+    iq4_nl_1row_batched_warp_reduce_l1<B>(x_u4, K_u4, qs, sc, row, nb, lane, acc);
+
+    if (lane == 0) {
+        #pragma unroll
+        for (int m = 0; m < B; ++m) {
+            y[static_cast<int64_t>(m) * N + row] = __float2bfloat16(acc[m]);
+        }
+    }
+}
+
+template <int WARPS_PER_BLOCK, bool FUSE_RELU2>
+__global__ void gemv_iq4_nl_multi_batched_bf16_kernel(MultiIq4BatchedGroup group, int N, int K, int nb) {
+    const int u = blockIdx.y;
+    const int warp_id = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const int row = blockIdx.x * WARPS_PER_BLOCK + warp_id;
+    if (row >= N) return;
+
+    const int m_cnt = static_cast<int>(group.m_count[u]);
+    const uint4* x_base_u4 = reinterpret_cast<const uint4*>(group.x_base);
+    const int K_u4 = K >> 3;
+
+    const uint4* qs_r = reinterpret_cast<const uint4*>(group.qs[u]) + static_cast<int64_t>(row) * nb;
+    const __half* sc_r = reinterpret_cast<const __half*>(group.scales[u]) + static_cast<int64_t>(row) * nb;
+
+    float acc[5] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+    uint8_t in_s[5];
+    #pragma unroll
+    for (int j = 0; j < 5; ++j) in_s[j] = group.in_slot[u][j];
+
+    for (int b0 = 0; b0 < nb; b0 += 32) {
+        const int b = b0 + lane;
+        if (b < nb) {
+            const uint4 qv = __ldg(qs_r + b);
+            const float d = __half2float(__ldg(sc_r + b));
+
+            float w0[8], w1[8];
+            decode_word_iq4_nl_f32(qv.x, w0);
+            decode_word_iq4_nl_f32(qv.y, w1);
+
+            float bsum[5];
+            for (int j = 0; j < m_cnt; ++j) {
+                const uint4* xb = x_base_u4 + static_cast<int64_t>(in_s[j]) * K_u4 + (b << 2);
+                float4 xlo0, xlo1, xhi0, xhi1;
+                unpack_u4_bf16_to_2f4(__ldg(xb + 0), xlo0, xlo1);
+                unpack_u4_bf16_to_2f4(__ldg(xb + 2), xhi0, xhi1);
+                bsum[j] = dot_decoded_iq4_f32(w0, xlo0, xhi0) + dot_decoded_iq4_f32(w1, xlo1, xhi1);
+            }
+
+            decode_word_iq4_nl_f32(qv.z, w0);
+            decode_word_iq4_nl_f32(qv.w, w1);
+
+            for (int j = 0; j < m_cnt; ++j) {
+                const uint4* xb = x_base_u4 + static_cast<int64_t>(in_s[j]) * K_u4 + (b << 2);
+                float4 xlo0, xlo1, xhi0, xhi1;
+                unpack_u4_bf16_to_2f4(__ldg(xb + 1), xlo0, xlo1);
+                unpack_u4_bf16_to_2f4(__ldg(xb + 3), xhi0, xhi1);
+                bsum[j] = (bsum[j] + dot_decoded_iq4_f32(w0, xlo0, xhi0)) + dot_decoded_iq4_f32(w1, xlo1, xhi1);
+                acc[j] = fmaf(d, bsum[j], acc[j]);
+            }
+        }
+    }
+
+    for (int j = 0; j < m_cnt; ++j) {
+        #pragma unroll
+        for (int offset = 16; offset > 0; offset >>= 1) {
+            acc[j] += __shfl_down_sync(0xFFFFFFFFu, acc[j], offset);
+        }
+    }
+
+    if (lane == 0) {
+        for (int j = 0; j < m_cnt; ++j) {
+            const int64_t dst = static_cast<int64_t>(group.out_slot[u][j]) * N + row;
+            if constexpr (FUSE_RELU2) {
+                const float bf_mid = __bfloat162float(__float2bfloat16(acc[j]));
+                const float r2 = (bf_mid > 0.0f) ? (bf_mid * bf_mid) : 0.0f;
+                group.y_base[dst] = __float2bfloat16(r2);
+            } else {
+                group.y_base[dst] = __float2bfloat16(acc[j]);
+            }
+        }
+    }
+}
+
 template <int WARPS_PER_BLOCK, bool FUSE_RELU2, bool FUSE_RESIDUAL>
 __global__ void gemv_iq4_nl_2row_bf16_kernel(const bf16_t* __restrict__ x,
                                              const uint8_t* __restrict__ qs,
@@ -444,6 +677,114 @@ gemv_q8_0_2row_smem_kernel(const bf16_t* __restrict__ x,
     }
 }
 
+// Slice E: Batched B<=5 Q8_0_SOA32 GEMV reading weights ONCE across B tokens with 0-ULP T=1 reduction order.
+// Direct L1 __ldg on x[0..B-1] (0 SMEM, high occupancy) + optional fused BF16 dt[64] tail.
+template <int WARPS_PER_BLOCK, int B, bool OUT_BF16, bool FUSE_RESIDUAL, bool HAS_BF16_TAIL>
+__global__ void gemv_q8_0_batched_kernel(const bf16_t* __restrict__ x,
+                                         const int8_t* __restrict__ qs,
+                                         const uint16_t* __restrict__ scales_u16,
+                                         const bf16_t* __restrict__ tail_bf16,
+                                         const bf16_t* __restrict__ residual,
+                                         void* __restrict__ y_out,
+                                         int N_q8, int N_total, int K, int nb) {
+    const int warp_id = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const int row = blockIdx.x * WARPS_PER_BLOCK + warp_id;
+    if (row >= N_total) return;
+
+    const int K_vec8 = K >> 3;
+    const uint4* x_u4 = reinterpret_cast<const uint4*>(x);
+
+    float acc[B];
+    #pragma unroll
+    for (int m = 0; m < B; ++m) acc[m] = 0.0f;
+
+    if constexpr (HAS_BF16_TAIL) {
+        if (row >= N_q8) {
+            const int dt_r = row - N_q8;
+            const uint4* w_r = reinterpret_cast<const uint4*>(tail_bf16) + static_cast<int64_t>(dt_r) * K_vec8;
+            for (int k = lane; k < K_vec8; k += 32) {
+                const uint4 wv = __ldg(w_r + k);
+                #pragma unroll
+                for (int m = 0; m < B; ++m) {
+                    const uint4 xv = __ldg(x_u4 + static_cast<int64_t>(m) * K_vec8 + k);
+                    acc[m] += dot_u4_bf16_q8tail(xv, wv);
+                }
+            }
+            #pragma unroll
+            for (int m = 0; m < B; ++m) {
+                #pragma unroll
+                for (int offset = 16; offset > 0; offset >>= 1) {
+                    acc[m] += __shfl_down_sync(0xFFFFFFFFu, acc[m], offset);
+                }
+            }
+            if (lane == 0) {
+                bf16_t* yb = static_cast<bf16_t*>(y_out);
+                #pragma unroll
+                for (int m = 0; m < B; ++m) {
+                    yb[static_cast<int64_t>(m) * N_total + row] = __float2bfloat16(acc[m]);
+                }
+            }
+            return;
+        }
+    }
+
+    const uint4* qs_r = reinterpret_cast<const uint4*>(qs) + static_cast<int64_t>(row) * (nb * 2);
+    const __half* sc_r = reinterpret_cast<const __half*>(scales_u16) + static_cast<int64_t>(row) * nb;
+
+    for (int b0 = 0; b0 < nb; b0 += 32) {
+        const int b = b0 + lane;
+        if (b < nb) {
+            const uint4 q_lo = __ldg(qs_r + 2 * b);
+            const uint4 q_hi = __ldg(qs_r + 2 * b + 1);
+            const float d = __half2float(__ldg(sc_r + b));
+
+            #pragma unroll
+            for (int m = 0; m < B; ++m) {
+                const uint4* xb = x_u4 + static_cast<int64_t>(m) * K_vec8 + (b << 2);
+                float4 x0, x1, x2, x3;
+                unpack_u4_bf16_to_2f4(__ldg(xb + 0), x0, x1);
+                unpack_u4_bf16_to_2f4(__ldg(xb + 1), x2, x3);
+                float bsum = dot_i8x4_f4_fast(q_lo.x, x0) + dot_i8x4_f4_fast(q_lo.y, x1) +
+                             dot_i8x4_f4_fast(q_lo.z, x2) + dot_i8x4_f4_fast(q_lo.w, x3);
+                float4 x4, x5, x6, x7;
+                unpack_u4_bf16_to_2f4(__ldg(xb + 2), x4, x5);
+                unpack_u4_bf16_to_2f4(__ldg(xb + 3), x6, x7);
+                bsum += dot_i8x4_f4_fast(q_hi.x, x4) + dot_i8x4_f4_fast(q_hi.y, x5) +
+                        dot_i8x4_f4_fast(q_hi.z, x6) + dot_i8x4_f4_fast(q_hi.w, x7);
+                acc[m] = fmaf(d, bsum, acc[m]);
+            }
+        }
+    }
+
+    #pragma unroll
+    for (int m = 0; m < B; ++m) {
+        #pragma unroll
+        for (int offset = 16; offset > 0; offset >>= 1) {
+            acc[m] += __shfl_down_sync(0xFFFFFFFFu, acc[m], offset);
+        }
+    }
+
+    if (lane == 0) {
+        #pragma unroll
+        for (int m = 0; m < B; ++m) {
+            const int64_t idx = static_cast<int64_t>(m) * N_total + row;
+            if constexpr (!OUT_BF16) {
+                static_cast<float*>(y_out)[idx] = acc[m];
+            } else {
+                bf16_t* yb = static_cast<bf16_t*>(y_out);
+                if constexpr (FUSE_RESIDUAL) {
+                    const float bf = __bfloat162float(__float2bfloat16(acc[m]));
+                    const float res = __bfloat162float(residual[idx]);
+                    yb[idx] = __float2bfloat16(res + bf);
+                } else {
+                    yb[idx] = __float2bfloat16(acc[m]);
+                }
+            }
+        }
+    }
+}
+
 // Coalesced dequantizer Q8_0_SOA32 -> FP32 [N, K] for tiled prefill/PPL GEMM (M > 1)
 __global__ void dequant_q8_0_to_f32_kernel(const int8_t* __restrict__ qs,
                                            const uint16_t* __restrict__ scales_u16,
@@ -538,6 +879,90 @@ void gemv_iq4_nl_multi_bf16(const MultiIq4ExpertBatch& batch, int N, int K,
         gemv_iq4_nl_multi_2row_bf16_kernel<kWarpsPerBlock, true><<<grid, block, 0, stream>>>(batch, N, nb);
     } else {
         gemv_iq4_nl_multi_2row_bf16_kernel<kWarpsPerBlock, false><<<grid, block, 0, stream>>>(batch, N, nb);
+    }
+    CUDA_CHECK(cudaGetLastError());
+}
+
+void gemv_iq4_nl_batched_bf16(const bf16_t* x, const uint8_t* qs, const uint16_t* scales_u16,
+                              bf16_t* y, int B, int N, int K,
+                              bool fuse_relu2, cudaStream_t stream, const bf16_t* residual) {
+    if (B <= 0 || B > 5 || N <= 0 || K <= 0 || (K % 32) != 0) {
+        throw std::runtime_error("gemv_iq4_nl_batched_bf16: invalid dimensions");
+    }
+    if (B == 1) {
+        gemv_iq4_nl_bf16(x, qs, scales_u16, y, 1, N, K, fuse_relu2, stream, residual);
+        return;
+    }
+    constexpr int kWarps = 4;
+    const int nb = K / 32;
+    dim3 block(kWarps * 32);
+    dim3 grid((N + kWarps - 1) / kWarps);
+    auto dispatch = [&](auto tag) {
+        constexpr int kB = decltype(tag)::value;
+        if (fuse_relu2) {
+            gemv_iq4_nl_batched_bf16_kernel<kWarps, kB, true, false><<<grid, block, 0, stream>>>(
+                x, qs, scales_u16, nullptr, y, N, K, nb);
+        } else if (residual != nullptr) {
+            gemv_iq4_nl_batched_bf16_kernel<kWarps, kB, false, true><<<grid, block, 0, stream>>>(
+                x, qs, scales_u16, residual, y, N, K, nb);
+        } else {
+            gemv_iq4_nl_batched_bf16_kernel<kWarps, kB, false, false><<<grid, block, 0, stream>>>(
+                x, qs, scales_u16, nullptr, y, N, K, nb);
+        }
+    };
+    switch (B) {
+        case 2: dispatch(std::integral_constant<int, 2>{}); break;
+        case 3: dispatch(std::integral_constant<int, 3>{}); break;
+        case 4: dispatch(std::integral_constant<int, 4>{}); break;
+        case 5: dispatch(std::integral_constant<int, 5>{}); break;
+    }
+    CUDA_CHECK(cudaGetLastError());
+}
+
+void gemv_iq4_nl_qkv_batched_bf16(const bf16_t* x,
+                                  const uint8_t* q_qs, const uint16_t* q_sc, bf16_t* q_y, int N_q,
+                                  const uint8_t* k_qs, const uint16_t* k_sc, bf16_t* k_y, int N_k,
+                                  const uint8_t* v_qs, const uint16_t* v_sc, bf16_t* v_y, int N_v,
+                                  int B, int K, cudaStream_t stream) {
+    if (B <= 0 || B > 5 || N_q <= 0 || N_k <= 0 || N_v <= 0 || K <= 0 || (K % 32) != 0) {
+        throw std::runtime_error("gemv_iq4_nl_qkv_batched_bf16: invalid dimensions");
+    }
+    if (B == 1) {
+        gemv_iq4_nl_qkv_bf16(x, q_qs, q_sc, q_y, N_q, k_qs, k_sc, k_y, N_k, v_qs, v_sc, v_y, N_v, K, stream);
+        return;
+    }
+    constexpr int kWarps = 4;
+    const int nb = K / 32;
+    const int total_rows = N_q + N_k + N_v;
+    dim3 block(kWarps * 32);
+    dim3 grid((total_rows + kWarps - 1) / kWarps);
+    switch (B) {
+        case 2: gemv_iq4_nl_qkv_batched_bf16_kernel<kWarps, 2><<<grid, block, 0, stream>>>(
+                    x, q_qs, q_sc, q_y, N_q, k_qs, k_sc, k_y, N_k, v_qs, v_sc, v_y, N_v, K, nb); break;
+        case 3: gemv_iq4_nl_qkv_batched_bf16_kernel<kWarps, 3><<<grid, block, 0, stream>>>(
+                    x, q_qs, q_sc, q_y, N_q, k_qs, k_sc, k_y, N_k, v_qs, v_sc, v_y, N_v, K, nb); break;
+        case 4: gemv_iq4_nl_qkv_batched_bf16_kernel<kWarps, 4><<<grid, block, 0, stream>>>(
+                    x, q_qs, q_sc, q_y, N_q, k_qs, k_sc, k_y, N_k, v_qs, v_sc, v_y, N_v, K, nb); break;
+        case 5: gemv_iq4_nl_qkv_batched_bf16_kernel<kWarps, 5><<<grid, block, 0, stream>>>(
+                    x, q_qs, q_sc, q_y, N_q, k_qs, k_sc, k_y, N_k, v_qs, v_sc, v_y, N_v, K, nb); break;
+    }
+    CUDA_CHECK(cudaGetLastError());
+}
+
+void gemv_iq4_nl_multi_batched_bf16(const MultiIq4BatchedGroup& group, int N, int K,
+                                    bool fuse_relu2, cudaStream_t stream) {
+    if (group.count <= 0) return;
+    if (group.count > 30 || N <= 0 || K <= 0 || (K % 32) != 0) {
+        throw std::runtime_error("gemv_iq4_nl_multi_batched_bf16: invalid group or dimensions");
+    }
+    constexpr int kWarps = 4;
+    const int nb = K / 32;
+    dim3 block(kWarps * 32);
+    dim3 grid((N + kWarps - 1) / kWarps, group.count);
+    if (fuse_relu2) {
+        gemv_iq4_nl_multi_batched_bf16_kernel<kWarps, true><<<grid, block, 0, stream>>>(group, N, K, nb);
+    } else {
+        gemv_iq4_nl_multi_batched_bf16_kernel<kWarps, false><<<grid, block, 0, stream>>>(group, N, K, nb);
     }
     CUDA_CHECK(cudaGetLastError());
 }
@@ -643,6 +1068,87 @@ void gemv_q8_0_with_bf16_tail_to_bf16_sm86(const bf16_t* x,
     dim3 grid((N_total + kRowsPerBlock - 1) / kRowsPerBlock);
     gemv_q8_0_2row_smem_kernel<kWarpsPerBlock, true, false, true><<<grid, block, smem_bytes, stream>>>(
         x, qs, scales_u16, tail_bf16, nullptr, y, N_q8, N_total, K, nb);
+    CUDA_CHECK(cudaGetLastError());
+}
+
+void gemv_q8_0_to_f32_batched_sm86(const bf16_t* x, const int8_t* qs, const uint16_t* scales_u16,
+                                   float* y, int B, int N, int K, cudaStream_t stream) {
+    if (B <= 0 || B > 5 || N <= 0 || K <= 0 || (K % 32) != 0) {
+        throw std::runtime_error("gemv_q8_0_to_f32_batched_sm86: invalid dimensions");
+    }
+    if (B == 1) {
+        gemv_q8_0_to_f32_sm86(x, qs, scales_u16, y, N, K, stream);
+        return;
+    }
+    constexpr int kWarps = 4;
+    const int nb = K / 32;
+    dim3 block(kWarps * 32);
+    dim3 grid((N + kWarps - 1) / kWarps);
+    switch (B) {
+        case 2: gemv_q8_0_batched_kernel<kWarps, 2, false, false, false><<<grid, block, 0, stream>>>(x, qs, scales_u16, nullptr, nullptr, y, N, N, K, nb); break;
+        case 3: gemv_q8_0_batched_kernel<kWarps, 3, false, false, false><<<grid, block, 0, stream>>>(x, qs, scales_u16, nullptr, nullptr, y, N, N, K, nb); break;
+        case 4: gemv_q8_0_batched_kernel<kWarps, 4, false, false, false><<<grid, block, 0, stream>>>(x, qs, scales_u16, nullptr, nullptr, y, N, N, K, nb); break;
+        case 5: gemv_q8_0_batched_kernel<kWarps, 5, false, false, false><<<grid, block, 0, stream>>>(x, qs, scales_u16, nullptr, nullptr, y, N, N, K, nb); break;
+    }
+    CUDA_CHECK(cudaGetLastError());
+}
+
+void gemv_q8_0_to_bf16_batched_sm86(const bf16_t* x, const int8_t* qs, const uint16_t* scales_u16,
+                                    bf16_t* y, int B, int N, int K, const bf16_t* residual, cudaStream_t stream) {
+    if (B <= 0 || B > 5 || N <= 0 || K <= 0 || (K % 32) != 0) {
+        throw std::runtime_error("gemv_q8_0_to_bf16_batched_sm86: invalid dimensions");
+    }
+    if (B == 1) {
+        gemv_q8_0_to_bf16_sm86(x, qs, scales_u16, y, N, K, residual, stream);
+        return;
+    }
+    constexpr int kWarps = 4;
+    const int nb = K / 32;
+    dim3 block(kWarps * 32);
+    dim3 grid((N + kWarps - 1) / kWarps);
+    auto dispatch = [&](auto tag) {
+        constexpr int kB = decltype(tag)::value;
+        if (residual != nullptr) {
+            gemv_q8_0_batched_kernel<kWarps, kB, true, true, false><<<grid, block, 0, stream>>>(x, qs, scales_u16, nullptr, residual, y, N, N, K, nb);
+        } else {
+            gemv_q8_0_batched_kernel<kWarps, kB, true, false, false><<<grid, block, 0, stream>>>(x, qs, scales_u16, nullptr, nullptr, y, N, N, K, nb);
+        }
+    };
+    switch (B) {
+        case 2: dispatch(std::integral_constant<int, 2>{}); break;
+        case 3: dispatch(std::integral_constant<int, 3>{}); break;
+        case 4: dispatch(std::integral_constant<int, 4>{}); break;
+        case 5: dispatch(std::integral_constant<int, 5>{}); break;
+    }
+    CUDA_CHECK(cudaGetLastError());
+}
+
+void gemv_q8_0_with_bf16_tail_to_bf16_batched_sm86(const bf16_t* x,
+                                                   const int8_t* qs, const uint16_t* scales_u16, int N_q8,
+                                                   const bf16_t* tail_bf16, int N_tail,
+                                                   bf16_t* y, int B, int K, cudaStream_t stream) {
+    if (B <= 0 || B > 5 || N_q8 <= 0 || N_tail < 0 || K <= 0 || (K % 32) != 0) {
+        throw std::runtime_error("gemv_q8_0_with_bf16_tail_to_bf16_batched_sm86: invalid dimensions");
+    }
+    if (B == 1) {
+        gemv_q8_0_with_bf16_tail_to_bf16_sm86(x, qs, scales_u16, N_q8, tail_bf16, N_tail, y, K, stream);
+        return;
+    }
+    if (N_tail == 0 || tail_bf16 == nullptr) {
+        gemv_q8_0_to_bf16_batched_sm86(x, qs, scales_u16, y, B, N_q8, K, nullptr, stream);
+        return;
+    }
+    constexpr int kWarps = 4;
+    const int nb = K / 32;
+    const int N_total = N_q8 + N_tail;
+    dim3 block(kWarps * 32);
+    dim3 grid((N_total + kWarps - 1) / kWarps);
+    switch (B) {
+        case 2: gemv_q8_0_batched_kernel<kWarps, 2, true, false, true><<<grid, block, 0, stream>>>(x, qs, scales_u16, tail_bf16, nullptr, y, N_q8, N_total, K, nb); break;
+        case 3: gemv_q8_0_batched_kernel<kWarps, 3, true, false, true><<<grid, block, 0, stream>>>(x, qs, scales_u16, tail_bf16, nullptr, y, N_q8, N_total, K, nb); break;
+        case 4: gemv_q8_0_batched_kernel<kWarps, 4, true, false, true><<<grid, block, 0, stream>>>(x, qs, scales_u16, tail_bf16, nullptr, y, N_q8, N_total, K, nb); break;
+        case 5: gemv_q8_0_batched_kernel<kWarps, 5, true, false, true><<<grid, block, 0, stream>>>(x, qs, scales_u16, tail_bf16, nullptr, y, N_q8, N_total, K, nb); break;
+    }
     CUDA_CHECK(cudaGetLastError());
 }
 

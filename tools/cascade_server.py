@@ -314,6 +314,10 @@ class EngineWorkerManager:
         ]
         if self.args.no_graphs:
             cmd.append("--no-graphs")
+        if self.args.spec_ngram:
+            cmd.append("--spec-ngram")
+            if self.args.spec_ngram_n > 0:
+                cmd.extend(["--spec-ngram-n", str(self.args.spec_ngram_n)])
 
         print(f"[cascade-server] Starting engine worker: {' '.join(cmd)}", file=sys.stderr, flush=True)
         self._proc = subprocess.Popen(
@@ -1359,6 +1363,8 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--cpu-threads", type=int, default=8, help="CPU miss worker threads (default 8)")
     p.add_argument("--default-max-tokens", type=int, default=8192, help="Default max_tokens if omitted or 0 (default 8192)")
     p.add_argument("--no-graphs", action="store_true", help="Disable CUDA decode graphs")
+    p.add_argument("--spec-ngram", action="store_true", help="Enable lossless in-engine n-gram speculative decoding")
+    p.add_argument("--spec-ngram-n", type=int, default=0, help="Override minimum n-gram match length (0 = auto)")
     return p.parse_args()
 
 

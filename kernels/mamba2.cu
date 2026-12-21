@@ -448,6 +448,8 @@ mamba2_ssm_scan_tc_f32_d128_kernel(const float* __restrict__ xbc,
 
 // Causal depthwise conv1d (kernel=4, groups=6144) + bias + SiLU + 4-slot conv_state update.
 // One thread per channel c in [0..conv_dim-1]; handles arbitrary T >= 1 sequentially.
+// Template WRITE_STATE=false supports read-only speculative verify (Slice E, 0-ULP ReplaySSM).
+template <bool WRITE_STATE = true, bool WRITE_Y = true>
 __global__ void mamba2_conv1d_silu_k4_kernel(const bf16_t* __restrict__ in_proj,
                                              const float* __restrict__ conv_w,
                                              const float* __restrict__ conv_b,
@@ -475,21 +477,27 @@ __global__ void mamba2_conv1d_silu_k4_kernel(const bf16_t* __restrict__ in_proj,
         s2 = s3;
         s3 = x_new;
 
-        const float acc = bias + s0 * w0 + s1 * w1 + s2 * w2 + s3 * w3;
-        // Match HF causal_conv1d_fn / causal_conv1d_update BF16 boundaries (conv1d -> BF16 -> SiLU -> BF16).
-        const float conv_bf16 = __bfloat162float(__float2bfloat16(acc));
-        xbc_out[static_cast<int64_t>(t) * conv_dim + c] = __bfloat162float(__float2bfloat16(silu_f32(conv_bf16)));
+        if constexpr (WRITE_Y) {
+            const float acc = bias + s0 * w0 + s1 * w1 + s2 * w2 + s3 * w3;
+            // Match HF causal_conv1d_fn / causal_conv1d_update BF16 boundaries (conv1d -> BF16 -> SiLU -> BF16).
+            const float conv_bf16 = __bfloat162float(__float2bfloat16(acc));
+            xbc_out[static_cast<int64_t>(t) * conv_dim + c] = __bfloat162float(__float2bfloat16(silu_f32(conv_bf16)));
+        }
     }
 
-    conv_state[c * 4 + 0] = s0;
-    conv_state[c * 4 + 1] = s1;
-    conv_state[c * 4 + 2] = s2;
-    conv_state[c * 4 + 3] = s3;
+    if constexpr (WRITE_STATE) {
+        conv_state[c * 4 + 0] = s0;
+        conv_state[c * 4 + 1] = s1;
+        conv_state[c * 4 + 2] = s2;
+        conv_state[c * 4 + 3] = s3;
+    }
 }
 
 // Unified FP32 selective state space scan (d_state == 128 = 4 * 32).
 // 1 warp (32 lanes) per (head, head_dim) pair; 4 warps (128 threads) per block.
 // State layout: ssm_state[(h * head_dim + p) * 128 + n], strictly FP32.
+// Template WRITE_STATE=false supports read-only verify; WRITE_Y=false supports zero-copy ReplaySSM commit.
+template <bool WRITE_STATE = true, bool WRITE_Y = true>
 __global__ void mamba2_ssm_scan_f32_d128_kernel(const float* __restrict__ xbc,
                                                 const bf16_t* __restrict__ in_proj,
                                                 const float* __restrict__ dt_bias,
@@ -534,28 +542,32 @@ __global__ void mamba2_ssm_scan_f32_d128_kernel(const float* __restrict__ xbc,
         const float x_dt = x_val * dt;
 
         const float* B_ptr = xbc_t + b_base;
-        const float* C_ptr = xbc_t + c_base;
 
         s0 = s0 * dA + x_dt * B_ptr[0 * 32 + lane];
         s1 = s1 * dA + x_dt * B_ptr[1 * 32 + lane];
         s2 = s2 * dA + x_dt * B_ptr[2 * 32 + lane];
         s3 = s3 * dA + x_dt * B_ptr[3 * 32 + lane];
 
-        float sum = s0 * C_ptr[0 * 32 + lane]
-                  + s1 * C_ptr[1 * 32 + lane]
-                  + s2 * C_ptr[2 * 32 + lane]
-                  + s3 * C_ptr[3 * 32 + lane];
-        sum = warp_reduce_sum_m2(sum);
+        if constexpr (WRITE_Y) {
+            const float* C_ptr = xbc_t + c_base;
+            float sum = s0 * C_ptr[0 * 32 + lane]
+                      + s1 * C_ptr[1 * 32 + lane]
+                      + s2 * C_ptr[2 * 32 + lane]
+                      + s3 * C_ptr[3 * 32 + lane];
+            sum = warp_reduce_sum_m2(sum);
 
-        if (lane == 0) {
-            y_out[static_cast<int64_t>(t) * d_inner + hp] = sum + D_h * x_val;
+            if (lane == 0) {
+                y_out[static_cast<int64_t>(t) * d_inner + hp] = sum + D_h * x_val;
+            }
         }
     }
 
-    st_row[0 * 32 + lane] = s0;
-    st_row[1 * 32 + lane] = s1;
-    st_row[2 * 32 + lane] = s2;
-    st_row[3 * 32 + lane] = s3;
+    if constexpr (WRITE_STATE) {
+        st_row[0 * 32 + lane] = s0;
+        st_row[1 * 32 + lane] = s1;
+        st_row[2 * 32 + lane] = s2;
+        st_row[3 * 32 + lane] = s3;
+    }
 }
 
 // NemotronHRMSNormGated (norm_before_gate = False):
@@ -623,8 +635,22 @@ void mamba2_conv1d_silu(const bf16_t* in_proj, const float* conv_w, const float*
     }
     const int threads = 256;
     const int blocks = (conv_dim + threads - 1) / threads;
-    mamba2_conv1d_silu_k4_kernel<<<blocks, threads, 0, stream>>>(
+    mamba2_conv1d_silu_k4_kernel<true, true><<<blocks, threads, 0, stream>>>(
         in_proj, conv_w, conv_b, conv_state, xbc_out, T, d_in_proj, d_inner, conv_dim);
+    CUDA_CHECK(cudaGetLastError());
+}
+
+void mamba2_conv1d_silu_ro(const bf16_t* in_proj, const float* conv_w, const float* conv_b,
+                           const float* conv_state, float* xbc_out,
+                           int T, int d_in_proj, int d_inner, int conv_dim, int conv_kernel,
+                           cudaStream_t stream) {
+    if (conv_kernel != 4) {
+        throw std::runtime_error("mamba2_conv1d_silu_ro requires conv_kernel == 4");
+    }
+    const int threads = 256;
+    const int blocks = (conv_dim + threads - 1) / threads;
+    mamba2_conv1d_silu_k4_kernel<false, true><<<blocks, threads, 0, stream>>>(
+        in_proj, conv_w, conv_b, const_cast<float*>(conv_state), xbc_out, T, d_in_proj, d_inner, conv_dim);
     CUDA_CHECK(cudaGetLastError());
 }
 
@@ -646,8 +672,40 @@ void mamba2_ssm_scan_seq_f32(const float* xbc, const bf16_t* in_proj,
         throw std::runtime_error("mamba2_ssm_scan_seq_f32 requires d_state == 128");
     }
     const int blocks = (d_inner + 3) / 4;
-    mamba2_ssm_scan_f32_d128_kernel<<<blocks, 128, 0, stream>>>(
+    mamba2_ssm_scan_f32_d128_kernel<true, true><<<blocks, 128, 0, stream>>>(
         xbc, in_proj, dt_bias, ssm_a, ssm_d, ssm_state, y_out,
+        T, d_in_proj, d_inner, conv_dim, n_heads, head_dim, n_groups);
+    CUDA_CHECK(cudaGetLastError());
+}
+
+void mamba2_ssm_scan_seq_ro_f32(const float* xbc, const bf16_t* in_proj,
+                                const float* dt_bias, const float* ssm_a, const float* ssm_d,
+                                const float* ssm_state, float* y_out,
+                                int T, int d_in_proj, int d_inner, int conv_dim,
+                                int n_heads, int head_dim, int d_state, int n_groups,
+                                cudaStream_t stream) {
+    if (d_state != 128) {
+        throw std::runtime_error("mamba2_ssm_scan_seq_ro_f32 requires d_state == 128");
+    }
+    const int blocks = (d_inner + 3) / 4;
+    mamba2_ssm_scan_f32_d128_kernel<false, true><<<blocks, 128, 0, stream>>>(
+        xbc, in_proj, dt_bias, ssm_a, ssm_d, const_cast<float*>(ssm_state), y_out,
+        T, d_in_proj, d_inner, conv_dim, n_heads, head_dim, n_groups);
+    CUDA_CHECK(cudaGetLastError());
+}
+
+void mamba2_ssm_scan_commit_f32(const float* xbc, const bf16_t* in_proj,
+                                const float* dt_bias, const float* ssm_a, const float* ssm_d,
+                                float* ssm_state,
+                                int T, int d_in_proj, int d_inner, int conv_dim,
+                                int n_heads, int head_dim, int d_state, int n_groups,
+                                cudaStream_t stream) {
+    if (d_state != 128) {
+        throw std::runtime_error("mamba2_ssm_scan_commit_f32 requires d_state == 128");
+    }
+    const int blocks = (d_inner + 3) / 4;
+    mamba2_ssm_scan_f32_d128_kernel<true, false><<<blocks, 128, 0, stream>>>(
+        xbc, in_proj, dt_bias, ssm_a, ssm_d, ssm_state, nullptr,
         T, d_in_proj, d_inner, conv_dim, n_heads, head_dim, n_groups);
     CUDA_CHECK(cudaGetLastError());
 }

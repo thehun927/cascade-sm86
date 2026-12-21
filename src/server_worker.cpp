@@ -156,6 +156,8 @@ int run_generate_cli(int argc, char** argv) {
         else if (std::strcmp(argv[i], "--top-p") == 0 && i + 1 < argc) top_p = std::strtof(argv[++i], nullptr);
         else if (std::strcmp(argv[i], "--max-tokens") == 0 && i + 1 < argc) max_tokens_override = std::atoi(argv[++i]);
         else if (std::strcmp(argv[i], "--no-graphs") == 0) eopts.use_cuda_graphs = false;
+        else if (std::strcmp(argv[i], "--spec-ngram") == 0) eopts.spec_ngram = true;
+        else if (std::strcmp(argv[i], "--spec-ngram-n") == 0 && i + 1 < argc) eopts.spec_ngram_min = std::atoi(argv[++i]);
     }
 
     const auto doc = parse_json_file(prompts_json_path);
@@ -217,9 +219,18 @@ int run_generate_cli(int argc, char** argv) {
         gparams.clear_expert_cache = true;
 
         const auto r = engine.generate(input_ids, gparams);
-        std::printf("[generate] %-26s prompt=%5d gen=%4d (%-6s eos=%2d) pf=%.2fs (%.1f t/s) dec=%.2fs (%.2f t/s)\n",
-                    pid.c_str(), r.prompt_tokens, r.completion_tokens, r.stop_reason.c_str(), r.eos_token_hit,
-                    r.prefill_s, r.prefill_tps, r.decode_s, r.decode_tps);
+        if (eopts.spec_ngram) {
+            const double trig_pct = (r.spec_rounds > 0) ? (100.0 * static_cast<double>(r.spec_triggered_rounds) / static_cast<double>(r.spec_rounds)) : 0.0;
+            const double acc_pct = (r.spec_draft_proposed > 0) ? (100.0 * static_cast<double>(r.spec_draft_accepted) / static_cast<double>(r.spec_draft_proposed)) : 0.0;
+            const double tpr = (r.spec_rounds > 0) ? (static_cast<double>(std::max(0, r.completion_tokens - 1)) / static_cast<double>(r.spec_rounds)) : 1.0;
+            std::printf("[generate] %-26s prompt=%5d gen=%4d (%-6s eos=%2d) dec=%.2fs (%6.2f t/s) | trig=%4.1f%% acc=%4.1f%% tok/r=%.2f\n",
+                        pid.c_str(), r.prompt_tokens, r.completion_tokens, r.stop_reason.c_str(), r.eos_token_hit,
+                        r.decode_s, r.decode_tps, trig_pct, acc_pct, tpr);
+        } else {
+            std::printf("[generate] %-26s prompt=%5d gen=%4d (%-6s eos=%2d) pf=%.2fs (%.1f t/s) dec=%.2fs (%.2f t/s)\n",
+                        pid.c_str(), r.prompt_tokens, r.completion_tokens, r.stop_reason.c_str(), r.eos_token_hit,
+                        r.prefill_s, r.prefill_tps, r.decode_s, r.decode_tps);
+        }
         std::fflush(stdout);
         records.push_back({pid, max_new, r});
     }
@@ -249,6 +260,10 @@ int run_generate_cli(int argc, char** argv) {
         ofs << "      \"decode_s\": " << r.decode_s << ",\n";
         ofs << "      \"prefill_tps\": " << r.prefill_tps << ",\n";
         ofs << "      \"decode_tps\": " << r.decode_tps << ",\n";
+        ofs << "      \"spec_rounds\": " << r.spec_rounds << ",\n";
+        ofs << "      \"spec_triggered_rounds\": " << r.spec_triggered_rounds << ",\n";
+        ofs << "      \"spec_draft_proposed\": " << r.spec_draft_proposed << ",\n";
+        ofs << "      \"spec_draft_accepted\": " << r.spec_draft_accepted << ",\n";
         ofs << "      \"generated_ids\": " << format_i32_array(r.generated_ids) << "\n";
         ofs << "    }" << (i + 1 < records.size() ? "," : "") << "\n";
     }
@@ -297,6 +312,8 @@ int run_serve_worker(int argc, char** argv) {
         else if (std::strcmp(argv[i], "--cpu-share") == 0 && i + 1 < argc) eopts.cpu_miss_share = std::strtof(argv[++i], nullptr);
         else if (std::strcmp(argv[i], "--cpu-threads") == 0 && i + 1 < argc) eopts.cpu_threads = std::atoi(argv[++i]);
         else if (std::strcmp(argv[i], "--no-graphs") == 0) eopts.use_cuda_graphs = false;
+        else if (std::strcmp(argv[i], "--spec-ngram") == 0) eopts.spec_ngram = true;
+        else if (std::strcmp(argv[i], "--spec-ngram-n") == 0 && i + 1 < argc) eopts.spec_ngram_min = std::atoi(argv[++i]);
     }
 
     const auto t_load0 = std::chrono::steady_clock::now();

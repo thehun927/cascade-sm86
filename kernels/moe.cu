@@ -155,6 +155,35 @@ __global__ void moe_combine_6_bf16_kernel(const bf16_t* __restrict__ slot_outs,
     x_out[d] = __float2bfloat16(xin + mix);
 }
 
+// Slice E: Batched B<=5 MoE combine (0-ULP identical to B calls of moe_combine_6_bf16).
+__global__ void moe_combine_6_batched_bf16_kernel(const bf16_t* __restrict__ slot_outs,
+                                                  const float* __restrict__ sorted_weights,
+                                                  const bf16_t* __restrict__ shared_out,
+                                                  const bf16_t* __restrict__ x_in,
+                                                  bf16_t* __restrict__ x_out,
+                                                  int hidden_size) {
+    const int b = blockIdx.y;
+    const int d = blockIdx.x * blockDim.x + threadIdx.x;
+    if (d >= hidden_size) return;
+
+    const bf16_t* slots_b = slot_outs + static_cast<int64_t>(b) * 6 * hidden_size;
+    const float* w_b = sorted_weights + static_cast<int64_t>(b) * 6;
+    const int64_t row_off = static_cast<int64_t>(b) * hidden_size + d;
+
+    float acc = 0.0f;
+    #pragma unroll
+    for (int k = 0; k < 6; ++k) {
+        const float w = w_b[k];
+        const float val = __bfloat162float(slots_b[static_cast<int64_t>(k) * hidden_size + d]);
+        const float term = __bfloat162float(__float2bfloat16(w * val));
+        acc = __bfloat162float(__float2bfloat16(acc + term));
+    }
+    const float sh = __bfloat162float(shared_out[row_off]);
+    const float mix = __bfloat162float(__float2bfloat16(acc + sh));
+    const float xin = __bfloat162float(x_in[row_off]);
+    x_out[row_off] = __float2bfloat16(xin + mix);
+}
+
 } // namespace
 
 void moe_router_topk_f32(const float* router_logits, const float* corr_bias,
@@ -198,6 +227,21 @@ void moe_combine_6_bf16(const bf16_t* slot_outs, const float* sorted_weights,
     const int threads = 256;
     const int blocks = (hidden_size + threads - 1) / threads;
     moe_combine_6_bf16_kernel<<<blocks, threads, 0, stream>>>(slot_outs, sorted_weights, shared_out, x_in, x_out, hidden_size);
+    CUDA_CHECK(cudaGetLastError());
+}
+
+void moe_combine_6_batched_bf16(const bf16_t* slot_outs, const float* sorted_weights,
+                                const bf16_t* shared_out, const bf16_t* x_in,
+                                bf16_t* x_out, int B, int hidden_size, cudaStream_t stream) {
+    if (B <= 0) return;
+    if (B == 1) {
+        moe_combine_6_bf16(slot_outs, sorted_weights, shared_out, x_in, x_out, hidden_size, stream);
+        return;
+    }
+    dim3 block(256);
+    dim3 grid((hidden_size + 255) / 256, B);
+    moe_combine_6_batched_bf16_kernel<<<grid, block, 0, stream>>>(
+        slot_outs, sorted_weights, shared_out, x_in, x_out, hidden_size);
     CUDA_CHECK(cudaGetLastError());
 }
 

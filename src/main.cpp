@@ -1647,6 +1647,8 @@ int run_bench(int argc, char** argv) {
         else if (std::strcmp(argv[i], "--tinker-k4-mask") == 0 && i + 1 < argc) eopts.tinker_k4_mask = static_cast<uint32_t>(std::strtoul(argv[++i], nullptr, 0));
         else if (std::strcmp(argv[i], "--tinker-k4-renorm") == 0) eopts.tinker_k4_renorm = true;
         else if (std::strcmp(argv[i], "--tinker-dynamic-tau") == 0 && i + 1 < argc) eopts.tinker_dynamic_tau = std::strtof(argv[++i], nullptr);
+        else if (std::strcmp(argv[i], "--spec-ngram") == 0) eopts.spec_ngram = true;
+        else if (std::strcmp(argv[i], "--spec-ngram-n") == 0 && i + 1 < argc) eopts.spec_ngram_min = std::atoi(argv[++i]);
     }
     const bool seed_cache = eopts.auto_seed_cache;
 
@@ -1712,9 +1714,44 @@ int run_bench(int argc, char** argv) {
 
     const auto t_dec0 = std::chrono::steady_clock::now();
     const int n_dec_calls = std::max(0, gen_tokens - 1);
-    for (int s = 0; s < n_dec_calls; ++s) {
-        next_tok = engine.decode_step_greedy(next_tok, nullptr);
-        gen_ids.push_back(next_tok);
+    uint64_t spec_rounds = 0, spec_trig = 0, spec_prop = 0, spec_acc = 0;
+    if (eopts.spec_ngram) {
+        cascade::NgramDrafter drafter;
+        drafter.init(prompt_ids);
+        drafter.push_token(next_tok);
+        while (static_cast<int>(gen_ids.size()) < gen_tokens) {
+            const int remain = gen_tokens - static_cast<int>(gen_ids.size());
+            int32_t draft[cascade::NgramDrafter::kDraftK];
+            const bool can_spec = (remain >= 2) && (engine.state().attn_seq_len(0) + 5 <= engine.state().max_seq_len());
+            const int kd = can_spec ? drafter.propose(draft, eopts.spec_ngram_min) : 0;
+            ++spec_rounds;
+            if (kd == cascade::NgramDrafter::kDraftK) {
+                ++spec_trig;
+                spec_prop += 4;
+                int32_t bin[5] = {next_tok, draft[0], draft[1], draft[2], draft[3]};
+                int32_t pout[5] = {};
+                engine.decode_verify_batch_greedy(bin, 5, pout);
+                int na = 0;
+                while (na < 4 && pout[na] == draft[na]) ++na;
+                const int em = std::min(na + 1, remain);
+                for (int j = 0; j < em; ++j) {
+                    gen_ids.push_back(pout[j]);
+                    drafter.push_token(pout[j]);
+                }
+                spec_acc += static_cast<uint64_t>(std::max(0, em - 1));
+                engine.commit_verify_batch(em);
+                next_tok = pout[em - 1];
+            } else {
+                next_tok = engine.decode_step_greedy(next_tok, nullptr);
+                gen_ids.push_back(next_tok);
+                drafter.push_token(next_tok);
+            }
+        }
+    } else {
+        for (int s = 0; s < n_dec_calls; ++s) {
+            next_tok = engine.decode_step_greedy(next_tok, nullptr);
+            gen_ids.push_back(next_tok);
+        }
     }
     const double decode_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_dec0).count();
     const double decode_tps = (n_dec_calls > 0 && decode_s > 0.0) ? (static_cast<double>(n_dec_calls) / decode_s) : 0.0;
@@ -1727,6 +1764,16 @@ int run_bench(int argc, char** argv) {
                 prefill_tps, prefill_s, prompt_ids.size(), seeded_slots, seed_s);
     std::printf("[bench] Decode:  %.2f tok/s (%.3fs / %d steps = %.2f ms/tok)\n",
                 decode_tps, decode_s, n_dec_calls, 1000.0 / std::max(1e-9, decode_tps));
+    if (eopts.spec_ngram) {
+        const double trig_pct = (spec_rounds > 0) ? (100.0 * static_cast<double>(spec_trig) / static_cast<double>(spec_rounds)) : 0.0;
+        const double acc_pct = (spec_prop > 0) ? (100.0 * static_cast<double>(spec_acc) / static_cast<double>(spec_prop)) : 0.0;
+        const double tok_per_round = (spec_rounds > 0) ? (static_cast<double>(n_dec_calls) / static_cast<double>(spec_rounds)) : 1.0;
+        std::printf("[bench] Spec:    rounds=%llu triggered=%llu (%.1f%%) accepted=%llu/%llu (%.1f%%) tok/round=%.3f\n",
+                    static_cast<unsigned long long>(spec_rounds),
+                    static_cast<unsigned long long>(spec_trig), trig_pct,
+                    static_cast<unsigned long long>(spec_acc),
+                    static_cast<unsigned long long>(spec_prop), acc_pct, tok_per_round);
+    }
     std::printf("[bench] Cache:   hit_rate=%.2f%% (hits=%llu / %llu, gpu_miss=%llu, cpu_miss=%llu, evict=%llu, bg_promo=%llu) | PCIe=%.2f MB/tok\n",
                 st.cache.hit_rate_pct(),
                 static_cast<unsigned long long>(st.cache.hits),
@@ -1780,6 +1827,11 @@ int run_bench(int argc, char** argv) {
         ofs << "  \"evictions\": " << st.cache.evictions << ",\n";
         ofs << "  \"bg_promotions\": " << st.cache.bg_promotions << ",\n";
         ofs << "  \"pcie_mb_per_tok\": " << pcie_mb_per_tok << ",\n";
+        ofs << "  \"spec_ngram\": " << (eopts.spec_ngram ? "true" : "false") << ",\n";
+        ofs << "  \"spec_rounds\": " << spec_rounds << ",\n";
+        ofs << "  \"spec_triggered_rounds\": " << spec_trig << ",\n";
+        ofs << "  \"spec_draft_proposed\": " << spec_prop << ",\n";
+        ofs << "  \"spec_draft_accepted\": " << spec_acc << ",\n";
         ofs << "  \"gen_ids\": [";
         for (size_t i = 0; i < gen_ids.size(); ++i) {
             if (i) ofs << ",";
@@ -3926,6 +3978,316 @@ int run_test_mamba_scan_gate(const std::string& c3k_path) {
     return (pass_layers == n_tl) ? 0 : 1;
 }
 
+// Slice E: Verify bit-exact B=5 verify kernels, ReplaySSM rollback exactness, and measure T_verify(5)/T_verify(1)
+int run_test_spec_verify(int argc, char** argv) {
+    const std::string model_path = argv[2];
+    std::string prompt_bin;
+    int max_seq_len = 8192;
+    int iters = 30;
+    for (int i = 3; i < argc; ++i) {
+        if (std::strcmp(argv[i], "--prompt") == 0 && i + 1 < argc) prompt_bin = argv[++i];
+        else if (std::strcmp(argv[i], "--ctx") == 0 && i + 1 < argc) max_seq_len = std::atoi(argv[++i]);
+        else if (std::strcmp(argv[i], "--iters") == 0 && i + 1 < argc) iters = std::atoi(argv[++i]);
+    }
+
+    cascade::LoadOptions lopts;
+    lopts.load_embeddings = true;
+    lopts.load_lm_head = true;
+    lopts.load_all_layers = true;
+    lopts.pin_experts_host = true;
+    lopts.pin_embeddings_host = true;
+
+    cascade::ModelWeights weights;
+    const auto cfg = load_model_auto(model_path, weights, lopts, /*verify_c3k_core=*/false);
+    const int H = cfg.hidden_size;
+    const int V = cfg.vocab_size;
+    const int q_dim = cfg.num_attention_heads * cfg.head_dim;
+    const int kv_dim = cfg.num_key_value_heads * cfg.head_dim;
+    const int I_sh = cfg.moe_shared_expert_intermediate_size;
+    const int E = cfg.n_routed_experts;
+    constexpr int B = 5;
+
+    bool all_ok = true;
+    if (prompt_bin.empty()) {
+        // 1. Kernel-level 0-ULP parity check: batched B=5 vs 5 x T=1
+        std::printf("[spec-verify] Stage 1: Kernel-level B=5 vs 5x T=1 parity on %s\n", model_path.c_str());
+        auto make_vec = [](int n, uint32_t seed) {
+            std::vector<float> v(n);
+            uint32_t s = seed;
+            for (int i = 0; i < n; ++i) {
+                s = s * 1664525u + 1013904223u;
+                const float u = (static_cast<float>(s >> 8) / static_cast<float>(1 << 24)) * 2.0f - 1.0f;
+                uint32_t b = 0;
+                std::memcpy(&b, &u, 4);
+                b = (b + 0x7FFFu + ((b >> 16) & 1u)) & 0xFFFF0000u;
+                std::memcpy(&v[i], &b, 4);
+            }
+            return v;
+        };
+        auto check_exact_f32 = [&](const char* name, const std::vector<float>& a, const std::vector<float>& b, double max_tol) {
+            double max_abs = 0.0;
+            size_t exact = 0;
+            for (size_t i = 0; i < a.size(); ++i) {
+                if (a[i] == b[i]) ++exact;
+                const double d = std::fabs(static_cast<double>(a[i]) - static_cast<double>(b[i]));
+                if (d > max_abs) max_abs = d;
+            }
+            const bool ok = (max_abs <= max_tol);
+            if (!ok) all_ok = false;
+            std::printf("  [kernel %-18s] exact=%zu/%zu max_abs=%.3e | %s\n",
+                        name, exact, a.size(), max_abs, ok ? "PASS" : "FAIL");
+        };
+
+        cascade::bf16_t *d_x = nullptr, *d_res = nullptr, *d_y0 = nullptr, *d_y1 = nullptr;
+        float *d_f0 = nullptr, *d_f1 = nullptr;
+        CUDA_CHECK(cudaMalloc(&d_x, B * 4096ULL * sizeof(cascade::bf16_t)));
+        CUDA_CHECK(cudaMalloc(&d_res, B * 4096ULL * sizeof(cascade::bf16_t)));
+        CUDA_CHECK(cudaMalloc(&d_y0, B * 10304ULL * sizeof(cascade::bf16_t)));
+        CUDA_CHECK(cudaMalloc(&d_y1, B * 10304ULL * sizeof(cascade::bf16_t)));
+        CUDA_CHECK(cudaMalloc(&d_f0, static_cast<size_t>(B) * V * sizeof(float)));
+        CUDA_CHECK(cudaMalloc(&d_f1, static_cast<size_t>(B) * V * sizeof(float)));
+
+        // Q8_0 Mamba in_proj + BF16 dt tail
+        {
+            const auto& lw = weights.layers[0];
+            upload_f32_as_bf16(make_vec(B * H, 101u), d_x);
+            const int d_in = cfg.mamba_in_proj_dim;
+            const int n_q8 = lw.mamba_in_q8_rows;
+            const int n_dt = d_in - n_q8;
+            cascade::kernels::gemv_q8_0_with_bf16_tail_to_bf16_batched_sm86(
+                d_x, lw.d_ssm_in_q8.qs, lw.d_ssm_in_q8.scales, n_q8, lw.d_ssm_in_dt_bf16, n_dt, d_y0, B, H);
+            for (int m = 0; m < B; ++m) {
+                cascade::kernels::gemv_q8_0_with_bf16_tail_to_bf16_sm86(
+                    d_x + m * H, lw.d_ssm_in_q8.qs, lw.d_ssm_in_q8.scales, n_q8, lw.d_ssm_in_dt_bf16, n_dt, d_y1 + m * d_in, H);
+            }
+            CUDA_CHECK(cudaDeviceSynchronize());
+            check_exact_f32("q8_mamba_in+dt", download_bf16_as_f32(d_y0, B * d_in), download_bf16_as_f32(d_y1, B * d_in), 0.0);
+        }
+        // Q8_0 Mamba out_proj + res
+        {
+            const auto& lw = weights.layers[0];
+            upload_f32_as_bf16(make_vec(B * cfg.mamba_d_inner, 202u), d_x);
+            upload_f32_as_bf16(make_vec(B * H, 303u), d_res);
+            cascade::kernels::gemv_q8_0_to_bf16_batched_sm86(d_x, lw.d_ssm_out_q8.qs, lw.d_ssm_out_q8.scales, d_y0, B, H, cfg.mamba_d_inner, d_res);
+            for (int m = 0; m < B; ++m) {
+                cascade::kernels::gemv_q8_0_to_bf16_sm86(d_x + m * cfg.mamba_d_inner, lw.d_ssm_out_q8.qs, lw.d_ssm_out_q8.scales,
+                                                         d_y1 + m * H, H, cfg.mamba_d_inner, d_res + m * H);
+            }
+            CUDA_CHECK(cudaDeviceSynchronize());
+            check_exact_f32("q8_mamba_out+res", download_bf16_as_f32(d_y0, B * H), download_bf16_as_f32(d_y1, B * H), 0.0);
+        }
+        // Q8_0 lm_head -> FP32
+        {
+            upload_f32_as_bf16(make_vec(B * H, 404u), d_x);
+            cascade::kernels::gemv_q8_0_to_f32_batched_sm86(d_x, weights.d_lm_head_q8.qs, weights.d_lm_head_q8.scales, d_f0, B, V, H);
+            for (int m = 0; m < B; ++m) {
+                cascade::kernels::gemv_q8_0_to_f32_sm86(d_x + m * H, weights.d_lm_head_q8.qs, weights.d_lm_head_q8.scales, d_f1 + static_cast<size_t>(m) * V, V, H);
+            }
+            CUDA_CHECK(cudaDeviceSynchronize());
+            std::vector<float> a(static_cast<size_t>(B) * V), b(static_cast<size_t>(B) * V);
+            CUDA_CHECK(cudaMemcpy(a.data(), d_f0, a.size() * 4, cudaMemcpyDeviceToHost));
+            CUDA_CHECK(cudaMemcpy(b.data(), d_f1, b.size() * 4, cudaMemcpyDeviceToHost));
+            check_exact_f32("q8_lm_head_f32", a, b, 0.0);
+        }
+        // IQ4_NL shared_up+relu2, attn_o+res, QKV, router FP32
+        {
+            const auto& lw1 = weights.layers[1];
+            upload_f32_as_bf16(make_vec(B * H, 505u), d_x);
+            cascade::kernels::gemv_iq4_nl_batched_bf16(d_x, lw1.d_shared_up_iq4.qs, lw1.d_shared_up_iq4.scales, d_y0, B, I_sh, H, true);
+            for (int m = 0; m < B; ++m) {
+                cascade::kernels::gemv_iq4_nl_bf16(d_x + m * H, lw1.d_shared_up_iq4.qs, lw1.d_shared_up_iq4.scales, d_y1 + m * I_sh, 1, I_sh, H, true);
+            }
+            CUDA_CHECK(cudaDeviceSynchronize());
+            check_exact_f32("iq4_shared_up", download_bf16_as_f32(d_y0, B * I_sh), download_bf16_as_f32(d_y1, B * I_sh), 0.0);
+
+            cascade::kernels::gemv_bf16_f32w_to_f32_batched_sm86(d_x, lw1.d_gate_weight, d_f0, B, E, H);
+            for (int m = 0; m < B; ++m) {
+                cascade::kernels::gemv_bf16_f32w_to_f32_sm86(d_x + m * H, lw1.d_gate_weight, d_f1 + m * E, E, H);
+            }
+            CUDA_CHECK(cudaDeviceSynchronize());
+            std::vector<float> ra(B * E), rb(B * E);
+            CUDA_CHECK(cudaMemcpy(ra.data(), d_f0, ra.size() * 4, cudaMemcpyDeviceToHost));
+            CUDA_CHECK(cudaMemcpy(rb.data(), d_f1, rb.size() * 4, cudaMemcpyDeviceToHost));
+            check_exact_f32("router_f32w", ra, rb, 0.0);
+
+            const auto& lw5 = weights.layers[5];
+            upload_f32_as_bf16(make_vec(B * q_dim, 606u), d_x);
+            upload_f32_as_bf16(make_vec(B * H, 707u), d_res);
+            cascade::kernels::gemv_iq4_nl_batched_bf16(d_x, lw5.d_o_proj_iq4.qs, lw5.d_o_proj_iq4.scales, d_y0, B, H, q_dim, false, nullptr, d_res);
+            for (int m = 0; m < B; ++m) {
+                cascade::kernels::gemv_iq4_nl_bf16(d_x + m * q_dim, lw5.d_o_proj_iq4.qs, lw5.d_o_proj_iq4.scales, d_y1 + m * H, 1, H, q_dim, false, nullptr, d_res + m * H);
+            }
+            CUDA_CHECK(cudaDeviceSynchronize());
+            check_exact_f32("iq4_attn_o+res", download_bf16_as_f32(d_y0, B * H), download_bf16_as_f32(d_y1, B * H), 0.0);
+        }
+        // FlashDecoding Split-K batched B=5 vs 5 x T=1 at past_len=512
+        {
+            const int past = 512;
+            const int max_s = 1024;
+            const float scale = 1.0f / std::sqrt(static_cast<float>(cfg.head_dim));
+            cascade::bf16_t *d_q = nullptr, *d_kc = nullptr, *d_vc = nullptr, *d_o0 = nullptr, *d_o1 = nullptr;
+            float *d_sm = nullptr, *d_sl = nullptr, *d_sa = nullptr;
+            int32_t* d_pl = nullptr;
+            CUDA_CHECK(cudaMalloc(&d_q, static_cast<size_t>(B) * q_dim * 2));
+            CUDA_CHECK(cudaMalloc(&d_kc, static_cast<size_t>(cfg.num_key_value_heads) * max_s * cfg.head_dim * 2));
+            CUDA_CHECK(cudaMalloc(&d_vc, static_cast<size_t>(cfg.num_key_value_heads) * max_s * cfg.head_dim * 2));
+            CUDA_CHECK(cudaMalloc(&d_o0, static_cast<size_t>(B) * q_dim * 2));
+            CUDA_CHECK(cudaMalloc(&d_o1, static_cast<size_t>(B) * q_dim * 2));
+            CUDA_CHECK(cudaMalloc(&d_sm, static_cast<size_t>(B) * 32 * 69 * 4));
+            CUDA_CHECK(cudaMalloc(&d_sl, static_cast<size_t>(B) * 32 * 69 * 4));
+            CUDA_CHECK(cudaMalloc(&d_sa, static_cast<size_t>(B) * 32 * 69 * 128 * 4));
+            CUDA_CHECK(cudaMalloc(&d_pl, 4));
+            upload_f32_as_bf16(make_vec(B * q_dim, 808u), d_q);
+            upload_f32_as_bf16(make_vec(cfg.num_key_value_heads * max_s * cfg.head_dim, 909u), d_kc);
+            upload_f32_as_bf16(make_vec(cfg.num_key_value_heads * max_s * cfg.head_dim, 910u), d_vc);
+            CUDA_CHECK(cudaMemcpy(d_pl, &past, 4, cudaMemcpyHostToDevice));
+            cascade::kernels::gqa_flash_decode_batched_bf16(
+                d_q, d_kc, d_vc, d_o0, d_pl, B, max_s, cfg.num_attention_heads, cfg.num_key_value_heads,
+                cfg.head_dim, scale, d_sm, d_sl, d_sa, 69);
+            for (int m = 0; m < B; ++m) {
+                const int pm = past + m;
+                CUDA_CHECK(cudaMemcpy(d_pl, &pm, 4, cudaMemcpyHostToDevice));
+                cascade::kernels::gqa_flash_decode_bf16(
+                    d_q + m * q_dim, d_kc, d_vc, d_o1 + m * q_dim, d_pl, max_s, cfg.num_attention_heads,
+                    cfg.num_key_value_heads, cfg.head_dim, scale, d_sm, d_sl, d_sa, 69);
+            }
+            CUDA_CHECK(cudaDeviceSynchronize());
+            check_exact_f32("flash_dec_B5_512", download_bf16_as_f32(d_o0, B * q_dim), download_bf16_as_f32(d_o1, B * q_dim), 0.0);
+            cudaFree(d_q); cudaFree(d_kc); cudaFree(d_vc); cudaFree(d_o0); cudaFree(d_o1);
+            cudaFree(d_sm); cudaFree(d_sl); cudaFree(d_sa); cudaFree(d_pl);
+        }
+        cudaFree(d_x); cudaFree(d_res); cudaFree(d_y0); cudaFree(d_y1); cudaFree(d_f0); cudaFree(d_f1);
+
+        // 2. End-to-end 52-layer verify + ReplaySSM partial/full commit parity vs sequential T=1
+        std::printf("[spec-verify] Stage 2: Full 52-layer verify + ReplaySSM rollback parity\n");
+        std::vector<int32_t> seed_prompt = {1, 10, 882, 1010, 42, 1337, 2048, 512, 99, 777, 1001, 2002};
+        cascade::EngineOptions opts_off;
+        opts_off.cpu_miss_share = 1.0f;
+        opts_off.spec_ngram = false;
+        cascade::EngineOptions opts_on = opts_off;
+        opts_on.spec_ngram = true;
+
+        int slots_off = 0, slots_on = 0;
+        std::vector<int32_t> ref_seq;
+        std::vector<float> ref_ssm_l0(static_cast<size_t>(cfg.mamba_d_inner) * cfg.ssm_state_size);
+        {
+            cascade::CascadeEngine eng;
+            eng.init(weights, 4096, 512, opts_off);
+            slots_off = eng.expert_cache().num_slots();
+            std::vector<float> lg;
+            eng.forward_tokens(seed_prompt.data(), static_cast<int>(seed_prompt.size()), lg, nullptr, nullptr);
+            int32_t tok = 0;
+            for (int v = 1; v < V; ++v) if (lg[v] > lg[tok]) tok = v;
+            ref_seq.push_back(tok);
+            for (int s = 0; s < 14; ++s) {
+                tok = eng.decode_step_greedy(tok, nullptr);
+                ref_seq.push_back(tok);
+                if (s == 1) { // after 2 decode steps (total 14 tokens processed)
+                    CUDA_CHECK(cudaMemcpy(ref_ssm_l0.data(), eng.state().d_ssm_state[0], ref_ssm_l0.size() * 4, cudaMemcpyDeviceToHost));
+                }
+            }
+        }
+        {
+            cascade::CascadeEngine eng;
+            eng.init(weights, 4096, 512, opts_on);
+            slots_on = eng.expert_cache().num_slots();
+            std::vector<float> lg;
+            eng.forward_tokens(seed_prompt.data(), static_cast<int>(seed_prompt.size()), lg, nullptr, nullptr);
+            int32_t tok = 0;
+            for (int v = 1; v < V; ++v) if (lg[v] > lg[tok]) tok = v;
+            // Test partial acceptance (a=2): feed ref_seq[0], ref_seq[1], then 3 WRONG draft tokens!
+            int32_t bin1[5] = {tok, ref_seq[1], 12345, 23456, 34567};
+            int32_t pout1[5] = {};
+            eng.decode_verify_batch_greedy(bin1, 5, pout1);
+            eng.commit_verify_batch(2); // accept ref_seq[1] and ref_seq[2] (2 steps committed)
+            std::vector<float> got_ssm_l0(ref_ssm_l0.size());
+            CUDA_CHECK(cudaMemcpy(got_ssm_l0.data(), eng.state().d_ssm_state[0], got_ssm_l0.size() * 4, cudaMemcpyDeviceToHost));
+            double max_ssm_diff = 0.0;
+            for (size_t i = 0; i < ref_ssm_l0.size(); ++i) {
+                max_ssm_diff = std::max(max_ssm_diff, std::fabs(static_cast<double>(ref_ssm_l0[i]) - got_ssm_l0[i]));
+            }
+            // Now test full acceptance (a=5): feed ref_seq[2..6]
+            int32_t bin2[5] = {pout1[1], ref_seq[3], ref_seq[4], ref_seq[5], ref_seq[6]};
+            int32_t pout2[5] = {};
+            eng.decode_verify_batch_greedy(bin2, 5, pout2);
+            eng.commit_verify_batch(5);
+            // Follow with 7 normal T=1 steps
+            std::vector<int32_t> got_seq = {tok, pout1[0], pout1[1], pout2[0], pout2[1], pout2[2], pout2[3], pout2[4]};
+            int32_t cur = pout2[4];
+            for (int s = 0; s < 7; ++s) {
+                cur = eng.decode_step_greedy(cur, nullptr);
+                got_seq.push_back(cur);
+            }
+            int matches = 0;
+            for (size_t i = 0; i < ref_seq.size(); ++i) {
+                if (got_seq[i] == ref_seq[i]) ++matches;
+            }
+            const bool ok = (matches == static_cast<int>(ref_seq.size()) && max_ssm_diff == 0.0);
+            if (!ok) all_ok = false;
+            std::printf("  [e2e-52L] partial(a=2)+full(a=5)+7xT1: %d/%zu exact | L0_ssm_diff=%.2e | cache_slots OFF=%d ON=%d (delta=%d) | %s\n",
+                        matches, ref_seq.size(), max_ssm_diff, slots_off, slots_on, slots_on - slots_off, ok ? "PASS" : "FAIL");
+        }
+        return all_ok ? 0 : 1;
+    }
+
+    // 3. Direct T_verify(5) / T_verify(1) ratio measurement on OUR engine at specified prompt/ctx!
+    const auto prompt_ids = cascade::read_raw_file<int32_t>(prompt_bin);
+    cascade::EngineOptions eopts;
+    eopts.cpu_miss_share = 1.0f;
+    eopts.spec_ngram = true;
+    cascade::CascadeEngine eng;
+    eng.init(weights, max_seq_len, 512, eopts);
+    std::vector<float> lg;
+    eng.forward_tokens(prompt_ids.data(), static_cast<int>(prompt_ids.size()), lg, nullptr, nullptr);
+    int32_t tok = 0;
+    for (int v = 1; v < V; ++v) if (lg[v] > lg[tok]) tok = v;
+
+    // Warm up 10 T=1 steps and collect real continuation tokens
+    std::vector<int32_t> cont;
+    cont.push_back(tok);
+    for (int i = 0; i < iters + 10; ++i) {
+        tok = eng.decode_step_greedy(tok, nullptr);
+        cont.push_back(tok);
+    }
+
+    // Measure T_verify(1) over `iters` real decode steps
+    const auto t1_0 = std::chrono::steady_clock::now();
+    for (int i = 0; i < iters; ++i) {
+        tok = eng.decode_step_greedy(tok, nullptr);
+    }
+    const double ms_b1 = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t1_0).count() / iters;
+
+    // Measure T_verify(5) + commit(5) over `iters` rounds (realistic consecutive 5-token windows)
+    int32_t pout[5] = {};
+    // Warm up B=5 graphs once
+    int32_t warmup_in[5] = {tok, cont[1], cont[2], cont[3], cont[4]};
+    eng.decode_verify_batch_greedy(warmup_in, 5, pout);
+    eng.commit_verify_batch(1);
+
+    const auto t5_0 = std::chrono::steady_clock::now();
+    double verify_only_ms = 0.0;
+    double commit_only_ms = 0.0;
+    for (int i = 0; i < iters; ++i) {
+        const int base = (i * 5) % std::max(1, static_cast<int>(cont.size()) - 5);
+        int32_t bin[5] = {tok, cont[base + 1], cont[base + 2], cont[base + 3], cont[base + 4]};
+        const auto ta = std::chrono::steady_clock::now();
+        eng.decode_verify_batch_greedy(bin, 5, pout);
+        const auto tb = std::chrono::steady_clock::now();
+        eng.commit_verify_batch(3); // realistic mid-range commit (a=3)
+        CUDA_CHECK(cudaDeviceSynchronize());
+        const auto tc = std::chrono::steady_clock::now();
+        verify_only_ms += std::chrono::duration<double, std::milli>(tb - ta).count();
+        commit_only_ms += std::chrono::duration<double, std::milli>(tc - tb).count();
+        tok = pout[2];
+    }
+    const double ms_b5_total = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t5_0).count() / iters;
+    const double ratio = ms_b5_total / ms_b1;
+    std::printf("[spec-ratio ctx=%d prompt=%zu slots=%d] T(1)=%.3f ms | T_verify(5)=%.3f ms + commit=%.3f ms = %.3f ms | ratio=%.3fx | break-even E[tok]=%.3f\n",
+                max_seq_len, prompt_ids.size(), eng.expert_cache().num_slots(),
+                ms_b1, verify_only_ms / iters, commit_only_ms / iters, ms_b5_total, ratio, ratio);
+    return 0;
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -3990,6 +4352,9 @@ int main(int argc, char** argv) {
         }
         if (argc >= 3 && std::strcmp(argv[1], "--test-mamba-scan-gate") == 0) {
             return run_test_mamba_scan_gate(argv[2]);
+        }
+        if (argc >= 3 && std::strcmp(argv[1], "--test-spec-verify") == 0) {
+            return run_test_spec_verify(argc, argv);
         }
         if (argc >= 3 && std::strcmp(argv[1], "--test-iq4-gemv") == 0) {
             return run_test_iq4_gemv(argv[2]);

@@ -728,6 +728,354 @@ __global__ void gqa_flash_decode_combine_kernel(const float* __restrict__ split_
     out[static_cast<int64_t>(q_h) * 128 + d] = __float2bfloat16(sum_acc / sum_l);
 }
 
+// Slice E: Batched B<=5 graph-capturable KV append reading *d_past_len from device memory.
+__global__ void kv_cache_append_batched_decode_bf16_kernel(const bf16_t* __restrict__ k_in,
+                                                           const bf16_t* __restrict__ v_in,
+                                                           bf16_t* __restrict__ k_cache,
+                                                           bf16_t* __restrict__ v_cache,
+                                                           const int32_t* __restrict__ d_past_len,
+                                                           int max_seq_len, int n_kv_heads, int head_dim) {
+    const int d = threadIdx.x;
+    const int kv_h = blockIdx.x;
+    const int t = blockIdx.y;
+    const int past_len = *d_past_len;
+    if (kv_h < n_kv_heads && d < head_dim) {
+        const int64_t src_idx = (static_cast<int64_t>(t) * n_kv_heads + kv_h) * head_dim + d;
+        const int64_t dst_idx = (static_cast<int64_t>(kv_h) * max_seq_len + (past_len + t)) * head_dim + d;
+        k_cache[dst_idx] = k_in[src_idx];
+        v_cache[dst_idx] = v_in[src_idx];
+    }
+}
+
+// Slice E: Batched B<=5 Split-K FlashDecoding Stage 1 (strict FP32 P@V, 1x KV read across all B query tokens!).
+//   - B warps (e.g. 5 warps = 160 threads): warp b owns query token b x ALL 16 Q heads sharing kv_h.
+//   - 3-stage cp.async.cg KV ring (16 tokens/tile, stride-17 uint4, 0 bank conflicts); tid < 128 issues loads.
+//   - Tensor Core mma.m16n8k16 for Q@K^T matching T=1's k_half=0 + k_half=1 split sum bit-for-bit!
+//   - Private per-warp s_sp[B][16][17] (zero cross-warp sync needed for softmax!) + strict FP32 P@V.
+//   - Grid: (n_kv_heads=2, num_splits=46) = 92 blocks = exact 2 blocks/SM on RTX 3070 (46 SMs).
+template <int B>
+__global__ void __launch_bounds__(B * 32, 2)
+gqa_flash_decode_batched_splitk_kernel(const bf16_t* __restrict__ q,
+                                       const bf16_t* __restrict__ k_cache,
+                                       const bf16_t* __restrict__ v_cache,
+                                       const int32_t* __restrict__ d_past_len,
+                                       int max_seq_len, int n_q_heads, int num_splits, float scale,
+                                       float* __restrict__ split_m,
+                                       float* __restrict__ split_l,
+                                       float* __restrict__ split_acc) {
+    static constexpr int kStages = 3;
+    static constexpr int kTileTok = 16;
+    static constexpr int kRowStrideU4 = 17;
+    static constexpr int kRowStrideU2 = kRowStrideU4 * 2;
+
+    const int kv_h = blockIdx.x;
+    const int split_id = blockIdx.y;
+    const int tid = threadIdx.x; // 0 .. B*32-1
+    const int b = tid >> 5;      // 0 .. B-1 (1 warp per query token!)
+    const int lane = tid & 31;
+    const int grp = lane >> 2;   // 0..7
+    const int tig = lane & 3;    // 0..3
+
+    const int64_t past_len = static_cast<int64_t>(*d_past_len);
+    const int64_t valid_len_0 = past_len + 1;
+    const int64_t valid_len_last = past_len + B;
+    const int j_min = static_cast<int>((valid_len_0 * split_id) / num_splits);
+    const int j_max = static_cast<int>((valid_len_last * (split_id + 1)) / num_splits);
+
+    if (j_min >= j_max) {
+        if (tid < B * 16) {
+            const int tb = tid >> 4;
+            const int qi = tid & 15;
+            const int sl_idx = (tb * n_q_heads + kv_h * 16 + qi) * num_splits + split_id;
+            split_m[sl_idx] = -FLT_MAX;
+            split_l[sl_idx] = 0.0f;
+        }
+        return;
+    }
+
+    // Exact per-token T=1 split range [j_start_b, j_end_b) -> 0-ULP bit-identical to T=1 FlashDecoding!
+    const int64_t valid_len_b = past_len + b + 1;
+    const int j_start_b = static_cast<int>((valid_len_b * split_id) / num_splits);
+    const int j_end_b = static_cast<int>((valid_len_b * (split_id + 1)) / num_splits);
+    const int split_len_b = (j_end_b > j_start_b) ? (j_end_b - j_start_b) : 0;
+    const int off_b = j_start_b - j_min; // guaranteed in [0 .. B-1]
+    const int n_tiles_b = (split_len_b + kTileTok - 1) >> 4;
+
+    // Load Q[b][16, 128] BF16 fragments into 32 registers (stays resident for entire KV loop)
+    const uint32_t* q_u32 = reinterpret_cast<const uint32_t*>(
+        q + (static_cast<int64_t>(b) * n_q_heads + kv_h * 16) * 128);
+    uint32_t qa[8][4];
+    #pragma unroll
+    for (int ks = 0; ks < 8; ++ks) {
+        const int kb = ks * 8;
+        qa[ks][0] = __ldg(q_u32 + grp * 64 + kb + tig);
+        qa[ks][1] = __ldg(q_u32 + (grp + 8) * 64 + kb + tig);
+        qa[ks][2] = __ldg(q_u32 + grp * 64 + kb + tig + 4);
+        qa[ks][3] = __ldg(q_u32 + (grp + 8) * 64 + kb + tig + 4);
+    }
+
+    __shared__ alignas(16) uint4 s_k[kStages][kTileTok][kRowStrideU4];
+    __shared__ alignas(16) uint4 s_v[kStages][kTileTok][kRowStrideU4];
+    __shared__ float s_sp[B][16][17]; // private per-warp scores -> softmax weights
+    __shared__ float s_m[B][16];
+    __shared__ float s_l[B][16];
+    __shared__ float s_alpha[B][16];
+
+    if (lane < 16) {
+        s_m[b][lane] = -FLT_MAX;
+        s_l[b][lane] = 0.0f;
+    }
+
+    const uint4* k_base_all = reinterpret_cast<const uint4*>(
+        k_cache + (static_cast<int64_t>(kv_h) * max_seq_len + j_min) * 128);
+    const uint4* v_base_all = reinterpret_cast<const uint4*>(
+        v_cache + (static_cast<int64_t>(kv_h) * max_seq_len + j_min) * 128);
+    static constexpr uint32_t kStageBytes = static_cast<uint32_t>(kTileTok * kRowStrideU4 * sizeof(uint4));
+    const int blk_len = j_max - j_min;
+
+    auto issue_tile = [&](int tile_idx, int stage) {
+        const uint32_t stg_off = static_cast<uint32_t>(stage) * kStageBytes;
+        #pragma unroll
+        for (int lid = tid; lid < 128; lid += B * 32) {
+            const int ltok0 = lid >> 4;
+            const int lcol = lid & 15;
+            const uint32_t sk0 = static_cast<uint32_t>(__cvta_generic_to_shared(&s_k[0][ltok0][lcol])) + stg_off;
+            const uint32_t sk1 = static_cast<uint32_t>(__cvta_generic_to_shared(&s_k[0][ltok0 + 8][lcol])) + stg_off;
+            const uint32_t sv0 = static_cast<uint32_t>(__cvta_generic_to_shared(&s_v[0][ltok0][lcol])) + stg_off;
+            const uint32_t sv1 = static_cast<uint32_t>(__cvta_generic_to_shared(&s_v[0][ltok0 + 8][lcol])) + stg_off;
+
+            const int rel0 = tile_idx * kTileTok + ltok0;
+            const bool in0 = (rel0 < blk_len);
+            const int64_t off0 = static_cast<int64_t>(in0 ? rel0 : (blk_len - 1)) * 16 + lcol;
+            const int sz0 = in0 ? 16 : 0;
+
+            const int rel1 = rel0 + 8;
+            const bool in1 = (rel1 < blk_len);
+            const int64_t off1 = static_cast<int64_t>(in1 ? rel1 : (blk_len - 1)) * 16 + lcol;
+            const int sz1 = in1 ? 16 : 0;
+
+            asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;\n" :: "r"(sk0), "l"(k_base_all + off0), "r"(sz0) : "memory");
+            asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;\n" :: "r"(sk1), "l"(k_base_all + off1), "r"(sz1) : "memory");
+            asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;\n" :: "r"(sv0), "l"(v_base_all + off0), "r"(sz0) : "memory");
+            asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;\n" :: "r"(sv1), "l"(v_base_all + off1), "r"(sz1) : "memory");
+        }
+    };
+
+    const int n_tiles_blk = (blk_len + kTileTok - 1) >> 4;
+    // 3-stage pipeline: at start of iter t, tiles t (st0) and t+1 (st1) are BOTH complete in SMEM!
+    issue_tile(0, 0);
+    cp_async_commit_group();
+    if (n_tiles_blk > 1) {
+        issue_tile(1, 1);
+    }
+    cp_async_commit_group();
+    if (n_tiles_blk > 2) {
+        issue_tile(2, 2);
+    }
+    cp_async_commit_group();
+
+    float acc[16][4];
+    #pragma unroll
+    for (int qi = 0; qi < 16; ++qi) {
+        acc[qi][0] = 0.0f;
+        acc[qi][1] = 0.0f;
+        acc[qi][2] = 0.0f;
+        acc[qi][3] = 0.0f;
+    }
+
+    int st0 = 0;
+    for (int t = 0; t < n_tiles_blk; ++t) {
+        const int st1 = (st0 == 2) ? 0 : (st0 + 1);
+        cp_async_wait_group<1>();
+        __syncthreads();
+
+        if (t < n_tiles_b) {
+            const int rem_b = split_len_b - (t << 4);
+            const int tile_len_b = (rem_b < kTileTok) ? rem_b : kTileTok;
+            const bool has_st1 = (t + 1 < n_tiles_blk);
+
+            // 1. Tensor Core Q[16, 128] @ K[16, 128]^T at warp b's exact T=1 tile window
+            #pragma unroll
+            for (int nt = 0; nt < 2; ++nt) {
+                const int idx_pair = off_b + nt * 8 + grp;
+                const uint32_t* sk_u32 = (idx_pair < kTileTok)
+                    ? reinterpret_cast<const uint32_t*>(&s_k[st0][idx_pair][0])
+                    : reinterpret_cast<const uint32_t*>(&s_k[has_st1 ? st1 : st0][has_st1 ? (idx_pair - kTileTok) : 0][0]);
+                float lo0 = 0.0f, lo1 = 0.0f, lo2 = 0.0f, lo3 = 0.0f;
+                #pragma unroll
+                for (int ks = 0; ks < 4; ++ks) {
+                    const int kb = ks * 8;
+                    const uint32_t b0 = sk_u32[kb + tig];
+                    const uint32_t b1 = sk_u32[kb + tig + 4];
+                    mma_m16n8k16_f32_bf16(lo0, lo1, lo2, lo3,
+                                          qa[ks][0], qa[ks][1], qa[ks][2], qa[ks][3],
+                                          b0, b1, lo0, lo1, lo2, lo3);
+                }
+                float hi0 = 0.0f, hi1 = 0.0f, hi2 = 0.0f, hi3 = 0.0f;
+                #pragma unroll
+                for (int ks = 4; ks < 8; ++ks) {
+                    const int kb = ks * 8;
+                    const uint32_t b0 = sk_u32[kb + tig];
+                    const uint32_t b1 = sk_u32[kb + tig + 4];
+                    mma_m16n8k16_f32_bf16(hi0, hi1, hi2, hi3,
+                                          qa[ks][0], qa[ks][1], qa[ks][2], qa[ks][3],
+                                          b0, b1, hi0, hi1, hi2, hi3);
+                }
+                const int tok_pair = nt * 8 + tig * 2;
+                s_sp[b][grp][tok_pair]         = lo0 + hi0;
+                s_sp[b][grp][tok_pair + 1]     = lo1 + hi1;
+                s_sp[b][grp + 8][tok_pair]     = lo2 + hi2;
+                s_sp[b][grp + 8][tok_pair + 1] = lo3 + hi3;
+            }
+            __syncwarp();
+
+            // 2. Online softmax over warp b's exact T=1 tile_len_b tokens
+            const int tok_lane = lane & 15;
+            const bool tok_valid = (tok_lane < tile_len_b);
+
+            #pragma unroll 1
+            for (int qi = 0; qi < 16; ++qi) {
+                const float sc = tok_valid ? (s_sp[b][qi][tok_lane] * scale) : -FLT_MAX;
+                float m_tile = sc;
+                #pragma unroll
+                for (int off = 8; off > 0; off >>= 1) {
+                    m_tile = fmaxf(m_tile, __shfl_xor_sync(0xffffffffu, m_tile, off));
+                }
+                const float m_old = s_m[b][qi];
+                const float l_old = s_l[b][qi];
+                const float m_new = fmaxf(m_old, m_tile);
+                const float alpha = (l_old > 0.0f) ? __expf(m_old - m_new) : 0.0f;
+                const float p = tok_valid ? __expf(sc - m_new) : 0.0f;
+                float l_tile = p;
+                #pragma unroll
+                for (int off = 8; off > 0; off >>= 1) {
+                    l_tile += __shfl_xor_sync(0xffffffffu, l_tile, off);
+                }
+                if (lane == 0) {
+                    s_m[b][qi] = m_new;
+                    s_l[b][qi] = l_old * alpha + l_tile;
+                    s_alpha[b][qi] = alpha;
+                }
+                if (lane < 16) {
+                    s_sp[b][qi][lane] = p;
+                }
+            }
+            __syncwarp();
+            #pragma unroll
+            for (int qi = 0; qi < 16; ++qi) {
+                const float a = s_alpha[b][qi];
+                acc[qi][0] *= a;
+                acc[qi][1] *= a;
+                acc[qi][2] *= a;
+                acc[qi][3] *= a;
+            }
+
+            // 3. Strict FP32 P @ V over warp b's exact T=1 tile window (0-ULP match, 0 spills!)
+            const uint2* sv0_u2 = reinterpret_cast<const uint2*>(&s_v[st0][0][0]);
+            const uint2* sv1_u2 = reinterpret_cast<const uint2*>(&s_v[st1][0][0]);
+            #pragma unroll 2
+            for (int s = 0; s < tile_len_b; ++s) {
+                const int idx_pair = off_b + s;
+                const uint2 vv = (idx_pair < kTileTok)
+                    ? sv0_u2[idx_pair * kRowStrideU2 + lane]
+                    : sv1_u2[(idx_pair - kTileTok) * kRowStrideU2 + lane];
+                float v0, v1, v2, v3;
+                unpack_u2_bf16(vv, v0, v1, v2, v3);
+                #pragma unroll
+                for (int qi = 0; qi < 16; ++qi) {
+                    const float p = s_sp[b][qi][s];
+                    acc[qi][0] = fmaf(p, v0, acc[qi][0]);
+                    acc[qi][1] = fmaf(p, v1, acc[qi][1]);
+                    acc[qi][2] = fmaf(p, v2, acc[qi][2]);
+                    acc[qi][3] = fmaf(p, v3, acc[qi][3]);
+                }
+            }
+        }
+
+        __syncthreads();
+        if (t + 3 < n_tiles_blk) {
+            issue_tile(t + 3, st0);
+        }
+        cp_async_commit_group();
+        st0 = st1;
+    }
+
+    cp_async_wait_group<0>();
+
+    // Store per-(b, q_head) FP32 split_m, split_l, split_acc
+    const int q_base_global = b * n_q_heads + kv_h * 16;
+    #pragma unroll
+    for (int qi = 0; qi < 16; ++qi) {
+        const int sl_idx = (q_base_global + qi) * num_splits + split_id;
+        if (lane == 0) {
+            split_m[sl_idx] = s_m[b][qi];
+            split_l[sl_idx] = s_l[b][qi];
+        }
+        float4* dst = reinterpret_cast<float4*>(split_acc + static_cast<int64_t>(sl_idx) * 128) + lane;
+        *dst = make_float4(acc[qi][0], acc[qi][1], acc[qi][2], acc[qi][3]);
+    }
+}
+
+__global__ void gqa_flash_decode_combine_batched_kernel(const float* __restrict__ split_m,
+                                                        const float* __restrict__ split_l,
+                                                        const float* __restrict__ split_acc,
+                                                        bf16_t* __restrict__ out,
+                                                        int n_q_heads, int num_splits) {
+    const int q_h = blockIdx.x;
+    const int b = blockIdx.y;
+    const int global_qh = b * n_q_heads + q_h;
+    const int d = threadIdx.x; // 0..127
+    const int warp = d >> 5;
+    const int lane = d & 31;
+
+    __shared__ float sw[128];
+    __shared__ float wm[4];
+    __shared__ float wl[4];
+
+    const bool valid_s = (d < num_splits);
+    float m_val = -FLT_MAX;
+    float l_val = 0.0f;
+    if (valid_s) {
+        m_val = split_m[global_qh * num_splits + d];
+        l_val = split_l[global_qh * num_splits + d];
+    }
+
+    float w_max = (valid_s && l_val > 0.0f) ? m_val : -FLT_MAX;
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        w_max = fmaxf(w_max, __shfl_xor_sync(0xffffffffu, w_max, off));
+    }
+    if (lane == 0) wm[warp] = w_max;
+    __syncthreads();
+
+    const float m_max = fmaxf(fmaxf(wm[0], wm[1]), fmaxf(wm[2], wm[3]));
+
+    float lw = 0.0f;
+    if (valid_s) {
+        const float w = (l_val > 0.0f) ? expf(m_val - m_max) : 0.0f;
+        sw[d] = w;
+        lw = l_val * w;
+    }
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        lw += __shfl_xor_sync(0xffffffffu, lw, off);
+    }
+    if (lane == 0) wl[warp] = lw;
+    __syncthreads();
+
+    const float sum_l = wl[0] + wl[1] + wl[2] + wl[3];
+    float sum_acc = 0.0f;
+    const int64_t base = static_cast<int64_t>(global_qh) * num_splits;
+    for (int s = 0; s < num_splits; ++s) {
+        const float w = sw[s];
+        if (w > 0.0f) {
+            sum_acc = fmaf(split_acc[(base + s) * 128 + d], w, sum_acc);
+        }
+    }
+
+    out[static_cast<int64_t>(global_qh) * 128 + d] = __float2bfloat16(sum_acc / sum_l);
+}
+
 bool g_attn_carveout_initialized = false;
 
 } // namespace
@@ -740,6 +1088,10 @@ void init_attention_kernels() {
             100));
         CUDA_CHECK(cudaFuncSetAttribute(
             gqa_flash_prefill_tc_bf16_kernel,
+            cudaFuncAttributePreferredSharedMemoryCarveout,
+            100));
+        CUDA_CHECK(cudaFuncSetAttribute(
+            gqa_flash_decode_batched_splitk_kernel<5>,
             cudaFuncAttributePreferredSharedMemoryCarveout,
             100));
         g_attn_carveout_initialized = true;
@@ -817,6 +1169,59 @@ void gqa_flash_decode_bf16(const bf16_t* q, const bf16_t* k_cache, const bf16_t*
     CUDA_CHECK(cudaGetLastError());
     gqa_flash_decode_combine_kernel<<<n_q_heads, 128, 0, stream>>>(
         d_split_m, d_split_l, d_split_acc, out, num_splits);
+    CUDA_CHECK(cudaGetLastError());
+}
+
+void kv_cache_append_batched_decode_bf16(const bf16_t* k_in, const bf16_t* v_in,
+                                         bf16_t* k_cache, bf16_t* v_cache,
+                                         const int32_t* d_past_len, int B, int max_seq_len,
+                                         int n_kv_heads, int head_dim, cudaStream_t stream) {
+    if (B <= 0) return;
+    if (B == 1) {
+        kv_cache_append_decode_bf16(k_in, v_in, k_cache, v_cache, d_past_len, max_seq_len, n_kv_heads, head_dim, stream);
+        return;
+    }
+    dim3 grid(n_kv_heads, B);
+    kv_cache_append_batched_decode_bf16_kernel<<<grid, head_dim, 0, stream>>>(
+        k_in, v_in, k_cache, v_cache, d_past_len, max_seq_len, n_kv_heads, head_dim);
+    CUDA_CHECK(cudaGetLastError());
+}
+
+void gqa_flash_decode_batched_bf16(const bf16_t* q, const bf16_t* k_cache, const bf16_t* v_cache,
+                                   bf16_t* out, const int32_t* d_past_len, int B, int max_seq_len,
+                                   int n_q_heads, int n_kv_heads, int head_dim, float scale,
+                                   float* d_split_m, float* d_split_l, float* d_split_acc, int num_splits,
+                                   cudaStream_t stream) {
+    if (B <= 0 || B > 5 || head_dim != 128 || n_q_heads != n_kv_heads * 16 || num_splits <= 0 || num_splits > 128) {
+        throw std::runtime_error("gqa_flash_decode_batched_bf16: invalid B, geometry, or num_splits");
+    }
+    if (B == 1) {
+        gqa_flash_decode_bf16(q, k_cache, v_cache, out, d_past_len, max_seq_len,
+                              n_q_heads, n_kv_heads, head_dim, scale,
+                              d_split_m, d_split_l, d_split_acc, num_splits, stream);
+        return;
+    }
+    if (!g_attn_carveout_initialized) {
+        cudaStreamCaptureStatus cap_st = cudaStreamCaptureStatusNone;
+        if (cudaStreamIsCapturing(stream, &cap_st) == cudaSuccess && cap_st == cudaStreamCaptureStatusNone) {
+            init_attention_kernels();
+        }
+    }
+    dim3 grid1(n_kv_heads, num_splits);
+    switch (B) {
+        case 2: gqa_flash_decode_batched_splitk_kernel<2><<<grid1, 2 * 32, 0, stream>>>(
+                    q, k_cache, v_cache, d_past_len, max_seq_len, n_q_heads, num_splits, scale, d_split_m, d_split_l, d_split_acc); break;
+        case 3: gqa_flash_decode_batched_splitk_kernel<3><<<grid1, 3 * 32, 0, stream>>>(
+                    q, k_cache, v_cache, d_past_len, max_seq_len, n_q_heads, num_splits, scale, d_split_m, d_split_l, d_split_acc); break;
+        case 4: gqa_flash_decode_batched_splitk_kernel<4><<<grid1, 4 * 32, 0, stream>>>(
+                    q, k_cache, v_cache, d_past_len, max_seq_len, n_q_heads, num_splits, scale, d_split_m, d_split_l, d_split_acc); break;
+        case 5: gqa_flash_decode_batched_splitk_kernel<5><<<grid1, 5 * 32, 0, stream>>>(
+                    q, k_cache, v_cache, d_past_len, max_seq_len, n_q_heads, num_splits, scale, d_split_m, d_split_l, d_split_acc); break;
+    }
+    CUDA_CHECK(cudaGetLastError());
+    dim3 grid2(n_q_heads, B);
+    gqa_flash_decode_combine_batched_kernel<<<grid2, 128, 0, stream>>>(
+        d_split_m, d_split_l, d_split_acc, out, n_q_heads, num_splits);
     CUDA_CHECK(cudaGetLastError());
 }
 

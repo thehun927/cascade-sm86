@@ -50,6 +50,10 @@ struct EngineOptions {
     float tinker_dynamic_tau = 0.0f;    // >0: on eslot>0, drop ranks 4/5 if w_rank / sum6 < tau
     bool disable_span_prefill = false;  // test-only override to force 1-chunk prefill for equivalence verification
     int force_span_tokens = 0;          // test-only cap on span tokens (0 = auto widest fitting up to 32768)
+
+    // Slice E: In-engine n-gram/prompt-lookup speculative decoding (default OFF -> 0 extra VRAM, 0 slots lost)
+    bool spec_ngram = false;
+    int spec_ngram_min = 0;             // 0 = auto (4 for ctx < 16384, 6 for ctx >= 16384); >0 = explicit min n
 };
 
 struct DecodeStats {
@@ -111,6 +115,39 @@ struct GenerateResult {
     double decode_s = 0.0;
     double prefill_tps = 0.0;
     double decode_tps = 0.0;
+    // Slice E speculative telemetry (0 when --spec-ngram is OFF)
+    uint64_t spec_rounds = 0;
+    uint64_t spec_triggered_rounds = 0;
+    uint64_t spec_draft_proposed = 0;
+    uint64_t spec_draft_accepted = 0;
+};
+
+// Slice E: Zero-VRAM host-side n-gram / prompt-lookup drafter (O(1) per-token linked-list 4-gram recency index).
+class NgramDrafter {
+public:
+    static constexpr int kBuckets = 1 << 19; // 524,288 buckets = 2 MiB host RAM (only allocated when spec_ngram ON)
+    static constexpr int kDraftK = 4;
+
+    void init(const std::vector<int32_t>& prompt_ids);
+    void push_token(int32_t tok);
+    // Returns 4 when an exact trailing match >= min_n is found (writing 4 draft tokens into out_draft), else 0.
+    int propose(int32_t out_draft[kDraftK], int min_n_override = 0) const;
+
+private:
+    static inline uint32_t hash4(int32_t a, int32_t b, int32_t c, int32_t d) {
+        uint64_t h = static_cast<uint64_t>(static_cast<uint32_t>(a)) * 0x9e3779b97f4a7c15ULL;
+        h ^= static_cast<uint64_t>(static_cast<uint32_t>(b)) * 0xbf58476d1ce4e5b9ULL;
+        h ^= static_cast<uint64_t>(static_cast<uint32_t>(c)) * 0x94d049bb133111ebULL;
+        h ^= static_cast<uint64_t>(static_cast<uint32_t>(d)) * 0x517cc1b727220a95ULL;
+        h ^= h >> 30;
+        h *= 0xbf58476d1ce4e5b9ULL;
+        h ^= h >> 27;
+        return static_cast<uint32_t>(h) & (kBuckets - 1);
+    }
+
+    std::vector<int32_t> head_;
+    std::vector<int32_t> prev_;
+    std::vector<int32_t> hist_;
 };
 
 // Deterministic rolling-hash detector for exact verbatim token-span repetition cycles.
@@ -171,6 +208,12 @@ public:
     // optionally copies FP32 logits if h_logits_out != nullptr).
     int32_t decode_step_greedy(int32_t token_id, std::vector<float>* h_logits_out = nullptr);
 
+    // Slice E: Read-only B=5 speculative verify pass + exact accepted-only state & LRFU commit.
+    // Requires opts_.spec_ngram == true (lazy spec scratch allocated).
+    // Does NOT mutate Mamba state, KV attn_seq_len, or ExpertCache until commit_verify_batch(commit_a) is called!
+    void decode_verify_batch_greedy(const int32_t* token_ids, int B, int32_t* pred_tokens_out);
+    void commit_verify_batch(int commit_a);
+
     // High-level single-sequence generation (prefill + decode loop).
     // Greedy (temperature <= 0) stays on the CUDA-graphed decode_step_greedy(..., nullptr) fast path.
     // Optional on_token(token_id, step_idx) runs per non-EOS generated token; returning false stops early ("stop").
@@ -218,7 +261,10 @@ public:
 private:
     void init_decode_graphs();
     void destroy_decode_graphs();
+    void init_spec_graphs();
+    void destroy_spec_graphs();
     void forward_moe_decode_streaming(int layer_idx, int eslot, const bf16_t* d_x_in, bf16_t* d_x_out);
+    void forward_moe_verify_readonly(int layer_idx, int eslot, int B, const bf16_t* d_x_in, bf16_t* d_x_out);
     bool forward_tokens_spanned(const int32_t* h_token_ids, int T,
                                 std::vector<float>& h_last_logits_out,
                                 double* out_mean_nll);
@@ -278,6 +324,39 @@ private:
     std::vector<cudaGraphExec_t> moe_shared_exec_;  // [23]
     cudaGraphExec_t tail_argmax_exec_ = nullptr;
     cudaGraphExec_t tail_logits_exec_ = nullptr;
+
+    // Slice E: Lazy B=5 speculative verify & ReplaySSM Mamba commit graphs (ONLY when opts_.spec_ngram == true!)
+    static constexpr int kSpecMaxB = 5;
+    static constexpr int kSpecAttnFlashSplits = 69; // Exact match to kAttnFlashSplits for 0-ULP T=1 FlashDecoding parity!
+    bool spec_scratch_allocated_ = false;
+    bool spec_graphs_ready_ = false;
+    std::vector<cudaGraphExec_t> spec_seg_pre_moe_exec_; // [23]
+    std::vector<cudaGraphExec_t> spec_moe_shared_exec_;  // [23]
+    cudaGraphExec_t spec_tail_argmax_exec_ = nullptr;
+    cudaGraphExec_t spec_mamba_commit_exec_[kSpecMaxB] = {};
+    int spec_verify_past_len_ = 0;
+    int spec_verify_B_ = 0;
+    int16_t spec_routed_keys_[kSpecMaxB][23 * 6] = {};
+
+    // Slice E lazy pinned host buffers (0 B when spec_ngram == false)
+    int32_t* h_spec_argmax_pinned_ = nullptr;     // [5]
+    int32_t* h_spec_topk_idx_pinned_ = nullptr;   // [30]
+    float* h_spec_topk_w_pinned_ = nullptr;       // [30]
+    float* h_spec_sorted_w_pinned_ = nullptr;     // [30]
+    uint16_t* h_spec_norm_x_pinned_ = nullptr;    // [5, 2688]
+    uint16_t* h_spec_cpu_exp_out_pinned_ = nullptr; // [30, 2688]
+
+    // Slice E lazy device buffers (~6.18 MiB total when spec_ngram == true; 0 B when false!)
+    bf16_t* d_spec_in_proj_ = nullptr;            // [23, 5, 10304] ReplaySSM input buffer (2.26 MiB)
+    float* d_spec_attn_split_m_ = nullptr;        // [5, 32, 46]
+    float* d_spec_attn_split_l_ = nullptr;        // [5, 32, 46]
+    float* d_spec_attn_split_acc_ = nullptr;      // [5, 32, 46, 128]
+    float* d_spec_sorted_w_ = nullptr;            // [5, 6]
+    bf16_t* d_spec_exp_mid_slots_ = nullptr;      // [30, 1856]
+    bf16_t* d_spec_exp_slot_out_ = nullptr;       // [30, 2688]
+    float* d_spec_argmax_vals_ = nullptr;         // [5, 128]
+    int32_t* d_spec_argmax_idx_ = nullptr;        // [5, 128]
+    int32_t* d_spec_argmax_out_ = nullptr;        // [5]
 
     // Fractional credit accumulator for exact cpu_miss_share ratio across layers/tokens
     float cpu_miss_credit_ = 0.0f;

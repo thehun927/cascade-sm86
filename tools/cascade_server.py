@@ -1,0 +1,1129 @@
+#!/usr/bin/env python3
+"""Minimal OpenAI-compatible HTTP server wrapping Cascade-Mabel's qualified sm_86 engine.
+
+Design invariants:
+  - Tokenization, BOS, and chat_template.jinja use the exact AutoTokenizer path
+    from tools/build_golden_prompts.py (no tokenizer/template reimplementation).
+  - Single persistent cascade_engine --serve-worker child process holds the
+    qualified .c3k container at fixed 256k context (f16 KV default, bg=1).
+  - Sequential single-slot execution backed by an unbounded FIFO queue:
+    concurrent requests queue cleanly and are never rejected.
+  - GET /health and GET /v1/models never block on active generation.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import queue
+import re
+import signal
+import subprocess
+import sys
+import threading
+import time
+import uuid
+from dataclasses import dataclass, field
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from typing import Any
+from urllib.parse import urlparse
+
+from transformers import AutoTokenizer
+
+ROOT = Path(__file__).resolve().parent.parent
+DEFAULT_ENGINE = ROOT / "build/cascade_engine"
+DEFAULT_MODEL = ROOT / "models/cascade3_iq4nl_qcore_mambaq8.c3k"
+DEFAULT_TOKENIZER = ROOT / "models/Nemotron-Labs-Cascade-3-30B-A3B"
+DEFAULT_EOS_IDS = [11, 2]
+
+TOOL_CALL_RE = re.compile(
+    r"<tool_call>\s*<function=([^>\s]+)\s*>(.*?)</function>\s*</tool_call>",
+    re.DOTALL,
+)
+PARAM_RE = re.compile(
+    r"<parameter=([^>\s]+)\s*>(.*?)</parameter>",
+    re.DOTALL,
+)
+
+
+def _strip_single_edge_newline(val: str) -> str:
+    if val.startswith("\r\n"):
+        val = val[2:]
+    elif val.startswith("\n"):
+        val = val[1:]
+    if val.endswith("\r\n"):
+        val = val[:-2]
+    elif val.endswith("\n"):
+        val = val[:-1]
+    return val
+
+
+def _build_tool_param_types(tools: list[dict[str, Any]] | None) -> dict[str, dict[str, str]]:
+    """Map tool_name -> {param_name -> json_schema_type} for typed argument coercion."""
+    out: dict[str, dict[str, str]] = {}
+    if not tools:
+        return out
+    for t in tools:
+        fn = t.get("function", t) if isinstance(t, dict) else None
+        if not isinstance(fn, dict):
+            continue
+        name = fn.get("name")
+        params = fn.get("parameters")
+        if not isinstance(name, str) or not isinstance(params, dict):
+            continue
+        props = params.get("properties")
+        if not isinstance(props, dict):
+            continue
+        pmap: dict[str, str] = {}
+        for pname, pspec in props.items():
+            if isinstance(pspec, dict) and isinstance(pspec.get("type"), str):
+                pmap[pname] = pspec["type"].lower()
+        out[name] = pmap
+    return out
+
+
+def _coerce_param_value(raw_val: str, schema_type: str | None) -> Any:
+    if schema_type == "integer":
+        try:
+            return int(raw_val.strip())
+        except ValueError:
+            return raw_val
+    if schema_type == "number":
+        s = raw_val.strip()
+        try:
+            f = float(s)
+            return int(s) if (s.lstrip("+-").isdigit()) else f
+        except ValueError:
+            return raw_val
+    if schema_type == "boolean":
+        s = raw_val.strip().lower()
+        if s == "true":
+            return True
+        if s == "false":
+            return False
+        return raw_val
+    if schema_type in ("object", "array"):
+        try:
+            return json.loads(raw_val.strip())
+        except json.JSONDecodeError:
+            return raw_val
+    return raw_val
+
+
+def parse_tool_calls(
+    text: str, tools: list[dict[str, Any]] | None
+) -> tuple[str | None, list[dict[str, Any]]]:
+    """Parse Cascade-3 XML <tool_call><function=...> blocks into OpenAI tool_calls."""
+    matches = list(TOOL_CALL_RE.finditer(text))
+    if not matches:
+        return text, []
+
+    type_map = _build_tool_param_types(tools)
+    tool_calls: list[dict[str, Any]] = []
+    for m in matches:
+        fn_name = m.group(1).strip()
+        body = m.group(2)
+        param_types = type_map.get(fn_name, {})
+        args: dict[str, Any] = {}
+        for pm in PARAM_RE.finditer(body):
+            pname = pm.group(1).strip()
+            pval = _strip_single_edge_newline(pm.group(2))
+            args[pname] = _coerce_param_value(pval, param_types.get(pname))
+        tool_calls.append(
+            {
+                "id": f"call_{uuid.uuid4().hex[:24]}",
+                "type": "function",
+                "function": {
+                    "name": fn_name,
+                    "arguments": json.dumps(args, ensure_ascii=False),
+                },
+            }
+        )
+
+    # Keep any natural-language text outside the tool_call blocks; OpenAI convention is null if empty.
+    cleaned = TOOL_CALL_RE.sub("", text).strip()
+    return (cleaned if cleaned else None), tool_calls
+
+
+def normalize_messages_for_template(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Normalize OpenAI chat messages for chat_template.jinja without changing standard messages.
+
+    - Joins OpenAI multi-part text arrays [{"type": "text", "text": "..."}] into a string.
+    - Parses JSON-string tool_calls[*].function.arguments into dicts (chat_template.jinja uses |items).
+    - Converts assistant content=None to "".
+    """
+    out: list[dict[str, Any]] = []
+    for msg in messages:
+        if not isinstance(msg, dict):
+            raise ValueError("Each message must be a JSON object")
+        m = dict(msg)
+        content = m.get("content")
+        if isinstance(content, list):
+            parts: list[str] = []
+            for part in content:
+                if isinstance(part, dict) and part.get("type") == "text":
+                    parts.append(str(part.get("text", "")))
+                elif isinstance(part, str):
+                    parts.append(part)
+            m["content"] = "".join(parts)
+        elif content is None and m.get("role") == "assistant":
+            m["content"] = ""
+
+        if m.get("role") == "assistant" and isinstance(m.get("tool_calls"), list):
+            norm_tcs = []
+            for tc in m["tool_calls"]:
+                if not isinstance(tc, dict):
+                    norm_tcs.append(tc)
+                    continue
+                tc_copy = dict(tc)
+                fn = tc_copy.get("function")
+                if isinstance(fn, dict):
+                    fn_copy = dict(fn)
+                    args = fn_copy.get("arguments")
+                    if isinstance(args, str):
+                        try:
+                            parsed = json.loads(args)
+                            if isinstance(parsed, dict):
+                                fn_copy["arguments"] = parsed
+                        except json.JSONDecodeError:
+                            pass
+                    tc_copy["function"] = fn_copy
+                elif isinstance(tc_copy.get("arguments"), str):
+                    try:
+                        parsed = json.loads(tc_copy["arguments"])
+                        if isinstance(parsed, dict):
+                            tc_copy["arguments"] = parsed
+                    except json.JSONDecodeError:
+                        pass
+                norm_tcs.append(tc_copy)
+            m["tool_calls"] = norm_tcs
+        out.append(m)
+    return out
+
+
+def apply_stop_strings(text: str, stop_seqs: list[str]) -> tuple[str, bool]:
+    if not stop_seqs:
+        return text, False
+    earliest = -1
+    for s in stop_seqs:
+        if not s:
+            continue
+        idx = text.find(s)
+        if idx != -1 and (earliest == -1 or idx < earliest):
+            earliest = idx
+    if earliest != -1:
+        return text[:earliest], True
+    return text, False
+
+
+def parse_stop_param(stop_val: Any) -> list[str]:
+    if stop_val is None:
+        return []
+    if isinstance(stop_val, str):
+        return [stop_val] if stop_val else []
+    if isinstance(stop_val, list):
+        return [str(s) for s in stop_val if isinstance(s, str) and s]
+    return []
+
+
+@dataclass
+class WorkItem:
+    req_id: str
+    payload: dict[str, Any]
+    stream: bool
+    tok_queue: queue.Queue[int | None] = field(default_factory=queue.Queue)
+    done_event: threading.Event = field(default_factory=threading.Event)
+    result: dict[str, Any] | None = None
+    error: str | None = None
+
+
+class EngineWorkerManager:
+    """Owns the single persistent cascade_engine --serve-worker child and FIFO request queue."""
+
+    def __init__(self, args: argparse.Namespace) -> None:
+        self.args = args
+        self._lock = threading.Lock()
+        self._queue: queue.Queue[WorkItem | None] = queue.Queue()
+        self._proc: subprocess.Popen[str] | None = None
+        self._dispatch_thread: threading.Thread | None = None
+        self._shutdown = False
+        self.ready = False
+        self.busy = False
+        self.queued_count = 0
+        self.requests_served = 0
+        self.ready_info: dict[str, Any] = {}
+        self.startup_error: str | None = None
+
+    def start(self) -> None:
+        env = os.environ.copy()
+        cuda_libs = "/opt/cuda/targets/x86_64-linux/lib:/opt/cuda/lib64"
+        env["LD_LIBRARY_PATH"] = f"{cuda_libs}:{env.get('LD_LIBRARY_PATH', '')}".rstrip(":")
+
+        cmd = [
+            str(self.args.engine),
+            "--serve-worker",
+            str(self.args.model),
+            "--ctx", str(self.args.ctx),
+            "--chunk", str(self.args.chunk),
+            "--max-bg-promos", str(self.args.max_bg_promos),
+            "--cpu-share", str(self.args.cpu_share),
+            "--cpu-threads", str(self.args.cpu_threads),
+        ]
+        if self.args.no_graphs:
+            cmd.append("--no-graphs")
+
+        print(f"[cascade-server] Starting engine worker: {' '.join(cmd)}", file=sys.stderr, flush=True)
+        self._proc = subprocess.Popen(
+            cmd,
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=None,  # inherit stderr so worker logs show live in tmux
+            text=True,
+            bufsize=1,
+            env=env,
+        )
+
+        assert self._proc.stdout is not None
+        ready_line = self._proc.stdout.readline()
+        if not ready_line:
+            rc = self._proc.wait()
+            self.startup_error = f"Engine worker exited during startup (rc={rc})"
+            raise RuntimeError(self.startup_error)
+        info = json.loads(ready_line)
+        if info.get("event") != "ready":
+            self.startup_error = f"Unexpected startup event from worker: {info}"
+            raise RuntimeError(self.startup_error)
+        with self._lock:
+            self.ready_info = info
+            self.ready = True
+
+        self._dispatch_thread = threading.Thread(target=self._dispatch_loop, name="engine-fifo", daemon=True)
+        self._dispatch_thread.start()
+
+    def status(self) -> dict[str, Any]:
+        with self._lock:
+            alive = self._proc is not None and self._proc.poll() is None
+            return {
+                "ready": self.ready and alive,
+                "busy": self.busy,
+                "queue_depth": self.queued_count,
+                "requests_served": self.requests_served,
+                "worker_alive": alive,
+                "info": dict(self.ready_info),
+            }
+
+    def submit(self, req_id: str, payload: dict[str, Any], stream: bool) -> WorkItem:
+        item = WorkItem(req_id=req_id, payload=payload, stream=stream)
+        with self._lock:
+            if self._shutdown or self._proc is None or self._proc.poll() is not None:
+                raise RuntimeError("Engine worker is not running")
+            self.queued_count += 1
+        self._queue.put(item)
+        return item
+
+    def _dispatch_loop(self) -> None:
+        assert self._proc is not None and self._proc.stdin is not None and self._proc.stdout is not None
+        while True:
+            item = self._queue.get()
+            if item is None:
+                return
+            with self._lock:
+                self.queued_count = max(0, self.queued_count - 1)
+                self.busy = True
+            try:
+                line = json.dumps(item.payload, separators=(",", ":")) + "\n"
+                self._proc.stdin.write(line)
+                self._proc.stdin.flush()
+
+                while True:
+                    resp_line = self._proc.stdout.readline()
+                    if not resp_line:
+                        item.error = "Engine worker terminated unexpectedly"
+                        break
+                    msg = json.loads(resp_line)
+                    ev = msg.get("event")
+                    if ev == "tok":
+                        item.tok_queue.put(int(msg["tok"]))
+                    elif ev == "done":
+                        item.result = msg
+                        break
+                    elif ev == "error":
+                        item.error = str(msg.get("message", "Unknown engine error"))
+                        break
+            except Exception as exc:
+                item.error = f"Worker IPC failure: {exc}"
+            finally:
+                item.tok_queue.put(None)
+                item.done_event.set()
+                with self._lock:
+                    self.busy = False
+                    self.requests_served += 1
+
+    def stop(self) -> None:
+        with self._lock:
+            self._shutdown = True
+            self.ready = False
+        self._queue.put(None)
+        if self._proc is not None and self._proc.poll() is None:
+            try:
+                if self._proc.stdin:
+                    self._proc.stdin.write('{"cmd":"shutdown"}\n')
+                    self._proc.stdin.flush()
+                    self._proc.stdin.close()
+                self._proc.wait(timeout=5.0)
+            except Exception:
+                self._proc.terminate()
+                try:
+                    self._proc.wait(timeout=5.0)
+                except Exception:
+                    self._proc.kill()
+
+
+class CascadeServerContext:
+    def __init__(self, args: argparse.Namespace) -> None:
+        self.args = args
+        self.model_id: str = args.model_id
+        self.created_ts: int = int(time.time())
+        t0 = time.monotonic()
+        print(f"[cascade-server] Loading AutoTokenizer from {args.tokenizer_dir} ...", file=sys.stderr, flush=True)
+        self.tokenizer = AutoTokenizer.from_pretrained(str(args.tokenizer_dir))
+        print(f"[cascade-server] Tokenizer loaded in {time.monotonic() - t0:.2f}s", file=sys.stderr, flush=True)
+        self.worker = EngineWorkerManager(args)
+        self.worker.start()
+
+    def encode_chat(
+        self,
+        messages: list[dict[str, Any]],
+        tools: list[dict[str, Any]] | None,
+        enable_thinking: bool,
+        extra_tpl_kwargs: dict[str, Any] | None = None,
+    ) -> list[int]:
+        """Exact same chat template + tokenization path as tools/build_golden_prompts.py."""
+        norm_msgs = normalize_messages_for_template(messages)
+        tpl_kwargs: dict[str, Any] = {}
+        if extra_tpl_kwargs:
+            for k, v in extra_tpl_kwargs.items():
+                if k not in ("tokenize", "add_generation_prompt", "tools"):
+                    tpl_kwargs[k] = v
+        tpl_kwargs["tokenize"] = False
+        tpl_kwargs["add_generation_prompt"] = True
+        tpl_kwargs["enable_thinking"] = enable_thinking
+        if tools:
+            tpl_kwargs["tools"] = tools
+        rendered = self.tokenizer.apply_chat_template(norm_msgs, **tpl_kwargs)
+        # Exact match to apply_chat_template(tokenize=True): do NOT prepend extra BOS
+        return list(self.tokenizer.encode(rendered, add_special_tokens=False))
+
+    def encode_raw(self, prompt: Any, add_special_tokens: bool = True) -> list[int]:
+        """Exact same raw tokenization path as tools/build_golden_prompts.py."""
+        if isinstance(prompt, list):
+            if not prompt:
+                return []
+            if all(isinstance(x, int) for x in prompt):
+                return [int(x) for x in prompt]
+            if len(prompt) == 1 and isinstance(prompt[0], str):
+                prompt = prompt[0]
+            else:
+                raise ValueError("Batch prompts are not supported; pass a single string or token ID list")
+        if not isinstance(prompt, str):
+            raise ValueError("prompt must be a string or list of integer token IDs")
+        return list(self.tokenizer.encode(prompt, add_special_tokens=add_special_tokens))
+
+    def decode_tokens(self, token_ids: list[int]) -> str:
+        # Strip EOS tokens (11=<|im_end|>, 2=</s>) while preserving <think>/<tool_call> (special=False).
+        trimmed = [t for t in token_ids if t not in DEFAULT_EOS_IDS]
+        return self.tokenizer.decode(trimmed, skip_special_tokens=True)
+
+
+class CascadeHTTPServer(ThreadingHTTPServer):
+    allow_reuse_address = True
+    daemon_threads = True
+    request_queue_size = 128
+
+    def __init__(self, server_address: tuple[str, int], ctx: CascadeServerContext) -> None:
+        self.ctx = ctx
+        super().__init__(server_address, CascadeRequestHandler)
+
+
+class CascadeRequestHandler(BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+
+    def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
+        print(
+            f"[cascade-http] {self.address_string()} {format % args}",
+            file=sys.stderr,
+            flush=True,
+        )
+
+    def _send_json(self, status_code: int, payload: dict[str, Any]) -> None:
+        raw = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+        self.send_response(status_code)
+        self.send_header("Content-Type", "application/json; charset=utf-8")
+        self.send_header("Content-Length", str(len(raw)))
+        self.send_header("Access-Control-Allow-Origin", "*")
+        self.send_header("Connection", "close")
+        self.end_headers()
+        self.wfile.write(raw)
+
+    def _send_error_json(self, status_code: int, message: str, err_type: str = "invalid_request_error") -> None:
+        self._send_json(
+            status_code,
+            {"error": {"message": message, "type": err_type, "code": status_code}},
+        )
+
+    def _read_json_body(self) -> dict[str, Any]:
+        te = (self.headers.get("Transfer-Encoding") or "").lower()
+        if "chunked" in te:
+            chunks: list[bytes] = []
+            while True:
+                size_line = self.rfile.readline().strip()
+                if not size_line:
+                    break
+                chunk_len = int(size_line.split(b";", 1)[0], 16)
+                if chunk_len == 0:
+                    self.rfile.readline()
+                    break
+                chunks.append(self.rfile.read(chunk_len))
+                self.rfile.readline()
+            raw = b"".join(chunks)
+        else:
+            cl = int(self.headers.get("Content-Length") or "0")
+            raw = self.rfile.read(cl) if cl > 0 else b""
+        if not raw:
+            raise ValueError("Empty request body")
+        obj = json.loads(raw.decode("utf-8"))
+        if not isinstance(obj, dict):
+            raise ValueError("Request body must be a JSON object")
+        return obj
+
+    def do_OPTIONS(self) -> None:  # noqa: N802
+        self.send_response(204)
+        self.send_header("Access-Control-Allow-Origin", "*")
+        self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
+        self.send_header("Access-Control-Allow-Headers", "Content-Type, Authorization")
+        self.send_header("Content-Length", "0")
+        self.send_header("Connection", "close")
+        self.end_headers()
+
+    def do_GET(self) -> None:  # noqa: N802
+        path = urlparse(self.path).path.rstrip("/") or "/"
+        ctx: CascadeServerContext = self.server.ctx  # type: ignore[attr-defined]
+
+        if path == "/health":
+            st = ctx.worker.status()
+            code = 200 if st["ready"] else 503
+            self._send_json(
+                code,
+                {
+                    "status": "ok" if st["ready"] else "unavailable",
+                    "model": ctx.model_id,
+                    "ctx": st["info"].get("ctx", ctx.args.ctx),
+                    "cache_slots": st["info"].get("cache_slots"),
+                    "max_bg_promos": st["info"].get("max_bg_promos", ctx.args.max_bg_promos),
+                    "busy": st["busy"],
+                    "queue_depth": st["queue_depth"],
+                    "requests_served": st["requests_served"],
+                },
+            )
+            return
+
+        if path == "/v1/models":
+            self._send_json(
+                200,
+                {
+                    "object": "list",
+                    "data": [
+                        {
+                            "id": ctx.model_id,
+                            "object": "model",
+                            "created": ctx.created_ts,
+                            "owned_by": "cascade-sm86",
+                            "max_model_len": ctx.args.ctx,
+                        }
+                    ],
+                },
+            )
+            return
+
+        if path == f"/v1/models/{ctx.model_id}":
+            self._send_json(
+                200,
+                {
+                    "id": ctx.model_id,
+                    "object": "model",
+                    "created": ctx.created_ts,
+                    "owned_by": "cascade-sm86",
+                    "max_model_len": ctx.args.ctx,
+                },
+            )
+            return
+
+        self._send_error_json(404, f"Unknown endpoint: {path}", "not_found_error")
+
+    def do_POST(self) -> None:  # noqa: N802
+        path = urlparse(self.path).path.rstrip("/")
+        if path == "/v1/chat/completions":
+            self._handle_chat_completions()
+        elif path == "/v1/completions":
+            self._handle_completions()
+        else:
+            self._send_error_json(404, f"Unknown endpoint: {path}", "not_found_error")
+
+    def _extract_gen_params(self, body: dict[str, Any], prompt_len: int) -> dict[str, Any]:
+        ctx: CascadeServerContext = self.server.ctx  # type: ignore[attr-defined]
+        max_ctx = ctx.args.ctx
+        if prompt_len <= 0:
+            raise ValueError("Encoded prompt is empty")
+        if prompt_len >= max_ctx:
+            raise ValueError(f"Prompt length ({prompt_len}) >= context limit ({max_ctx})")
+
+        raw_max = body.get("max_completion_tokens")
+        if raw_max is None:
+            raw_max = body.get("max_tokens")
+        if raw_max is None:
+            max_tokens = min(ctx.args.default_max_tokens, max_ctx - prompt_len)
+        else:
+            max_tokens = int(raw_max)
+            if max_tokens < 1:
+                raise ValueError("max_tokens must be >= 1")
+            max_tokens = min(max_tokens, max_ctx - prompt_len)
+
+        # Greedy when temperature is 0 or absent (owner directive)
+        temp_val = body.get("temperature")
+        temperature = 0.0 if temp_val is None else float(temp_val)
+        if temperature < 0.0:
+            raise ValueError("temperature must be >= 0")
+
+        top_p_val = body.get("top_p")
+        top_p = 1.0 if top_p_val is None else float(top_p_val)
+        if top_p <= 0.0 or top_p > 1.0:
+            raise ValueError("top_p must be in (0, 1]")
+
+        has_seed = body.get("seed") is not None
+        seed = int(body["seed"]) if has_seed else 0
+
+        return {
+            "max_tokens": max_tokens,
+            "temperature": temperature,
+            "top_p": top_p,
+            "has_seed": has_seed,
+            "seed": seed,
+            "eos_ids": DEFAULT_EOS_IDS,
+            "clear_expert_cache": True,
+        }
+
+    def _handle_chat_completions(self) -> None:
+        ctx: CascadeServerContext = self.server.ctx  # type: ignore[attr-defined]
+        try:
+            body = self._read_json_body()
+            messages = body.get("messages")
+            if not isinstance(messages, list) or not messages:
+                raise ValueError("messages must be a non-empty list")
+
+            ct_kwargs = body.get("chat_template_kwargs")
+            if ct_kwargs is not None and not isinstance(ct_kwargs, dict):
+                raise ValueError("chat_template_kwargs must be an object")
+            if isinstance(ct_kwargs, dict) and "enable_thinking" in ct_kwargs:
+                enable_thinking = bool(ct_kwargs["enable_thinking"])
+            elif "enable_thinking" in body:
+                enable_thinking = bool(body["enable_thinking"])
+            else:
+                enable_thinking = True  # chat_template.jinja default
+
+            tools = body.get("tools")
+            tool_choice = body.get("tool_choice")
+            if tool_choice == "none":
+                tools = None
+            if tools is not None and not isinstance(tools, list):
+                raise ValueError("tools must be a list")
+
+            input_ids = ctx.encode_chat(messages, tools, enable_thinking, ct_kwargs)
+            gparams = self._extract_gen_params(body, len(input_ids))
+            stop_seqs = parse_stop_param(body.get("stop"))
+            stream = bool(body.get("stream", False))
+            return_token_ids = bool(body.get("return_token_ids", False))
+            stream_options = body.get("stream_options") if isinstance(body.get("stream_options"), dict) else {}
+            include_usage = bool(stream_options.get("include_usage", False))
+        except (ValueError, KeyError, json.JSONDecodeError) as exc:
+            self._send_error_json(400, str(exc))
+            return
+        except Exception as exc:
+            self._send_error_json(500, f"Template/tokenization error: {exc}", "server_error")
+            return
+
+        req_id = f"chatcmpl-{uuid.uuid4().hex[:24]}"
+        created = int(time.time())
+        worker_req = {
+            "cmd": "generate",
+            "id": req_id,
+            "input_ids": input_ids,
+            "stream": stream,
+            **gparams,
+        }
+
+        try:
+            item = ctx.worker.submit(req_id, worker_req, stream=stream)
+        except Exception as exc:
+            self._send_error_json(503, str(exc), "server_error")
+            return
+
+        if stream:
+            self._stream_chat_response(
+                item, req_id, created, len(input_ids), tools, enable_thinking, stop_seqs, include_usage
+            )
+            return
+
+        item.done_event.wait()
+        if item.error or item.result is None:
+            self._send_error_json(500, item.error or "Generation failed", "server_error")
+            return
+
+        res = item.result
+        gen_ids: list[int] = [int(t) for t in res["generated_ids"]]
+        raw_text = ctx.decode_tokens(gen_ids)
+        raw_text, stop_hit = apply_stop_strings(raw_text, stop_seqs)
+
+        reasoning_content: str | None = None
+        if enable_thinking:
+            if "</think>" in raw_text:
+                r_part, after_think = raw_text.split("</think>", 1)
+                reasoning_content = r_part.strip()
+                after_think = after_think.lstrip("\n")
+            else:
+                reasoning_content = raw_text
+                after_think = ""
+        else:
+            if raw_text.startswith("<think>") and "</think>" in raw_text:
+                r_part, after_think = raw_text[len("<think>"):].split("</think>", 1)
+                reasoning_content = r_part.strip()
+                after_think = after_think.lstrip("\n")
+            else:
+                after_think = raw_text
+
+        content, tool_calls = parse_tool_calls(after_think, tools)
+        w_stop = res.get("stop_reason", "length")
+        if tool_calls:
+            finish_reason = "tool_calls"
+        elif stop_hit or w_stop in ("eos", "stop"):
+            finish_reason = "stop"
+        else:
+            finish_reason = "length"
+
+        message: dict[str, Any] = {"role": "assistant", "content": content}
+        if reasoning_content is not None:
+            message["reasoning_content"] = reasoning_content
+        if tool_calls:
+            message["tool_calls"] = tool_calls
+
+        choice: dict[str, Any] = {
+            "index": 0,
+            "message": message,
+            "finish_reason": finish_reason,
+        }
+        if return_token_ids:
+            choice["token_ids"] = gen_ids
+
+        resp: dict[str, Any] = {
+            "id": req_id,
+            "object": "chat.completion",
+            "created": created,
+            "model": ctx.model_id,
+            "choices": [choice],
+            "usage": {
+                "prompt_tokens": int(res["prompt_tokens"]),
+                "completion_tokens": int(res["completion_tokens"]),
+                "total_tokens": int(res["prompt_tokens"]) + int(res["completion_tokens"]),
+            },
+            "timings": {
+                "prefill_s": res["prefill_s"],
+                "seed_s": res["seed_s"],
+                "decode_s": res["decode_s"],
+                "prefill_tok_per_s": res["prefill_tps"],
+                "decode_tok_per_s": res["decode_tps"],
+            },
+        }
+        if return_token_ids:
+            resp["prompt_token_ids"] = input_ids
+        self._send_json(200, resp)
+
+    def _write_sse(self, obj: dict[str, Any] | str) -> bool:
+        try:
+            payload = obj if isinstance(obj, str) else json.dumps(obj, ensure_ascii=False)
+            self.wfile.write(f"data: {payload}\n\n".encode("utf-8"))
+            self.wfile.flush()
+            return True
+        except (BrokenPipeError, ConnectionResetError, OSError):
+            return False
+
+    def _stream_chat_response(
+        self,
+        item: WorkItem,
+        req_id: str,
+        created: int,
+        prompt_tokens: int,
+        tools: list[dict[str, Any]] | None,
+        enable_thinking: bool,
+        stop_seqs: list[str],
+        include_usage: bool,
+    ) -> None:
+        ctx: CascadeServerContext = self.server.ctx  # type: ignore[attr-defined]
+        self.send_response(200)
+        self.send_header("Content-Type", "text/event-stream; charset=utf-8")
+        self.send_header("Cache-Control", "no-cache")
+        self.send_header("Access-Control-Allow-Origin", "*")
+        self.send_header("Connection", "close")
+        self.end_headers()
+
+        def make_chunk(delta: dict[str, Any], finish_reason: str | None = None, usage: dict[str, Any] | None = None) -> dict[str, Any]:
+            c: dict[str, Any] = {
+                "id": req_id,
+                "object": "chat.completion.chunk",
+                "created": created,
+                "model": ctx.model_id,
+                "choices": [{"index": 0, "delta": delta, "finish_reason": finish_reason}],
+            }
+            if usage is not None:
+                c["usage"] = usage
+            return c
+
+        if not self._write_sse(make_chunk({"role": "assistant", "content": ""})):
+            return
+
+        so_far: list[int] = []
+        emitted_len = 0
+        in_think = enable_thinking
+        in_tool = False
+        tool_buf = ""
+        stop_triggered = False
+        max_stop_len = max((len(s) for s in stop_seqs), default=0)
+
+        while True:
+            tok = item.tok_queue.get()
+            if tok is None:
+                break
+            so_far.append(tok)
+            if stop_triggered:
+                continue
+            decoded = ctx.tokenizer.decode(so_far, skip_special_tokens=True)
+            if decoded.endswith("\ufffd"):
+                continue
+
+            if stop_seqs:
+                cut_text, hit = apply_stop_strings(decoded, stop_seqs)
+                if hit:
+                    stop_triggered = True
+                    decoded = cut_text
+                    safe_end = len(decoded)
+                else:
+                    safe_end = max(emitted_len, len(decoded) - max_stop_len)
+            else:
+                safe_end = len(decoded)
+
+            delta_text = decoded[emitted_len:safe_end]
+            if not delta_text:
+                continue
+            emitted_len = safe_end
+
+            if in_think:
+                if "</think>" in delta_text:
+                    r_part, rest = delta_text.split("</think>", 1)
+                    if r_part:
+                        self._write_sse(make_chunk({"reasoning_content": r_part}))
+                    in_think = False
+                    delta_text = rest.lstrip("\n")
+                    if not delta_text:
+                        continue
+                else:
+                    self._write_sse(make_chunk({"reasoning_content": delta_text}))
+                    continue
+
+            if not in_tool and "<tool_call>" in delta_text:
+                before, after = delta_text.split("<tool_call>", 1)
+                if before:
+                    self._write_sse(make_chunk({"content": before}))
+                in_tool = True
+                tool_buf = "<tool_call>" + after
+            elif in_tool:
+                tool_buf += delta_text
+            else:
+                self._write_sse(make_chunk({"content": delta_text}))
+
+        item.done_event.wait()
+        # Flush any trailing buffered characters (from stop-string lookahead or incomplete UTF-8)
+        if not stop_triggered and so_far:
+            decoded = ctx.tokenizer.decode(so_far, skip_special_tokens=True)
+            decoded, hit = apply_stop_strings(decoded, stop_seqs)
+            if hit:
+                stop_triggered = True
+            tail = decoded[emitted_len:]
+            if tail:
+                if in_think:
+                    if "</think>" in tail:
+                        r_part, rest = tail.split("</think>", 1)
+                        if r_part:
+                            self._write_sse(make_chunk({"reasoning_content": r_part}))
+                        in_think = False
+                        tail = rest.lstrip("\n")
+                    else:
+                        self._write_sse(make_chunk({"reasoning_content": tail}))
+                        tail = ""
+                if tail:
+                    if in_tool:
+                        tool_buf += tail
+                    elif "<tool_call>" in tail:
+                        before, after = tail.split("<tool_call>", 1)
+                        if before:
+                            self._write_sse(make_chunk({"content": before}))
+                        in_tool = True
+                        tool_buf = "<tool_call>" + after
+                    else:
+                        self._write_sse(make_chunk({"content": tail}))
+
+        tool_calls: list[dict[str, Any]] = []
+        if in_tool and tool_buf:
+            leftover, tool_calls = parse_tool_calls(tool_buf, tools)
+            if leftover:
+                self._write_sse(make_chunk({"content": leftover}))
+            if tool_calls:
+                delta_tcs = [
+                    {
+                        "index": idx,
+                        "id": tc["id"],
+                        "type": tc["type"],
+                        "function": tc["function"],
+                    }
+                    for idx, tc in enumerate(tool_calls)
+                ]
+                self._write_sse(make_chunk({"tool_calls": delta_tcs}))
+
+        res = item.result or {}
+        w_stop = res.get("stop_reason", "length")
+        if tool_calls:
+            finish_reason = "tool_calls"
+        elif stop_triggered or w_stop in ("eos", "stop"):
+            finish_reason = "stop"
+        else:
+            finish_reason = "length"
+
+        self._write_sse(make_chunk({}, finish_reason=finish_reason))
+        if include_usage and res:
+            u = {
+                "prompt_tokens": int(res.get("prompt_tokens", prompt_tokens)),
+                "completion_tokens": int(res.get("completion_tokens", len(so_far))),
+                "total_tokens": int(res.get("prompt_tokens", prompt_tokens))
+                + int(res.get("completion_tokens", len(so_far))),
+            }
+            self._write_sse(
+                {
+                    "id": req_id,
+                    "object": "chat.completion.chunk",
+                    "created": created,
+                    "model": ctx.model_id,
+                    "choices": [],
+                    "usage": u,
+                }
+            )
+        self._write_sse("[DONE]")
+
+    def _handle_completions(self) -> None:
+        ctx: CascadeServerContext = self.server.ctx  # type: ignore[attr-defined]
+        try:
+            body = self._read_json_body()
+            if "prompt" not in body:
+                raise ValueError("prompt is required")
+            add_special = bool(body.get("add_special_tokens", True))
+            input_ids = ctx.encode_raw(body["prompt"], add_special_tokens=add_special)
+            gparams = self._extract_gen_params(body, len(input_ids))
+            stop_seqs = parse_stop_param(body.get("stop"))
+            stream = bool(body.get("stream", False))
+            echo = bool(body.get("echo", False))
+            return_token_ids = bool(body.get("return_token_ids", False))
+        except (ValueError, KeyError, json.JSONDecodeError) as exc:
+            self._send_error_json(400, str(exc))
+            return
+        except Exception as exc:
+            self._send_error_json(500, f"Tokenization error: {exc}", "server_error")
+            return
+
+        req_id = f"cmpl-{uuid.uuid4().hex[:24]}"
+        created = int(time.time())
+        worker_req = {
+            "cmd": "generate",
+            "id": req_id,
+            "input_ids": input_ids,
+            "stream": stream,
+            **gparams,
+        }
+
+        try:
+            item = ctx.worker.submit(req_id, worker_req, stream=stream)
+        except Exception as exc:
+            self._send_error_json(503, str(exc), "server_error")
+            return
+
+        if stream:
+            self._stream_completion_response(item, req_id, created, stop_seqs)
+            return
+
+        item.done_event.wait()
+        if item.error or item.result is None:
+            self._send_error_json(500, item.error or "Generation failed", "server_error")
+            return
+
+        res = item.result
+        gen_ids: list[int] = [int(t) for t in res["generated_ids"]]
+        text = ctx.decode_tokens(gen_ids)
+        text, stop_hit = apply_stop_strings(text, stop_seqs)
+        if echo and isinstance(body["prompt"], str):
+            text = body["prompt"] + text
+
+        w_stop = res.get("stop_reason", "length")
+        finish_reason = "stop" if (stop_hit or w_stop in ("eos", "stop")) else "length"
+
+        choice: dict[str, Any] = {
+            "index": 0,
+            "text": text,
+            "finish_reason": finish_reason,
+        }
+        if return_token_ids:
+            choice["token_ids"] = gen_ids
+
+        resp: dict[str, Any] = {
+            "id": req_id,
+            "object": "text_completion",
+            "created": created,
+            "model": ctx.model_id,
+            "choices": [choice],
+            "usage": {
+                "prompt_tokens": int(res["prompt_tokens"]),
+                "completion_tokens": int(res["completion_tokens"]),
+                "total_tokens": int(res["prompt_tokens"]) + int(res["completion_tokens"]),
+            },
+            "timings": {
+                "prefill_s": res["prefill_s"],
+                "seed_s": res["seed_s"],
+                "decode_s": res["decode_s"],
+                "prefill_tok_per_s": res["prefill_tps"],
+                "decode_tok_per_s": res["decode_tps"],
+            },
+        }
+        if return_token_ids:
+            resp["prompt_token_ids"] = input_ids
+        self._send_json(200, resp)
+
+    def _stream_completion_response(
+        self, item: WorkItem, req_id: str, created: int, stop_seqs: list[str]
+    ) -> None:
+        ctx: CascadeServerContext = self.server.ctx  # type: ignore[attr-defined]
+        self.send_response(200)
+        self.send_header("Content-Type", "text/event-stream; charset=utf-8")
+        self.send_header("Cache-Control", "no-cache")
+        self.send_header("Access-Control-Allow-Origin", "*")
+        self.send_header("Connection", "close")
+        self.end_headers()
+
+        def make_chunk(text: str, finish_reason: str | None = None) -> dict[str, Any]:
+            return {
+                "id": req_id,
+                "object": "text_completion",
+                "created": created,
+                "model": ctx.model_id,
+                "choices": [{"index": 0, "text": text, "finish_reason": finish_reason}],
+            }
+
+        so_far: list[int] = []
+        emitted_len = 0
+        stop_triggered = False
+        max_stop_len = max((len(s) for s in stop_seqs), default=0)
+
+        while True:
+            tok = item.tok_queue.get()
+            if tok is None:
+                break
+            so_far.append(tok)
+            if stop_triggered:
+                continue
+            decoded = ctx.tokenizer.decode(so_far, skip_special_tokens=True)
+            if decoded.endswith("\ufffd"):
+                continue
+            if stop_seqs:
+                cut, hit = apply_stop_strings(decoded, stop_seqs)
+                if hit:
+                    stop_triggered = True
+                    decoded = cut
+                    safe_end = len(decoded)
+                else:
+                    safe_end = max(emitted_len, len(decoded) - max_stop_len)
+            else:
+                safe_end = len(decoded)
+            delta = decoded[emitted_len:safe_end]
+            if delta:
+                emitted_len = safe_end
+                self._write_sse(make_chunk(delta))
+
+        item.done_event.wait()
+        if not stop_triggered and so_far:
+            decoded = ctx.tokenizer.decode(so_far, skip_special_tokens=True)
+            decoded, hit = apply_stop_strings(decoded, stop_seqs)
+            if hit:
+                stop_triggered = True
+            tail = decoded[emitted_len:]
+            if tail:
+                self._write_sse(make_chunk(tail))
+
+        res = item.result or {}
+        w_stop = res.get("stop_reason", "length")
+        finish_reason = "stop" if (stop_triggered or w_stop in ("eos", "stop")) else "length"
+        self._write_sse(make_chunk("", finish_reason=finish_reason))
+        self._write_sse("[DONE]")
+
+
+def parse_args() -> argparse.Namespace:
+    p = argparse.ArgumentParser(description="Cascade-Mabel minimal OpenAI-compatible server")
+    p.add_argument("--engine", default=str(DEFAULT_ENGINE), help="Path to cascade_engine binary")
+    p.add_argument("--model", default=str(DEFAULT_MODEL), help="Path to .c3k model container")
+    p.add_argument("--tokenizer-dir", default=str(DEFAULT_TOKENIZER), help="HF tokenizer directory")
+    p.add_argument("--model-id", default="cascade-3", help="Model ID advertised by /v1/models")
+    p.add_argument("--host", default="127.0.0.1", help="Bind host")
+    p.add_argument("--port", type=int, default=8091, help="Bind port")
+    p.add_argument("--ctx", type=int, default=262144, help="Fixed context length (default 262144 = 256k)")
+    p.add_argument("--chunk", type=int, default=512, help="Prefill max chunk tokens (default 512 at 256k)")
+    p.add_argument("--max-bg-promos", type=int, default=1, help="Background expert promotions per token (default 1)")
+    p.add_argument("--cpu-share", type=float, default=1.0, help="CPU miss worker share (default 1.0)")
+    p.add_argument("--cpu-threads", type=int, default=8, help="CPU miss worker threads (default 8)")
+    p.add_argument("--default-max-tokens", type=int, default=4096, help="Default max_tokens if omitted")
+    p.add_argument("--no-graphs", action="store_true", help="Disable CUDA decode graphs")
+    return p.parse_args()
+
+
+def main() -> int:
+    args = parse_args()
+    ctx = CascadeServerContext(args)
+    httpd = CascadeHTTPServer((args.host, args.port), ctx)
+
+    def _shutdown_handler(signum: int, _frame: Any) -> None:
+        print(f"[cascade-server] Signal {signum} received; shutting down...", file=sys.stderr, flush=True)
+        threading.Thread(target=httpd.shutdown, daemon=True).start()
+
+    signal.signal(signal.SIGINT, _shutdown_handler)
+    signal.signal(signal.SIGTERM, _shutdown_handler)
+
+    print(
+        f"[cascade-server] Listening on http://{args.host}:{args.port} "
+        f"(model={args.model_id}, ctx={args.ctx}, bg={args.max_bg_promos})",
+        file=sys.stderr,
+        flush=True,
+    )
+    try:
+        httpd.serve_forever()
+    finally:
+        httpd.server_close()
+        ctx.worker.stop()
+        print("[cascade-server] Clean shutdown complete.", file=sys.stderr, flush=True)
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

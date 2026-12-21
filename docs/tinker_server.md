@@ -106,7 +106,7 @@ Verified against the live tmux session `cascade-serve` on `http://127.0.0.1:8091
 ```bash
 tmux kill-session -t cascade-serve 2>/dev/null || true
 tmux new-session -d -s cascade-serve \
-  "cd /home/user/Projects/cascade-sm86 && \
+  "cd <repo-root> && \
    LD_LIBRARY_PATH=/opt/cuda/targets/x86_64-linux/lib:/opt/cuda/lib64 \
    ./build/cascade_engine --serve models/cascade3_iq4nl_qcore_mambaq8.c3k \
      --ctx 262144 --chunk 512 --host 127.0.0.1 --port 8091 \
@@ -184,7 +184,7 @@ Added six production guardrails after live DSH stress runs surfaced two operatio
 bash tools/build_phase2.sh Release
 tmux kill-session -t cascade-serve 2>/dev/null || true
 tmux new-session -d -s cascade-serve \
-  "cd /home/user/Projects/cascade-sm86 && \
+  "cd <repo-root> && \
    LD_LIBRARY_PATH=/opt/cuda/targets/x86_64-linux/lib:/opt/cuda/lib64 \
    ./build/cascade_engine --serve models/cascade3_iq4nl_qcore_mambaq8.c3k \
      --ctx 262144 --chunk 512 --host 127.0.0.1 --port 8091 \

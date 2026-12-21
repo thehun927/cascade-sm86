@@ -1,7 +1,7 @@
 # Phase 0 Execution Status
 
 **Model:** `nvidia/Nemotron-Labs-Cascade-3-30B-A3B` (HF commit `69f8b672dd1512d2c3025183798d2276ef400c52`)
-**Target directory:** `/home/user/Projects/cascade-sm86/models/Nemotron-Labs-Cascade-3-30B-A3B`
+**Target directory:** `<repo-root>/models/Nemotron-Labs-Cascade-3-30B-A3B`
 
 ## Progress Log
 

@@ -29,7 +29,7 @@ WORK_ROOT = Path(os.environ.get("SLUICE_WORK_DIR", Path(__file__).resolve().pare
 BENCH_PROMPTS_DIR = Path(os.environ.get("SLUICE_BENCH_PROMPTS_DIR", WORK_ROOT / "phase3_bench_prompts"))
 
 
-ROOT = Path("/home/user/Projects/cascade-sm86")
+ROOT = Path(__file__).resolve().parents[2]
 ENGINE_BIN = ROOT / "build/cascade_engine"
 C3K_PATH = ROOT / "models/cascade3_iq4nl_qcore_mambaq8.c3k"
 BASELINE_DIR = ROOT / "tests/bf16_baseline"

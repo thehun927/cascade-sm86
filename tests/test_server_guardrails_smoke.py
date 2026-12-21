@@ -25,7 +25,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
-ROOT = Path("/home/user/Projects/cascade-sm86")
+ROOT = Path(__file__).resolve().parents[1]
 DEFAULT_ENGINE = ROOT / "build_tinker/cascade_engine"
 MODEL = ROOT / "models/cascade3_iq4nl_qcore_mambaq8.c3k"
 DEFAULT_OUT = ROOT / "bench/tinker/server_guardrails_smoke.json"

@@ -35,7 +35,7 @@ from typing import Any
 WORK_ROOT = Path(os.environ.get("SLUICE_WORK_DIR", Path(__file__).resolve().parents[1] / "work"))
 
 
-ROOT = Path("/home/user/Projects/cascade-sm86")
+ROOT = Path(__file__).resolve().parents[1]
 ENGINE = ROOT / "build/cascade_engine"
 MODEL = ROOT / "models/cascade3_iq4nl_qcore_mambaq8.c3k"
 GOLDEN_PATH = ROOT / "tests/golden_prompts.json"

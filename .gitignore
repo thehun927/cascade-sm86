@@ -8,3 +8,8 @@ __pycache__/
 tools/llama.cpp/
 build_tinker/
 work/
+
+# Internal working notes - never publish (moved out of the tree
+# 2026-12-21; this guard stops a stray copy from ever being staged)
+docs/PUBLIC_AUDIT.md
+docs/handoffs/phase1-to-phase2.md

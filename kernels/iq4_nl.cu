@@ -215,7 +215,7 @@ __global__ void gemv_iq4_nl_multi_2row_bf16_kernel(MultiIq4ExpertBatch batch, in
     }
 }
 
-// Coalesced dequantizer IQ4_NL_SOA32 -> FP32 [N, K] for prefill GEMM (M > 1)
+// Coalesced dequantizer IQ4_NL_SOA32 -> FP32 [N, K] for legacy/unit-test compatibility
 __global__ void dequant_iq4_nl_to_f32_kernel(const uint8_t* __restrict__ qs,
                                              const uint16_t* __restrict__ scales_u16,
                                              float* __restrict__ out,
@@ -236,6 +236,59 @@ __global__ void dequant_iq4_nl_to_f32_kernel(const uint8_t* __restrict__ qs,
     float* dst = out + blk * 32;
     dst[j] = d * s_lut[q & 0x0Fu];
     dst[j + 16] = d * s_lut[q >> 4];
+}
+
+// Coalesced vectorized dequantizer IQ4_NL_SOA32 -> BF16 [N, K] for Tensor-Core prefill GEMM (M > 1).
+// 4 threads per 32-element block (each thread decodes 4 bytes = 8 nibbles -> 2 x uint2 coalesced BF16 stores).
+// When STREAMING_LDCS=true, uses __ldcs (evict-first) on cold expert weights to avoid polluting L2 cache.
+template <bool STREAMING_LDCS>
+__global__ void dequant_iq4_nl_to_bf16_kernel(const uint8_t* __restrict__ qs,
+                                              const uint16_t* __restrict__ scales_u16,
+                                              bf16_t* __restrict__ out,
+                                              int64_t total_blocks) {
+    const int64_t tid = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    const int64_t blk = tid >> 2;
+    if (blk >= total_blocks) return;
+    const int lane4 = static_cast<int>(tid & 3); // 0..3 -> bytes 4*lane4 .. 4*lane4+3
+
+    const uint32_t* qs_u32 = reinterpret_cast<const uint32_t*>(qs);
+    uint32_t w;
+    uint16_t sc_bits;
+    if constexpr (STREAMING_LDCS) {
+        w = __ldcs(qs_u32 + blk * 4 + lane4);
+        sc_bits = __ldcs(scales_u16 + blk);
+    } else {
+        w = __ldg(qs_u32 + blk * 4 + lane4);
+        sc_bits = __ldg(scales_u16 + blk);
+    }
+    const float d = __half2float(__ushort_as_half(sc_bits));
+
+    const uint32_t p0 = decode_iq4nl_4nib_u8(w & 0xFFFFu);
+    const uint32_t p1 = decode_iq4nl_4nib_u8(w >> 16);
+
+    const float lo0 = d * u8_byte_to_iq4_f32(p0, 0x7650u);
+    const float hi0 = d * u8_byte_to_iq4_f32(p0, 0x7651u);
+    const float lo1 = d * u8_byte_to_iq4_f32(p0, 0x7652u);
+    const float hi1 = d * u8_byte_to_iq4_f32(p0, 0x7653u);
+    const float lo2 = d * u8_byte_to_iq4_f32(p1, 0x7650u);
+    const float hi2 = d * u8_byte_to_iq4_f32(p1, 0x7651u);
+    const float lo3 = d * u8_byte_to_iq4_f32(p1, 0x7652u);
+    const float hi3 = d * u8_byte_to_iq4_f32(p1, 0x7653u);
+
+    const __nv_bfloat162 b_lo01 = __floats2bfloat162_rn(lo0, lo1);
+    const __nv_bfloat162 b_lo23 = __floats2bfloat162_rn(lo2, lo3);
+    const __nv_bfloat162 b_hi01 = __floats2bfloat162_rn(hi0, hi1);
+    const __nv_bfloat162 b_hi23 = __floats2bfloat162_rn(hi2, hi3);
+
+    uint2 v_lo, v_hi;
+    v_lo.x = *reinterpret_cast<const uint32_t*>(&b_lo01);
+    v_lo.y = *reinterpret_cast<const uint32_t*>(&b_lo23);
+    v_hi.x = *reinterpret_cast<const uint32_t*>(&b_hi01);
+    v_hi.y = *reinterpret_cast<const uint32_t*>(&b_hi23);
+
+    uint2* out_u2 = reinterpret_cast<uint2*>(out + blk * 32);
+    out_u2[lane4] = v_lo;
+    out_u2[4 + lane4] = v_hi;
 }
 
 // Bit-exact int8x4 -> fp32 dot product (exact arithmetic shift -> BFE.S32 + I2F on parallel XU/MIO pipe).
@@ -406,12 +459,22 @@ __global__ void dequant_q8_0_to_f32_kernel(const int8_t* __restrict__ qs,
 __global__ void dequant_q8_0_to_bf16_kernel(const int8_t* __restrict__ qs,
                                             const uint16_t* __restrict__ scales_u16,
                                             bf16_t* __restrict__ out,
-                                            int64_t total_elems) {
-    const int64_t idx = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-    if (idx >= total_elems) return;
-    const int64_t blk = idx >> 5;
-    const float d = __half2float(__ldg(reinterpret_cast<const __half*>(scales_u16) + blk));
-    out[idx] = __float2bfloat16(d * static_cast<float>(__ldg(qs + idx)));
+                                            int64_t total_quads) {
+    const int64_t qidx = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (qidx >= total_quads) return;
+    const int64_t blk = qidx >> 3;
+    const uint32_t w = __ldcs(reinterpret_cast<const uint32_t*>(qs) + qidx);
+    const float d = __half2float(__ushort_as_half(__ldcs(scales_u16 + blk)));
+    const int32_t i0 = static_cast<int32_t>(w << 24) >> 24;
+    const int32_t i1 = static_cast<int32_t>(w << 16) >> 24;
+    const int32_t i2 = static_cast<int32_t>(w <<  8) >> 24;
+    const int32_t i3 = static_cast<int32_t>(w) >> 24;
+    const __nv_bfloat162 b01 = __floats2bfloat162_rn(d * static_cast<float>(i0), d * static_cast<float>(i1));
+    const __nv_bfloat162 b23 = __floats2bfloat162_rn(d * static_cast<float>(i2), d * static_cast<float>(i3));
+    uint2 v;
+    v.x = *reinterpret_cast<const uint32_t*>(&b01);
+    v.y = *reinterpret_cast<const uint32_t*>(&b23);
+    reinterpret_cast<uint2*>(out)[qidx] = v;
 }
 
 } // namespace
@@ -489,6 +552,23 @@ void dequant_iq4_nl_to_f32(const uint8_t* qs, const uint16_t* scales_u16,
     const int threads = 256;
     const int blocks = static_cast<int>((total_threads + threads - 1) / threads);
     dequant_iq4_nl_to_f32_kernel<<<blocks, threads, 0, stream>>>(qs, scales_u16, out, total_blocks);
+    CUDA_CHECK(cudaGetLastError());
+}
+
+void dequant_iq4_nl_to_bf16(const uint8_t* qs, const uint16_t* scales_u16,
+                            bf16_t* out, int N, int K, cudaStream_t stream, bool streaming_ldcs) {
+    if (N <= 0 || K <= 0 || (K % 32) != 0) {
+        throw std::runtime_error("dequant_iq4_nl_to_bf16: invalid dimensions");
+    }
+    const int64_t total_blocks = static_cast<int64_t>(N) * (K / 32);
+    const int64_t total_threads = total_blocks * 4;
+    const int threads = 256;
+    const int blocks = static_cast<int>((total_threads + threads - 1) / threads);
+    if (streaming_ldcs) {
+        dequant_iq4_nl_to_bf16_kernel<true><<<blocks, threads, 0, stream>>>(qs, scales_u16, out, total_blocks);
+    } else {
+        dequant_iq4_nl_to_bf16_kernel<false><<<blocks, threads, 0, stream>>>(qs, scales_u16, out, total_blocks);
+    }
     CUDA_CHECK(cudaGetLastError());
 }
 
@@ -583,10 +663,10 @@ void dequant_q8_0_to_bf16(const int8_t* qs, const uint16_t* scales_u16,
     if (N <= 0 || K <= 0 || (K % 32) != 0) {
         throw std::runtime_error("dequant_q8_0_to_bf16: invalid dimensions");
     }
-    const int64_t total_elems = static_cast<int64_t>(N) * K;
+    const int64_t total_quads = (static_cast<int64_t>(N) * K) >> 2;
     const int threads = 256;
-    const int blocks = static_cast<int>((total_elems + threads - 1) / threads);
-    dequant_q8_0_to_bf16_kernel<<<blocks, threads, 0, stream>>>(qs, scales_u16, out, total_elems);
+    const int blocks = static_cast<int>((total_quads + threads - 1) / threads);
+    dequant_q8_0_to_bf16_kernel<<<blocks, threads, 0, stream>>>(qs, scales_u16, out, total_quads);
     CUDA_CHECK(cudaGetLastError());
 }
 

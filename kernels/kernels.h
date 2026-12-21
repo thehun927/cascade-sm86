@@ -44,6 +44,9 @@ void gemv_iq4_nl_multi_bf16(const MultiIq4ExpertBatch& batch, int N, int K,
                             bool fuse_relu2 = false, cudaStream_t stream = nullptr);
 void dequant_iq4_nl_to_f32(const uint8_t* qs, const uint16_t* scales_u16,
                            float* out, int N, int K, cudaStream_t stream = nullptr);
+void dequant_iq4_nl_to_bf16(const uint8_t* qs, const uint16_t* scales_u16,
+                            bf16_t* out, int N, int K, cudaStream_t stream = nullptr,
+                            bool streaming_ldcs = true);
 
 // Custom sm_86 Q8_0_SOA32 dequant GEMV (T=1 lm_head -> FP32, Mamba -> BF16 + fused BF16 dt tail) & prefill dequantizers (kernels/iq4_nl.cu)
 void init_iq4_q8_kernels();

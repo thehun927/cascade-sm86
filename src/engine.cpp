@@ -45,9 +45,9 @@ void CascadeEngine::init(const ModelWeights& weights, int max_seq_len, int max_c
     kernels::init_iq4_q8_kernels();
 
     CUBLAS_CHECK(cublasCreate(&cublas_));
-    CUBLAS_CHECK(cublasSetMathMode(
-        cublas_,
-        static_cast<cublasMath_t>(CUBLAS_PEDANTIC_MATH | CUBLAS_MATH_DISALLOW_REDUCED_PRECISION_REDUCTION)));
+    // Enable sm_86 BF16 Tensor Cores (CUBLAS_COMPUTE_32F, strict FP32 accumulation) while still
+    // disallowing reduced-precision BF16/FP16 accumulation.
+    CUBLAS_CHECK(cublasSetMathMode(cublas_, CUBLAS_MATH_DISALLOW_REDUCED_PRECISION_REDUCTION));
     CUBLAS_CHECK(cublasSetStream(cublas_, compute_stream_));
 
     CUDA_CHECK(cudaEventCreateWithFlags(&ev_router_done_, cudaEventDisableTiming));
@@ -106,6 +106,10 @@ void CascadeEngine::init(const ModelWeights& weights, int max_seq_len, int max_c
     alloc_host(&h_sorted_w_pinned_, static_cast<size_t>(cfg.num_experts_per_tok));
     alloc_host(&h_norm_x_pinned_, static_cast<size_t>(H));
     alloc_host(&h_cpu_exp_out_pinned_, static_cast<size_t>(cfg.num_experts_per_tok) * H);
+    alloc_host(&h_pf_topk_idx_, static_cast<size_t>(max_chunk_tokens_) * cfg.num_experts_per_tok);
+    alloc_host(&h_pf_topk_w_, static_cast<size_t>(max_chunk_tokens_) * cfg.num_experts_per_tok);
+    alloc_host(&h_pf_bucket_tok_, static_cast<size_t>(max_chunk_tokens_) * cfg.num_experts_per_tok);
+    alloc_host(&h_pf_bucket_w_, static_cast<size_t>(max_chunk_tokens_) * cfg.num_experts_per_tok);
 
     // Core workspace buffers
     alloc(&d_token_ids_, static_cast<size_t>(max_chunk_tokens_));
@@ -166,8 +170,8 @@ void CascadeEngine::init(const ModelWeights& weights, int max_seq_len, int max_c
     alloc(&d_exp_in_, static_cast<size_t>(max_chunk_tokens_) * H);
     alloc(&d_exp_mid_, static_cast<size_t>(max_chunk_tokens_) * cfg.moe_intermediate_size);
     alloc(&d_exp_out_, static_cast<size_t>(max_chunk_tokens_) * H);
-    alloc(&d_exp_tok_idx_, static_cast<size_t>(max_chunk_tokens_));
-    alloc(&d_exp_tok_w_, static_cast<size_t>(max_chunk_tokens_));
+    alloc(&d_exp_tok_idx_, static_cast<size_t>(max_chunk_tokens_) * cfg.num_experts_per_tok);
+    alloc(&d_exp_tok_w_, static_cast<size_t>(max_chunk_tokens_) * cfg.num_experts_per_tok);
     alloc(&d_shared_mid_, static_cast<size_t>(max_chunk_tokens_) * cfg.moe_shared_expert_intermediate_size);
     alloc(&d_shared_out_, static_cast<size_t>(max_chunk_tokens_) * H);
 
@@ -537,6 +541,10 @@ void CascadeEngine::release() {
     free_host(h_sorted_w_pinned_);
     free_host(h_norm_x_pinned_);
     free_host(h_cpu_exp_out_pinned_);
+    free_host(h_pf_topk_idx_);
+    free_host(h_pf_topk_w_);
+    free_host(h_pf_bucket_tok_);
+    free_host(h_pf_bucket_w_);
 
     free_ptr(d_token_ids_);
     free_ptr(d_past_len_);
@@ -654,10 +662,9 @@ void CascadeEngine::launch_iq4_linear_bf16(const bf16_t* d_x, const Iq4DeviceMat
         kernels::gemv_iq4_nl_bf16(d_x, w.qs, w.scales, d_y, 1, N, K, fuse_relu2, compute_stream_, residual);
         return;
     }
-    kernels::dequant_iq4_nl_to_f32(w.qs, w.scales, d_exp_w_f32_, N, K, compute_stream_);
-    kernels::cast_bf16_to_f32(d_x, d_exp_in_f32_, static_cast<int64_t>(T) * K, compute_stream_);
-    kernels::linear_f32(cublas_, d_exp_in_f32_, d_exp_w_f32_, d_exp_out_f32_, T, N, K);
-    kernels::cast_f32_to_bf16(d_exp_out_f32_, d_y, static_cast<int64_t>(T) * N, compute_stream_);
+    bf16_t* d_w_bf16 = reinterpret_cast<bf16_t*>(d_exp_w_f32_);
+    kernels::dequant_iq4_nl_to_bf16(w.qs, w.scales, d_w_bf16, N, K, compute_stream_, /*streaming_ldcs=*/true);
+    kernels::linear_bf16(cublas_, d_x, d_w_bf16, d_y, T, N, K);
     if (fuse_relu2) {
         kernels::relu2_bf16_inplace(d_y, static_cast<int64_t>(T) * N, compute_stream_);
     } else if (residual != nullptr) {
@@ -788,83 +795,128 @@ void CascadeEngine::forward_moe_layer(int layer_idx, const bf16_t* d_x_in, int T
         d_router_logits_, lw.d_e_score_correction_bias, d_topk_indices_, d_topk_weights_,
         T, E, K, cfg.routed_scaling_factor, compute_stream_);
 
-    std::vector<int32_t> h_idx(static_cast<size_t>(T) * K);
-    std::vector<float> h_w(static_cast<size_t>(T) * K);
-    CUDA_CHECK(cudaMemcpyAsync(h_idx.data(), d_topk_indices_, h_idx.size() * sizeof(int32_t), cudaMemcpyDeviceToHost, compute_stream_));
-    CUDA_CHECK(cudaMemcpyAsync(h_w.data(), d_topk_weights_, h_w.size() * sizeof(float), cudaMemcpyDeviceToHost, compute_stream_));
-    CUDA_CHECK(cudaStreamSynchronize(compute_stream_));
+    // 1. Launch pinned async router D2H + host doorbell BEFORE shared expert projections (upstream 5360eb660 pattern)
+    const size_t tk_elems = static_cast<size_t>(T) * K;
+    CUDA_CHECK(cudaEventRecord(ev_router_done_, compute_stream_));
+    CUDA_CHECK(cudaStreamWaitEvent(d2h_stream_, ev_router_done_, 0));
+    CUDA_CHECK(cudaMemcpyAsync(h_pf_topk_idx_, d_topk_indices_, tk_elems * sizeof(int32_t), cudaMemcpyDeviceToHost, d2h_stream_));
+    CUDA_CHECK(cudaMemcpyAsync(h_pf_topk_w_, d_topk_weights_, tk_elems * sizeof(float), cudaMemcpyDeviceToHost, d2h_stream_));
+    CUDA_CHECK(cudaEventRecord(ev_d2h_done_, d2h_stream_));
+
+    // 2. IMMEDIATELY queue shared expert + mixer zeroing on compute_stream_ while router D2H + CPU bucketing run!
+    if (lw.shared_is_iq4) {
+        launch_iq4_linear_bf16(d_norm_buf_, lw.d_shared_up_iq4, d_shared_mid_, T, I_sh, H, /*fuse_relu2=*/true);
+        launch_iq4_linear_bf16(d_shared_mid_, lw.d_shared_down_iq4, d_shared_out_, T, H, I_sh);
+    } else {
+        kernels::linear_bf16(cublas_, d_norm_buf_, lw.d_shared_up, d_shared_mid_, T, I_sh, H);
+        kernels::relu2_bf16_inplace(d_shared_mid_, static_cast<int64_t>(T) * I_sh, compute_stream_);
+        kernels::linear_bf16(cublas_, d_shared_mid_, lw.d_shared_down, d_shared_out_, T, H, I_sh);
+    }
+    CUDA_CHECK(cudaMemsetAsync(d_mixer_out_, 0, static_cast<size_t>(T) * H * sizeof(bf16_t), compute_stream_));
+
+    // 3. Wait for router D2H on d2h_stream_ (overlapped with shared expert TC GEMMs!)
+    CUDA_CHECK(cudaEventSynchronize(ev_d2h_done_));
 
     if (dbg != nullptr) {
         dbg->router_logits.resize(static_cast<size_t>(T) * E);
-        CUDA_CHECK(cudaMemcpy(dbg->router_logits.data(), d_router_logits_,
-                              dbg->router_logits.size() * sizeof(float), cudaMemcpyDeviceToHost));
-        dbg->topk_indices = h_idx;
-        dbg->topk_weights = h_w;
+        CUDA_CHECK(cudaMemcpyAsync(dbg->router_logits.data(), d_router_logits_,
+                                   dbg->router_logits.size() * sizeof(float), cudaMemcpyDeviceToHost, d2h_stream_));
+        CUDA_CHECK(cudaStreamSynchronize(d2h_stream_));
+        dbg->topk_indices.assign(h_pf_topk_idx_, h_pf_topk_idx_ + tk_elems);
+        dbg->topk_weights.assign(h_pf_topk_w_, h_pf_topk_w_ + tk_elems);
     }
 
     if (opts_.tinker_dump_routing) {
         if (tinker_pf_counts_.size() != 2944) tinker_pf_counts_.assign(2944, 0);
         for (int t = 0; t < T; ++t) {
             for (int k = 0; k < K; ++k) {
-                ++tinker_pf_counts_[static_cast<size_t>(eslot) * E + h_idx[t * K + k]];
+                ++tinker_pf_counts_[static_cast<size_t>(eslot) * E + h_pf_topk_idx_[t * K + k]];
             }
         }
     }
 
+    // 4. Two-pass zero-allocation counting sort into flat pinned bucket arrays (ascending expert-ID order 0..127)
     const bool layer_k4 = ((opts_.tinker_k4_mask >> eslot) & 1u) != 0u;
-    std::vector<std::vector<int32_t>> bucket_tok(E);
-    std::vector<std::vector<float>> bucket_w(E);
-    for (int t = 0; t < T; ++t) {
+    int exp_cnt[128] = {};
+    int exp_off[128] = {};
+    int exp_cur[128] = {};
+    int total_pairs = 0;
+
+    auto token_k_keep = [&](int t, float& out_renorm) -> int {
         int k_keep = layer_k4 ? 4 : K;
         float sum_all = 0.0f;
-        for (int k = 0; k < K; ++k) sum_all += h_w[t * K + k];
+        for (int k = 0; k < K; ++k) sum_all += h_pf_topk_w_[t * K + k];
         if (!layer_k4 && opts_.tinker_dynamic_tau > 0.0f && eslot > 0 && sum_all > 0.0f) {
-            while (k_keep > 4 && (h_w[t * K + (k_keep - 1)] / sum_all) < opts_.tinker_dynamic_tau) {
+            while (k_keep > 4 && (h_pf_topk_w_[t * K + (k_keep - 1)] / sum_all) < opts_.tinker_dynamic_tau) {
                 --k_keep;
             }
         }
-        float renorm_scale = 1.0f;
+        out_renorm = 1.0f;
         if (k_keep < K && opts_.tinker_k4_renorm) {
             float sum_k = 0.0f;
-            for (int k = 0; k < k_keep; ++k) sum_k += h_w[t * K + k];
-            if (sum_k > 1e-12f) renorm_scale = sum_all / sum_k;
+            for (int k = 0; k < k_keep; ++k) sum_k += h_pf_topk_w_[t * K + k];
+            if (sum_k > 1e-12f) out_renorm = sum_all / sum_k;
         }
+        return k_keep;
+    };
+
+    for (int t = 0; t < T; ++t) {
+        float dummy_rn = 1.0f;
+        const int k_keep = token_k_keep(t, dummy_rn);
         for (int k = 0; k < k_keep; ++k) {
-            const int e = h_idx[t * K + k];
-            bucket_tok[e].push_back(t);
-            bucket_w[e].push_back(h_w[t * K + k] * renorm_scale);
+            ++exp_cnt[h_pf_topk_idx_[t * K + k]];
+        }
+    }
+    for (int e = 0; e < E; ++e) {
+        exp_off[e] = total_pairs;
+        exp_cur[e] = total_pairs;
+        total_pairs += exp_cnt[e];
+    }
+    for (int t = 0; t < T; ++t) {
+        float renorm_scale = 1.0f;
+        const int k_keep = token_k_keep(t, renorm_scale);
+        for (int k = 0; k < k_keep; ++k) {
+            const int e = h_pf_topk_idx_[t * K + k];
+            const int pos = exp_cur[e]++;
+            h_pf_bucket_tok_[pos] = t;
+            h_pf_bucket_w_[pos] = h_pf_topk_w_[t * K + k] * renorm_scale;
         }
     }
 
-    CUDA_CHECK(cudaMemsetAsync(d_mixer_out_, 0, static_cast<size_t>(T) * H * sizeof(bf16_t), compute_stream_));
+    // Upload ALL 128 buckets' routing indices & weights in TWO pinned async H2D calls (zero pageable stalls!)
+    if (total_pairs > 0) {
+        CUDA_CHECK(cudaMemcpyAsync(d_exp_tok_idx_, h_pf_bucket_tok_, static_cast<size_t>(total_pairs) * sizeof(int32_t),
+                                   cudaMemcpyHostToDevice, d2h_stream_));
+        CUDA_CHECK(cudaMemcpyAsync(d_exp_tok_w_, h_pf_bucket_w_, static_cast<size_t>(total_pairs) * sizeof(float),
+                                   cudaMemcpyHostToDevice, d2h_stream_));
+        CUDA_CHECK(cudaEventRecord(ev_w_ready_, d2h_stream_));
+        CUDA_CHECK(cudaStreamWaitEvent(compute_stream_, ev_w_ready_, 0));
+    }
+
     const bool use_iq4 = weights_->experts_are_iq4();
     const size_t exp_w_bytes = static_cast<size_t>(I_exp) * H * sizeof(bf16_t);
 
     if (use_iq4) {
         // Build list of active experts in ascending expert-ID order (0..127)
-        std::vector<int> active_es;
-        active_es.reserve(E);
+        int active_es[128];
+        int n_act = 0;
         for (int e = 0; e < E; ++e) {
-            if (!bucket_tok[e].empty()) active_es.push_back(e);
+            if (exp_cnt[e] > 0) active_es[n_act++] = e;
         }
         const size_t stride = weights_->expert_stride_bytes();
         uint8_t* pf_buf[2] = {d_exp_iq4_slab_, d_exp_iq4_slab_ + stride};
-        const int n_act = static_cast<int>(active_es.size());
 
         // Double-buffered async prefetch on h2d_stream_ overlapping H2D of expert i+1 with compute of expert i
-        auto resolve_slab = [&](int idx) -> const uint8_t* {
-            const int e = active_es[idx];
-            const int cslot = expert_cache_.peek_slot(eslot * E + e);
-            return (cslot >= 0) ? expert_cache_.slot_ptr(cslot) : nullptr;
-        };
-
-        std::vector<const uint8_t*> cached_ptr(static_cast<size_t>(n_act), nullptr);
+        const uint8_t* cached_ptr[128];
+        int uncached_pos[128];
+        int n_uncached = 0;
         for (int i = 0; i < n_act; ++i) {
-            cached_ptr[i] = resolve_slab(i);
+            const int cslot = expert_cache_.peek_slot(eslot * E + active_es[i]);
+            cached_ptr[i] = (cslot >= 0) ? expert_cache_.slot_ptr(cslot) : nullptr;
+            if (cached_ptr[i] == nullptr) uncached_pos[n_uncached++] = i;
         }
-        // Tail-2048 prefill frequency tracking (Step 6c redesign):
-        //   - Ignore haystack positions < T_total - 2048 (0x weight -> prevents 128k/32k haystack dilution!).
-        //   - Weight [T_total - 2048 .. T_total - 513] by 1u, and final 512 tokens [T_total - 512 .. T_total - 1] by 4u.
+
+        // Tail-2048 prefill frequency tracking (Step 6c redesign)
         if (opts_.track_prefill_counts && T > 1 && expert_cache_.enabled()) {
             const int tot = (total_prompt_tokens > 0) ? total_prompt_tokens : (chunk_offset + T);
             const int tail_start = std::max(0, tot - 2048);
@@ -874,20 +926,11 @@ void CascadeEngine::forward_moe_layer(int layer_idx, const bf16_t* d_x_in, int T
                 for (int t = t0; t < T; ++t) {
                     const uint32_t w = ((chunk_offset + t) >= hot_start) ? 4u : 1u;
                     for (int k = 0; k < K; ++k) {
-                        expert_cache_.record_prefill_use(eslot * E + h_idx[t * K + k], w);
+                        expert_cache_.record_prefill_use(eslot * E + h_pf_topk_idx_[t * K + k], w);
                     }
                 }
             }
         }
-
-        // Build exact list of uncached active indices so ping-pong buffer slots [0, 1] can NEVER be clobbered
-        // even when arbitrary cache hits are interleaved in active_es!
-        std::vector<int> uncached_pos;
-        uncached_pos.reserve(static_cast<size_t>(n_act));
-        for (int i = 0; i < n_act; ++i) {
-            if (cached_ptr[i] == nullptr) uncached_pos.push_back(i);
-        }
-        const int n_uncached = static_cast<int>(uncached_pos.size());
 
         // Prime first uncached expert into pf_buf[0]
         if (n_uncached > 0) {
@@ -896,13 +939,14 @@ void CascadeEngine::forward_moe_layer(int layer_idx, const bf16_t* d_x_in, int T
             CUDA_CHECK(cudaEventRecord(ev_pf_buf_ready_[0], h2d_stream_));
         }
 
+        bf16_t* d_w_bf16 = reinterpret_cast<bf16_t*>(d_exp_w_f32_);
         int u_idx = 0;
         for (int i = 0; i < n_act; ++i) {
             const int e = active_es[i];
-            const int M = static_cast<int>(bucket_tok[e].size());
-            CUDA_CHECK(cudaMemcpyAsync(d_exp_tok_idx_, bucket_tok[e].data(), static_cast<size_t>(M) * sizeof(int32_t), cudaMemcpyHostToDevice, compute_stream_));
-            CUDA_CHECK(cudaMemcpyAsync(d_exp_tok_w_, bucket_w[e].data(), static_cast<size_t>(M) * sizeof(float), cudaMemcpyHostToDevice, compute_stream_));
-            kernels::moe_gather_tokens_bf16(d_norm_buf_, d_exp_tok_idx_, d_exp_in_, M, H, compute_stream_);
+            const int M = exp_cnt[e];
+            const int32_t* d_tok_e = d_exp_tok_idx_ + exp_off[e];
+            const float* d_w_e = d_exp_tok_w_ + exp_off[e];
+            kernels::moe_gather_tokens_bf16(d_norm_buf_, d_tok_e, d_exp_in_, M, H, compute_stream_);
 
             const uint8_t* d_slab = cached_ptr[i];
             int used_bslot = -1;
@@ -931,44 +975,31 @@ void CascadeEngine::forward_moe_layer(int layer_idx, const bf16_t* d_x_in, int T
                 kernels::gemv_iq4_nl_bf16(d_exp_in_, d_up_qs, d_up_sc, d_exp_mid_, 1, I_exp, H, /*fuse_relu2=*/true, compute_stream_);
                 kernels::gemv_iq4_nl_bf16(d_exp_mid_, d_dn_qs, d_dn_sc, d_exp_out_, 1, H, I_exp, /*fuse_relu2=*/false, compute_stream_);
             } else {
-                kernels::dequant_iq4_nl_to_f32(d_up_qs, d_up_sc, d_exp_w_f32_, I_exp, H, compute_stream_);
-                kernels::cast_bf16_to_f32(d_exp_in_, d_exp_in_f32_, static_cast<int64_t>(M) * H, compute_stream_);
-                kernels::linear_f32(cublas_, d_exp_in_f32_, d_exp_w_f32_, d_exp_out_f32_, M, I_exp, H);
-                kernels::cast_f32_to_bf16(d_exp_out_f32_, d_exp_mid_, static_cast<int64_t>(M) * I_exp, compute_stream_);
+                kernels::dequant_iq4_nl_to_bf16(d_up_qs, d_up_sc, d_w_bf16, I_exp, H, compute_stream_, /*streaming_ldcs=*/true);
+                kernels::linear_bf16(cublas_, d_exp_in_, d_w_bf16, d_exp_mid_, M, I_exp, H);
                 kernels::relu2_bf16_inplace(d_exp_mid_, static_cast<int64_t>(M) * I_exp, compute_stream_);
-                kernels::dequant_iq4_nl_to_f32(d_dn_qs, d_dn_sc, d_exp_w_f32_, H, I_exp, compute_stream_);
-                kernels::cast_bf16_to_f32(d_exp_mid_, d_exp_in_f32_, static_cast<int64_t>(M) * I_exp, compute_stream_);
-                kernels::linear_f32(cublas_, d_exp_in_f32_, d_exp_w_f32_, d_exp_out_f32_, M, H, I_exp);
-                kernels::cast_f32_to_bf16(d_exp_out_f32_, d_exp_out_, static_cast<int64_t>(M) * H, compute_stream_);
+                kernels::dequant_iq4_nl_to_bf16(d_dn_qs, d_dn_sc, d_w_bf16, H, I_exp, compute_stream_, /*streaming_ldcs=*/true);
+                kernels::linear_bf16(cublas_, d_exp_mid_, d_w_bf16, d_exp_out_, M, H, I_exp);
             }
             if (used_bslot >= 0) {
                 CUDA_CHECK(cudaEventRecord(ev_pf_buf_done_[used_bslot], compute_stream_));
             }
-            kernels::moe_scatter_weighted_add_bf16(d_exp_out_, d_exp_tok_idx_, d_exp_tok_w_, d_mixer_out_, M, H, compute_stream_);
+            kernels::moe_scatter_weighted_add_bf16(d_exp_out_, d_tok_e, d_w_e, d_mixer_out_, M, H, compute_stream_);
         }
     } else {
         for (int e = 0; e < E; ++e) {
-            const int M = static_cast<int>(bucket_tok[e].size());
+            const int M = exp_cnt[e];
             if (M == 0) continue;
-            CUDA_CHECK(cudaMemcpyAsync(d_exp_tok_idx_, bucket_tok[e].data(), static_cast<size_t>(M) * sizeof(int32_t), cudaMemcpyHostToDevice, compute_stream_));
-            CUDA_CHECK(cudaMemcpyAsync(d_exp_tok_w_, bucket_w[e].data(), static_cast<size_t>(M) * sizeof(float), cudaMemcpyHostToDevice, compute_stream_));
-            kernels::moe_gather_tokens_bf16(d_norm_buf_, d_exp_tok_idx_, d_exp_in_, M, H, compute_stream_);
+            const int32_t* d_tok_e = d_exp_tok_idx_ + exp_off[e];
+            const float* d_w_e = d_exp_tok_w_ + exp_off[e];
+            kernels::moe_gather_tokens_bf16(d_norm_buf_, d_tok_e, d_exp_in_, M, H, compute_stream_);
             CUDA_CHECK(cudaMemcpyAsync(d_exp_w_up_, lw.h_expert_up[e], exp_w_bytes, cudaMemcpyHostToDevice, compute_stream_));
             CUDA_CHECK(cudaMemcpyAsync(d_exp_w_down_, lw.h_expert_down[e], exp_w_bytes, cudaMemcpyHostToDevice, compute_stream_));
             kernels::linear_bf16(cublas_, d_exp_in_, d_exp_w_up_, d_exp_mid_, M, I_exp, H);
             kernels::relu2_bf16_inplace(d_exp_mid_, static_cast<int64_t>(M) * I_exp, compute_stream_);
             kernels::linear_bf16(cublas_, d_exp_mid_, d_exp_w_down_, d_exp_out_, M, H, I_exp);
-            kernels::moe_scatter_weighted_add_bf16(d_exp_out_, d_exp_tok_idx_, d_exp_tok_w_, d_mixer_out_, M, H, compute_stream_);
+            kernels::moe_scatter_weighted_add_bf16(d_exp_out_, d_tok_e, d_w_e, d_mixer_out_, M, H, compute_stream_);
         }
-    }
-
-    if (lw.shared_is_iq4) {
-        launch_iq4_linear_bf16(d_norm_buf_, lw.d_shared_up_iq4, d_shared_mid_, T, I_sh, H, /*fuse_relu2=*/true);
-        launch_iq4_linear_bf16(d_shared_mid_, lw.d_shared_down_iq4, d_shared_out_, T, H, I_sh);
-    } else {
-        kernels::linear_bf16(cublas_, d_norm_buf_, lw.d_shared_up, d_shared_mid_, T, I_sh, H);
-        kernels::relu2_bf16_inplace(d_shared_mid_, static_cast<int64_t>(T) * I_sh, compute_stream_);
-        kernels::linear_bf16(cublas_, d_shared_mid_, lw.d_shared_down, d_shared_out_, T, H, I_sh);
     }
 
     kernels::add_residual_bf16(d_mixer_out_, d_shared_out_, d_mixer_out_, static_cast<int64_t>(T) * H, compute_stream_);

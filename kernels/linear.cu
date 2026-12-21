@@ -163,7 +163,7 @@ void linear_bf16_ldc(cublasHandle_t handle, const bf16_t* x, const bf16_t* w, bf
         x, CUDA_R_16BF, K,
         &beta,
         y, CUDA_R_16BF, ldc,
-        CUBLAS_COMPUTE_32F_PEDANTIC,
+        CUBLAS_COMPUTE_32F,
         CUBLAS_GEMM_DEFAULT);
     if (st != CUBLAS_STATUS_SUCCESS) {
         std::fprintf(stderr, "linear_bf16_ldc FAILED: st=%d T=%d N=%d K=%d ldc=%d x=%p w=%p y=%p\n",
@@ -185,7 +185,7 @@ void linear_bf16_to_f32(cublasHandle_t handle, const bf16_t* x, const bf16_t* w,
         x, CUDA_R_16BF, K,
         &beta,
         y, CUDA_R_32F, N,
-        CUBLAS_COMPUTE_32F_PEDANTIC,
+        CUBLAS_COMPUTE_32F,
         CUBLAS_GEMM_DEFAULT));
 }
 

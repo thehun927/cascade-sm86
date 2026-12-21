@@ -215,6 +215,11 @@ private:
     float* h_sorted_w_pinned_ = nullptr;    // [6]
     uint16_t* h_norm_x_pinned_ = nullptr;   // [2688]
     uint16_t* h_cpu_exp_out_pinned_ = nullptr; // [6, 2688]
+    // Pinned host routing/bucket buffers for prefill (eliminates pageable cudaMemcpyAsync stalls)
+    int32_t* h_pf_topk_idx_ = nullptr;      // [max_chunk_tokens * 6]
+    float* h_pf_topk_w_ = nullptr;          // [max_chunk_tokens * 6]
+    int32_t* h_pf_bucket_tok_ = nullptr;    // [max_chunk_tokens * 6]
+    float* h_pf_bucket_w_ = nullptr;        // [max_chunk_tokens * 6]
 
     // Shared scratch buffers allocated once in init()
     int32_t* d_token_ids_ = nullptr; // [max_chunk_tokens]
@@ -256,8 +261,8 @@ private:
     bf16_t* d_exp_in_ = nullptr;       // [max_chunk_tokens, 2688]
     bf16_t* d_exp_mid_ = nullptr;      // [max_chunk_tokens, 1856]
     bf16_t* d_exp_out_ = nullptr;      // [max_chunk_tokens, 2688]
-    int32_t* d_exp_tok_idx_ = nullptr; // [max_chunk_tokens]
-    float* d_exp_tok_w_ = nullptr;     // [max_chunk_tokens]
+    int32_t* d_exp_tok_idx_ = nullptr; // [max_chunk_tokens * 6] packed flat routing indices
+    float* d_exp_tok_w_ = nullptr;     // [max_chunk_tokens * 6] packed flat routing weights
     bf16_t* d_shared_mid_ = nullptr;   // [max_chunk_tokens, 3712]
     bf16_t* d_shared_out_ = nullptr;   // [max_chunk_tokens, 2688]
 

@@ -117,6 +117,7 @@ void moe_combine_6_bf16(const bf16_t* slot_outs, const float* sorted_weights,
                         bf16_t* x_out, int hidden_size, cudaStream_t stream = nullptr);
 
 // Mamba-2 kernels (kernels/mamba2.cu)
+void init_mamba_kernels();
 void mamba2_conv1d_silu(const bf16_t* in_proj, const float* conv_w, const float* conv_b,
                         float* conv_state, float* xbc_out,
                         int T, int d_in_proj, int d_inner, int conv_dim, int conv_kernel,
@@ -127,6 +128,18 @@ void mamba2_ssm_scan_f32(const float* xbc, const bf16_t* in_proj,
                          int T, int d_in_proj, int d_inner, int conv_dim,
                          int n_heads, int head_dim, int d_state, int n_groups,
                          cudaStream_t stream = nullptr);
+void mamba2_ssm_scan_seq_f32(const float* xbc, const bf16_t* in_proj,
+                             const float* dt_bias, const float* ssm_a, const float* ssm_d,
+                             float* ssm_state, float* y_out,
+                             int T, int d_in_proj, int d_inner, int conv_dim,
+                             int n_heads, int head_dim, int d_state, int n_groups,
+                             cudaStream_t stream = nullptr);
+void mamba2_ssm_scan_tc_f32(const float* xbc, const bf16_t* in_proj,
+                            const float* dt_bias, const float* ssm_a, const float* ssm_d,
+                            float* ssm_state, float* y_out,
+                            int T, int d_in_proj, int d_inner, int conv_dim,
+                            int n_heads, int head_dim, int d_state, int n_groups,
+                            cudaStream_t stream = nullptr);
 void mamba2_gated_group_rmsnorm(const float* y_in, const bf16_t* in_proj, const float* norm_w,
                                 bf16_t* out, int T, int d_in_proj, int d_inner, int n_groups, float eps,
                                 cudaStream_t stream = nullptr);

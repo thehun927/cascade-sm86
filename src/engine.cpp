@@ -45,6 +45,7 @@ void CascadeEngine::init(const ModelWeights& weights, int max_seq_len, int max_c
     CUDA_CHECK(cudaStreamCreateWithPriority(&h2d_stream_, cudaStreamNonBlocking, prio_lo));
     kernels::init_attention_kernels();
     kernels::init_iq4_q8_kernels();
+    kernels::init_mamba_kernels();
 
     CUBLAS_CHECK(cublasCreate(&cublas_));
     // Enable sm_86 BF16 Tensor Cores (CUBLAS_COMPUTE_32F, strict FP32 accumulation) while still

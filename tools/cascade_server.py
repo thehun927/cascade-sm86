@@ -451,13 +451,16 @@ class CascadeRequestHandler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
 
     def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
+        msg = format % args
+        if '"GET /slots ' in msg or '"GET /v1/slots ' in msg:
+            return
         print(
-            f"[cascade-http] {self.address_string()} {format % args}",
+            f"[cascade-http] {self.address_string()} {msg}",
             file=sys.stderr,
             flush=True,
         )
 
-    def _send_json(self, status_code: int, payload: dict[str, Any]) -> None:
+    def _send_json(self, status_code: int, payload: Any) -> None:
         raw = json.dumps(payload, ensure_ascii=False).encode("utf-8")
         self.send_response(status_code)
         self.send_header("Content-Type", "application/json; charset=utf-8")
@@ -557,6 +560,21 @@ class CascadeRequestHandler(BaseHTTPRequestHandler):
                     "owned_by": "cascade-sm86",
                     "max_model_len": ctx.args.ctx,
                 },
+            )
+            return
+
+        if path in ("/slots", "/v1/slots"):
+            st = ctx.worker.status()
+            self._send_json(
+                200,
+                [
+                    {
+                        "id": 0,
+                        "id_task": 0,
+                        "n_ctx": st["info"].get("ctx", ctx.args.ctx),
+                        "is_processing": st["busy"],
+                    }
+                ],
             )
             return
 
@@ -1111,8 +1129,8 @@ def main() -> int:
     signal.signal(signal.SIGTERM, _shutdown_handler)
 
     print(
-        f"[cascade-server] Listening on http://{args.host}:{args.port} "
-        f"(model={args.model_id}, ctx={args.ctx}, bg={args.max_bg_promos})",
+        f"[sluice] Sluice engine serving {args.model_id} on http://{args.host}:{args.port} "
+        f"(ctx={args.ctx}, chunk={args.chunk}, bg={args.max_bg_promos})",
         file=sys.stderr,
         flush=True,
     )

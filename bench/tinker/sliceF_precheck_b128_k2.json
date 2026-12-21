@@ -1,0 +1,16 @@
+{
+  "k1_canary_and_readback": [
+  ],
+  "k2_passkey_retrieval": [
+    {"id": "k2_32k_10", "tier": "32k", "depth_pct": 10.09, "prompt_tokens": 31970, "needle_token_pos": 3225, "passkey": "K7M9Q2", "exact_token_seq_match": true, "prefill_s": 8.4446, "decode_s": 0.0725223, "gen_ids": [1075,1055,1077,1057,1081,1050,11]},
+    {"id": "k2_32k_50", "tier": "32k", "depth_pct": 49.31, "prompt_tokens": 31947, "needle_token_pos": 15753, "passkey": "R4X8T5", "exact_token_seq_match": true, "prefill_s": 8.41735, "decode_s": 0.0711576, "gen_ids": [1082,1052,1088,1056,1084,1053,11]},
+    {"id": "k2_32k_90", "tier": "32k", "depth_pct": 89.94, "prompt_tokens": 31961, "needle_token_pos": 28745, "passkey": "V2N6W9", "exact_token_seq_match": true, "prefill_s": 8.42392, "decode_s": 0.0701135, "gen_ids": [1086,1050,1078,1054,1087,1057,11]},
+    {"id": "k2_32k_99", "tier": "32k", "depth_pct": 98.65, "prompt_tokens": 31962, "needle_token_pos": 31529, "passkey": "P8D3J7", "exact_token_seq_match": true, "prefill_s": 8.44537, "decode_s": 0.0660959, "gen_ids": [1080,1056,1068,1051,1074,1055,11]},
+    {"id": "k2_128k_10", "tier": "128k", "depth_pct": 10.14, "prompt_tokens": 127930, "needle_token_pos": 12969, "passkey": "H5B9C4", "exact_token_seq_match": true, "prefill_s": 50.9761, "decode_s": 0.0817395, "gen_ids": [1072,1053,1066,1057,1067,1052,11]},
+    {"id": "k2_128k_50", "tier": "128k", "depth_pct": 49.29, "prompt_tokens": 127980, "needle_token_pos": 63081, "passkey": "Z3L7F2", "exact_token_seq_match": true, "prefill_s": 51.1294, "decode_s": 0.0799861, "gen_ids": [1090,1051,1076,1055,1070,1050,11]},
+    {"id": "k2_128k_90", "tier": "128k", "depth_pct": 89.91, "prompt_tokens": 127961, "needle_token_pos": 115049, "passkey": "M6G4Y8", "exact_token_seq_match": true, "prefill_s": 51.1256, "decode_s": 0.0809907, "gen_ids": [1077,1054,1071,1052,1089,1056,11]},
+    {"id": "k2_128k_99", "tier": "128k", "depth_pct": 98.6, "prompt_tokens": 127973, "needle_token_pos": 126185, "passkey": "T9W2K5", "exact_token_seq_match": true, "prefill_s": 51.1454, "decode_s": 0.0792369, "gen_ids": [1084,1057,1087,1050,1075,1053,11]},
+    {"id": "k2_256k_25", "tier": "256k", "depth_pct": 24.64, "prompt_tokens": 255968, "needle_token_pos": 63064, "passkey": "N4Q8R6", "exact_token_seq_match": true, "prefill_s": 156.523, "decode_s": 0.0955811, "gen_ids": [1078,1052,1081,1056,1082,1054,11]},
+    {"id": "k2_256k_75", "tier": "256k", "depth_pct": 75.37, "prompt_tokens": 255994, "needle_token_pos": 192949, "passkey": "D7J3X9", "exact_token_seq_match": true, "prefill_s": 156.895, "decode_s": 0.0956868, "gen_ids": [1068,1055,1074,1051,1088,1057,11]}
+  ]
+}

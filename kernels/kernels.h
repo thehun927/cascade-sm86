@@ -153,6 +153,30 @@ void gqa_flash_decode_batched_bf16(const bf16_t* q, const bf16_t* k_cache, const
                                    int n_q_heads, int n_kv_heads, int head_dim, float scale,
                                    float* d_split_m, float* d_split_l, float* d_split_acc, int num_splits,
                                    cudaStream_t stream = nullptr);
+// Slice F isolated opt-in INT8 KV + per-token-head FP16 scale kernels (f16 KV kernels above untouched!).
+void kv_cache_append_q8_bf16(const bf16_t* k_in, const bf16_t* v_in,
+                             int8_t* k_cache_q8, int8_t* v_cache_q8,
+                             uint16_t* k_scale_q8, uint16_t* v_scale_q8,
+                             int T, int past_len, int max_seq_len, int n_kv_heads, int head_dim,
+                             cudaStream_t stream = nullptr);
+void kv_cache_append_q8_decode_bf16(const bf16_t* k_in, const bf16_t* v_in,
+                                    int8_t* k_cache_q8, int8_t* v_cache_q8,
+                                    uint16_t* k_scale_q8, uint16_t* v_scale_q8,
+                                    const int32_t* d_past_len, int max_seq_len,
+                                    int n_kv_heads, int head_dim, cudaStream_t stream = nullptr);
+void gqa_causal_attention_q8_bf16(const bf16_t* q,
+                                  const int8_t* k_cache_q8, const int8_t* v_cache_q8,
+                                  const uint16_t* k_scale_q8, const uint16_t* v_scale_q8,
+                                  bf16_t* out, int T, int past_len, int max_seq_len,
+                                  int n_q_heads, int n_kv_heads, int head_dim, float scale,
+                                  cudaStream_t stream = nullptr);
+void gqa_flash_decode_q8_bf16(const bf16_t* q,
+                              const int8_t* k_cache_q8, const int8_t* v_cache_q8,
+                              const uint16_t* k_scale_q8, const uint16_t* v_scale_q8,
+                              bf16_t* out, const int32_t* d_past_len, int max_seq_len,
+                              int n_q_heads, int n_kv_heads, int head_dim, float scale,
+                              float* d_split_m, float* d_split_l, float* d_split_acc, int num_splits,
+                              cudaStream_t stream = nullptr);
 
 // MoE kernels (kernels/moe.cu)
 void moe_router_topk_f32(const float* router_logits, const float* corr_bias,

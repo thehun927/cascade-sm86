@@ -17,6 +17,7 @@
 #include <iostream>
 #include <mutex>
 #include <numeric>
+#include <random>
 #include <string>
 #include <thread>
 #include <unistd.h>
@@ -1649,6 +1650,7 @@ int run_bench(int argc, char** argv) {
         else if (std::strcmp(argv[i], "--tinker-dynamic-tau") == 0 && i + 1 < argc) eopts.tinker_dynamic_tau = std::strtof(argv[++i], nullptr);
         else if (std::strcmp(argv[i], "--spec-ngram") == 0) eopts.spec_ngram = true;
         else if (std::strcmp(argv[i], "--spec-ngram-n") == 0 && i + 1 < argc) eopts.spec_ngram_min = std::atoi(argv[++i]);
+        else if (std::strcmp(argv[i], "--kv-int8") == 0) eopts.kv_int8 = true;
     }
     const bool seed_cache = eopts.auto_seed_cache;
 
@@ -2791,13 +2793,17 @@ int run_test_ssm_drift(int argc, char** argv) {
     const std::string p256_path = argv[4];
     std::string out_json_path;
     bool m1_only = false;
+    bool skip_m1 = false;
     bool skip_256k = false;
     bool tinker_mamba_q8 = false;
+    bool kv_int8 = false;
     for (int i = 5; i < argc; ++i) {
         if (std::strcmp(argv[i], "--out") == 0 && i + 1 < argc) out_json_path = argv[++i];
         else if (std::strcmp(argv[i], "--m1-only") == 0) m1_only = true;
+        else if (std::strcmp(argv[i], "--skip-m1") == 0) skip_m1 = true;
         else if (std::strcmp(argv[i], "--skip-256k") == 0) skip_256k = true;
         else if (std::strcmp(argv[i], "--tinker-mamba-q8") == 0) tinker_mamba_q8 = true;
+        else if (std::strcmp(argv[i], "--kv-int8") == 0) kv_int8 = true;
     }
 
     const auto p128 = cascade::read_raw_file<int32_t>(p128_path);
@@ -2826,6 +2832,7 @@ int run_test_ssm_drift(int argc, char** argv) {
     eopts.dynamic_miss_partition = true;
     eopts.track_prefill_counts = true;
     eopts.auto_seed_cache = true;
+    eopts.kv_int8 = kv_int8;
 
     auto compare_f32 = [](const std::vector<float>& a, const std::vector<float>& b,
                           double& cos_out, double& rel_l2_out, double& max_abs_out, int64_t& nf_out) {
@@ -2855,7 +2862,7 @@ int run_test_ssm_drift(int argc, char** argv) {
     std::vector<M1LayerMetric> m1_e2e(n_mamba), m1_iso(n_mamba);
 
     // ---- CHECK M1 (4,096 tokens) ----
-    {
+    if (!skip_m1) {
         std::printf("[ssm-drift] Running Check M1 (4,096 tok: 4x1024 prefill vs 3072+1024 graphed decode)...\n");
         std::fflush(stdout);
         cascade::CascadeEngine eng;
@@ -3195,8 +3202,12 @@ int run_test_kv_integrity(int argc, char** argv) {
     const std::string p256_path = argv[4];
     const std::string needle_path = argv[5];
     std::string out_json_path;
+    bool kv_int8 = false;
+    bool k2_only = false;
     for (int i = 6; i < argc; ++i) {
         if (std::strcmp(argv[i], "--out") == 0 && i + 1 < argc) out_json_path = argv[++i];
+        else if (std::strcmp(argv[i], "--kv-int8") == 0) kv_int8 = true;
+        else if (std::strcmp(argv[i], "--k2-only") == 0) k2_only = true;
     }
 
     const auto p128 = cascade::read_raw_file<int32_t>(p128_path);
@@ -3226,19 +3237,42 @@ int run_test_kv_integrity(int argc, char** argv) {
     eopts.dynamic_miss_partition = true;
     eopts.track_prefill_counts = true;
     eopts.auto_seed_cache = true;
+    eopts.kv_int8 = kv_int8;
 
     auto read_kv_pos = [&](const cascade::CascadeEngine& eng, int aslot, int pos, int max_seq,
                            std::vector<uint16_t>& k_vec, std::vector<uint16_t>& v_vec) {
-        k_vec.resize(static_cast<size_t>(kv_dim));
-        v_vec.resize(static_cast<size_t>(kv_dim));
-        for (int h = 0; h < n_kvh; ++h) {
-            const size_t off = static_cast<size_t>(h) * max_seq * hd + static_cast<size_t>(pos) * hd;
-            CUDA_CHECK(cudaMemcpy(k_vec.data() + static_cast<size_t>(h) * hd,
-                                  eng.state().d_k_cache[aslot] + off,
-                                  static_cast<size_t>(hd) * sizeof(uint16_t), cudaMemcpyDeviceToHost));
-            CUDA_CHECK(cudaMemcpy(v_vec.data() + static_cast<size_t>(h) * hd,
-                                  eng.state().d_v_cache[aslot] + off,
-                                  static_cast<size_t>(hd) * sizeof(uint16_t), cudaMemcpyDeviceToHost));
+        if (!kv_int8) {
+            k_vec.resize(static_cast<size_t>(kv_dim));
+            v_vec.resize(static_cast<size_t>(kv_dim));
+            for (int h = 0; h < n_kvh; ++h) {
+                const size_t off = static_cast<size_t>(h) * max_seq * hd + static_cast<size_t>(pos) * hd;
+                CUDA_CHECK(cudaMemcpy(k_vec.data() + static_cast<size_t>(h) * hd,
+                                      eng.state().d_k_cache[aslot] + off,
+                                      static_cast<size_t>(hd) * sizeof(uint16_t), cudaMemcpyDeviceToHost));
+                CUDA_CHECK(cudaMemcpy(v_vec.data() + static_cast<size_t>(h) * hd,
+                                      eng.state().d_v_cache[aslot] + off,
+                                      static_cast<size_t>(hd) * sizeof(uint16_t), cudaMemcpyDeviceToHost));
+            }
+        } else {
+            // Pack int8_t[kv_dim] (low 8 bits) followed by uint16_t[n_kvh] scales into uint16_t vector
+            k_vec.resize(static_cast<size_t>(kv_dim + n_kvh));
+            v_vec.resize(static_cast<size_t>(kv_dim + n_kvh));
+            std::vector<int8_t> tmp_q(static_cast<size_t>(hd));
+            for (int h = 0; h < n_kvh; ++h) {
+                const size_t off = static_cast<size_t>(h) * max_seq * hd + static_cast<size_t>(pos) * hd;
+                const size_t sc_off = static_cast<size_t>(h) * max_seq + static_cast<size_t>(pos);
+                CUDA_CHECK(cudaMemcpy(tmp_q.data(), eng.state().d_k_cache_q8[aslot] + off,
+                                      static_cast<size_t>(hd) * sizeof(int8_t), cudaMemcpyDeviceToHost));
+                for (int d = 0; d < hd; ++d) k_vec[static_cast<size_t>(h) * hd + d] = static_cast<uint8_t>(tmp_q[d]);
+                CUDA_CHECK(cudaMemcpy(&k_vec[static_cast<size_t>(kv_dim + h)], eng.state().d_k_scale_q8[aslot] + sc_off,
+                                      sizeof(uint16_t), cudaMemcpyDeviceToHost));
+
+                CUDA_CHECK(cudaMemcpy(tmp_q.data(), eng.state().d_v_cache_q8[aslot] + off,
+                                      static_cast<size_t>(hd) * sizeof(int8_t), cudaMemcpyDeviceToHost));
+                for (int d = 0; d < hd; ++d) v_vec[static_cast<size_t>(h) * hd + d] = static_cast<uint8_t>(tmp_q[d]);
+                CUDA_CHECK(cudaMemcpy(&v_vec[static_cast<size_t>(kv_dim + h)], eng.state().d_v_scale_q8[aslot] + sc_off,
+                                      sizeof(uint16_t), cudaMemcpyDeviceToHost));
+            }
         }
     };
 
@@ -3281,16 +3315,35 @@ int run_test_kv_integrity(int argc, char** argv) {
             }
         }
 
-        // 2. Fill unused KV tail [pf_len .. max_seq_len - 1] with BF16 0x7BFF canary across all 6L x 2H
+        // 2. Fill unused KV tail [pf_len .. max_seq_len - 1] with canary across all 6L x 2H
         const int tail_len = max_seq_len - pf_len;
-        std::vector<uint16_t> canary_buf(static_cast<size_t>(tail_len) * hd, 0x7BFFu);
-        for (int a = 0; a < n_attn; ++a) {
-            for (int h = 0; h < n_kvh; ++h) {
-                const size_t off = static_cast<size_t>(h) * max_seq_len * hd + static_cast<size_t>(pf_len) * hd;
-                CUDA_CHECK(cudaMemcpy(eng.state().d_k_cache[a] + off, canary_buf.data(),
-                                      canary_buf.size() * sizeof(uint16_t), cudaMemcpyHostToDevice));
-                CUDA_CHECK(cudaMemcpy(eng.state().d_v_cache[a] + off, canary_buf.data(),
-                                      canary_buf.size() * sizeof(uint16_t), cudaMemcpyHostToDevice));
+        if (!kv_int8) {
+            std::vector<uint16_t> canary_buf(static_cast<size_t>(tail_len) * hd, 0x7BFFu);
+            for (int a = 0; a < n_attn; ++a) {
+                for (int h = 0; h < n_kvh; ++h) {
+                    const size_t off = static_cast<size_t>(h) * max_seq_len * hd + static_cast<size_t>(pf_len) * hd;
+                    CUDA_CHECK(cudaMemcpy(eng.state().d_k_cache[a] + off, canary_buf.data(),
+                                          canary_buf.size() * sizeof(uint16_t), cudaMemcpyHostToDevice));
+                    CUDA_CHECK(cudaMemcpy(eng.state().d_v_cache[a] + off, canary_buf.data(),
+                                          canary_buf.size() * sizeof(uint16_t), cudaMemcpyHostToDevice));
+                }
+            }
+        } else {
+            std::vector<int8_t> canary_q(static_cast<size_t>(tail_len) * hd, static_cast<int8_t>(-128));
+            std::vector<uint16_t> canary_sc(static_cast<size_t>(tail_len), 0x7BFFu);
+            for (int a = 0; a < n_attn; ++a) {
+                for (int h = 0; h < n_kvh; ++h) {
+                    const size_t off = static_cast<size_t>(h) * max_seq_len * hd + static_cast<size_t>(pf_len) * hd;
+                    const size_t sc_off = static_cast<size_t>(h) * max_seq_len + static_cast<size_t>(pf_len);
+                    CUDA_CHECK(cudaMemcpy(eng.state().d_k_cache_q8[a] + off, canary_q.data(),
+                                          canary_q.size() * sizeof(int8_t), cudaMemcpyHostToDevice));
+                    CUDA_CHECK(cudaMemcpy(eng.state().d_v_cache_q8[a] + off, canary_q.data(),
+                                          canary_q.size() * sizeof(int8_t), cudaMemcpyHostToDevice));
+                    CUDA_CHECK(cudaMemcpy(eng.state().d_k_scale_q8[a] + sc_off, canary_sc.data(),
+                                          canary_sc.size() * sizeof(uint16_t), cudaMemcpyHostToDevice));
+                    CUDA_CHECK(cudaMemcpy(eng.state().d_v_scale_q8[a] + sc_off, canary_sc.data(),
+                                          canary_sc.size() * sizeof(uint16_t), cudaMemcpyHostToDevice));
+                }
             }
         }
         CUDA_CHECK(cudaDeviceSynchronize());
@@ -3333,24 +3386,54 @@ int run_test_kv_integrity(int argc, char** argv) {
         }
         CUDA_CHECK(cudaDeviceSynchronize());
 
-        // 4. Scan ALL [0 .. pf_len + dec_steps - 1] for non-finite BF16 and ALL [pf_len + dec_steps .. max_seq_len - 1] for 0x7BFF canary!
+        // 4. Scan ALL [0 .. pf_len + dec_steps - 1] for non-finite values and ALL [pf_len + dec_steps .. max_seq_len - 1] for intact canary!
         const int valid_end = pf_len + dec_steps;
         int64_t valid_nf = 0;
         int64_t canary_bad = 0;
         const size_t head_elems = static_cast<size_t>(max_seq_len) * hd;
-        std::vector<uint16_t> h_kv(head_elems);
-        for (int a = 0; a < n_attn; ++a) {
-            for (int is_v = 0; is_v < 2; ++is_v) {
-                const cascade::bf16_t* d_buf = is_v ? eng.state().d_v_cache[a] : eng.state().d_k_cache[a];
-                for (int h = 0; h < n_kvh; ++h) {
-                    CUDA_CHECK(cudaMemcpy(h_kv.data(), d_buf + static_cast<size_t>(h) * head_elems,
-                                          head_elems * sizeof(uint16_t), cudaMemcpyDeviceToHost));
-                    const size_t valid_cnt = static_cast<size_t>(valid_end) * hd;
-                    for (size_t i = 0; i < valid_cnt; ++i) {
-                        if ((h_kv[i] & 0x7F80u) == 0x7F80u) ++valid_nf;
+        if (!kv_int8) {
+            std::vector<uint16_t> h_kv(head_elems);
+            for (int a = 0; a < n_attn; ++a) {
+                for (int is_v = 0; is_v < 2; ++is_v) {
+                    const cascade::bf16_t* d_buf = is_v ? eng.state().d_v_cache[a] : eng.state().d_k_cache[a];
+                    for (int h = 0; h < n_kvh; ++h) {
+                        CUDA_CHECK(cudaMemcpy(h_kv.data(), d_buf + static_cast<size_t>(h) * head_elems,
+                                              head_elems * sizeof(uint16_t), cudaMemcpyDeviceToHost));
+                        const size_t valid_cnt = static_cast<size_t>(valid_end) * hd;
+                        for (size_t i = 0; i < valid_cnt; ++i) {
+                            if ((h_kv[i] & 0x7F80u) == 0x7F80u) ++valid_nf;
+                        }
+                        for (size_t i = valid_cnt; i < head_elems; ++i) {
+                            if (h_kv[i] != 0x7BFFu) ++canary_bad;
+                        }
                     }
-                    for (size_t i = valid_cnt; i < head_elems; ++i) {
-                        if (h_kv[i] != 0x7BFFu) ++canary_bad;
+                }
+            }
+        } else {
+            std::vector<int8_t> h_q(head_elems);
+            std::vector<uint16_t> h_sc(static_cast<size_t>(max_seq_len));
+            for (int a = 0; a < n_attn; ++a) {
+                for (int is_v = 0; is_v < 2; ++is_v) {
+                    const int8_t* d_q = is_v ? eng.state().d_v_cache_q8[a] : eng.state().d_k_cache_q8[a];
+                    const uint16_t* d_sc = is_v ? eng.state().d_v_scale_q8[a] : eng.state().d_k_scale_q8[a];
+                    for (int h = 0; h < n_kvh; ++h) {
+                        CUDA_CHECK(cudaMemcpy(h_q.data(), d_q + static_cast<size_t>(h) * head_elems,
+                                              head_elems * sizeof(int8_t), cudaMemcpyDeviceToHost));
+                        CUDA_CHECK(cudaMemcpy(h_sc.data(), d_sc + static_cast<size_t>(h) * max_seq_len,
+                                              static_cast<size_t>(max_seq_len) * sizeof(uint16_t), cudaMemcpyDeviceToHost));
+                        const size_t valid_cnt = static_cast<size_t>(valid_end) * hd;
+                        for (size_t i = 0; i < valid_cnt; ++i) {
+                            if (h_q[i] == static_cast<int8_t>(-128)) ++valid_nf; // canary leaked into valid region
+                        }
+                        for (size_t i = valid_cnt; i < head_elems; ++i) {
+                            if (h_q[i] != static_cast<int8_t>(-128)) ++canary_bad;
+                        }
+                        for (int p = 0; p < valid_end; ++p) {
+                            if ((h_sc[p] & 0x7C00u) == 0x7C00u) ++valid_nf; // NaN/Inf FP16 scale
+                        }
+                        for (int p = valid_end; p < max_seq_len; ++p) {
+                            if (h_sc[p] != 0x7BFFu) ++canary_bad;
+                        }
                     }
                 }
             }
@@ -3360,16 +3443,17 @@ int run_test_kv_integrity(int argc, char** argv) {
         int64_t bnd_mm = 0;
         std::vector<std::vector<uint16_t>> dlast_k_read(n_attn), dlast_v_read(n_attn);
         std::vector<uint16_t> rk, rv;
+        const size_t snap_len = kv_int8 ? static_cast<size_t>(kv_dim + n_kvh) : static_cast<size_t>(kv_dim);
         for (int a = 0; a < n_attn; ++a) {
             for (size_t pi = 0; pi < pf_positions.size(); ++pi) {
                 read_kv_pos(eng, a, pf_positions[pi], max_seq_len, rk, rv);
-                for (int i = 0; i < kv_dim; ++i) {
+                for (size_t i = 0; i < snap_len; ++i) {
                     if (rk[i] != pf_k_snap[a][pi][i]) ++bnd_mm;
                     if (rv[i] != pf_v_snap[a][pi][i]) ++bnd_mm;
                 }
             }
             read_kv_pos(eng, a, pf_len, max_seq_len, rk, rv);
-            for (int i = 0; i < kv_dim; ++i) {
+            for (size_t i = 0; i < snap_len; ++i) {
                 if (rk[i] != d0_k_snap[a][i]) ++bnd_mm;
                 if (rv[i] != d0_v_snap[a][i]) ++bnd_mm;
             }
@@ -3377,7 +3461,7 @@ int run_test_kv_integrity(int argc, char** argv) {
         }
 
         // 6. Independently recompute K_t, V_t for pos = valid_end - 1 using saved pre-step-511 state + project_attn_kv_t1
-        //    and compare BIT-EXACTLY (0.00e+00) against graphed kv_cache_append_bf16 readback!
+        //    and compare BIT-EXACTLY (0.00e+00) against graphed kv_cache_append readback!
         int64_t recomp_mm = 0;
         for (int m = 0; m < cfg.num_mamba_layers; ++m) {
             CUDA_CHECK(cudaMemcpy(eng.state().d_ssm_state[m], saved_ssm[m].data(), ssm_elems * sizeof(float), cudaMemcpyHostToDevice));
@@ -3400,16 +3484,57 @@ int run_test_kv_integrity(int argc, char** argv) {
         eng.forward_tokens(&last_dec_tok, 1, logits, nullptr, &hooks);
         cascade::bf16_t* d_x_tmp = nullptr;
         CUDA_CHECK(cudaMalloc(&d_x_tmp, static_cast<size_t>(cfg.hidden_size) * sizeof(cascade::bf16_t)));
+        cascade::bf16_t *d_k_tmp = nullptr, *d_v_tmp = nullptr;
+        int8_t *d_kq_tmp = nullptr, *d_vq_tmp = nullptr;
+        uint16_t *d_ks_tmp = nullptr, *d_vs_tmp = nullptr;
+        if (kv_int8) {
+            CUDA_CHECK(cudaMalloc(&d_k_tmp, static_cast<size_t>(kv_dim) * sizeof(cascade::bf16_t)));
+            CUDA_CHECK(cudaMalloc(&d_v_tmp, static_cast<size_t>(kv_dim) * sizeof(cascade::bf16_t)));
+            CUDA_CHECK(cudaMalloc(&d_kq_tmp, static_cast<size_t>(kv_dim) * sizeof(int8_t)));
+            CUDA_CHECK(cudaMalloc(&d_vq_tmp, static_cast<size_t>(kv_dim) * sizeof(int8_t)));
+            CUDA_CHECK(cudaMalloc(&d_ks_tmp, static_cast<size_t>(n_kvh) * sizeof(uint16_t)));
+            CUDA_CHECK(cudaMalloc(&d_vs_tmp, static_cast<size_t>(n_kvh) * sizeof(uint16_t)));
+        }
         for (int a = 0; a < n_attn; ++a) {
             CUDA_CHECK(cudaMemcpy(d_x_tmp, attn_x_in[a].data(), static_cast<size_t>(cfg.hidden_size) * sizeof(uint16_t), cudaMemcpyHostToDevice));
             CUDA_CHECK(cudaDeviceSynchronize());
             eng.project_attn_kv_t1(attn_lidx[a], d_x_tmp, rk, rv);
-            for (int i = 0; i < kv_dim; ++i) {
-                if (rk[i] != dlast_k_read[a][i]) ++recomp_mm;
-                if (rv[i] != dlast_v_read[a][i]) ++recomp_mm;
+            if (!kv_int8) {
+                for (int i = 0; i < kv_dim; ++i) {
+                    if (rk[i] != dlast_k_read[a][i]) ++recomp_mm;
+                    if (rv[i] != dlast_v_read[a][i]) ++recomp_mm;
+                }
+            } else {
+                CUDA_CHECK(cudaMemcpy(d_k_tmp, rk.data(), static_cast<size_t>(kv_dim) * sizeof(uint16_t), cudaMemcpyHostToDevice));
+                CUDA_CHECK(cudaMemcpy(d_v_tmp, rv.data(), static_cast<size_t>(kv_dim) * sizeof(uint16_t), cudaMemcpyHostToDevice));
+                cascade::kernels::kv_cache_append_q8_bf16(d_k_tmp, d_v_tmp, d_kq_tmp, d_vq_tmp, d_ks_tmp, d_vs_tmp,
+                                                          1, 0, 1, n_kvh, hd, nullptr);
+                CUDA_CHECK(cudaDeviceSynchronize());
+                std::vector<int8_t> hkq(static_cast<size_t>(kv_dim)), hvq(static_cast<size_t>(kv_dim));
+                std::vector<uint16_t> hks(static_cast<size_t>(n_kvh)), hvs(static_cast<size_t>(n_kvh));
+                CUDA_CHECK(cudaMemcpy(hkq.data(), d_kq_tmp, static_cast<size_t>(kv_dim) * sizeof(int8_t), cudaMemcpyDeviceToHost));
+                CUDA_CHECK(cudaMemcpy(hvq.data(), d_vq_tmp, static_cast<size_t>(kv_dim) * sizeof(int8_t), cudaMemcpyDeviceToHost));
+                CUDA_CHECK(cudaMemcpy(hks.data(), d_ks_tmp, static_cast<size_t>(n_kvh) * sizeof(uint16_t), cudaMemcpyDeviceToHost));
+                CUDA_CHECK(cudaMemcpy(hvs.data(), d_vs_tmp, static_cast<size_t>(n_kvh) * sizeof(uint16_t), cudaMemcpyDeviceToHost));
+                for (int i = 0; i < kv_dim; ++i) {
+                    if (static_cast<uint8_t>(hkq[i]) != dlast_k_read[a][i]) ++recomp_mm;
+                    if (static_cast<uint8_t>(hvq[i]) != dlast_v_read[a][i]) ++recomp_mm;
+                }
+                for (int h = 0; h < n_kvh; ++h) {
+                    if (hks[h] != dlast_k_read[a][static_cast<size_t>(kv_dim + h)]) ++recomp_mm;
+                    if (hvs[h] != dlast_v_read[a][static_cast<size_t>(kv_dim + h)]) ++recomp_mm;
+                }
             }
         }
         CUDA_CHECK(cudaFree(d_x_tmp));
+        if (kv_int8) {
+            CUDA_CHECK(cudaFree(d_k_tmp));
+            CUDA_CHECK(cudaFree(d_v_tmp));
+            CUDA_CHECK(cudaFree(d_kq_tmp));
+            CUDA_CHECK(cudaFree(d_vq_tmp));
+            CUDA_CHECK(cudaFree(d_ks_tmp));
+            CUDA_CHECK(cudaFree(d_vs_tmp));
+        }
         eng.release();
 
         std::vector<int> all_pos = pf_positions;
@@ -3426,8 +3551,10 @@ int run_test_kv_integrity(int argc, char** argv) {
     };
 
     std::vector<K1Result> k1_results;
-    k1_results.push_back(run_k1_tier("128k", p128, 131072, 1024, 512, {0, 1023, 32767, static_cast<int>(p128.size()) - 1}));
-    k1_results.push_back(run_k1_tier("256k", p256, 262144, 512, 512, {0, 1023, 32767, 131071, static_cast<int>(p256.size()) - 1}));
+    if (!k2_only) {
+        k1_results.push_back(run_k1_tier("128k", p128, 131072, 1024, 512, {0, 1023, 32767, static_cast<int>(p128.size()) - 1}));
+        k1_results.push_back(run_k1_tier("256k", p256, 262144, 512, 512, {0, 1023, 32767, 131071, static_cast<int>(p256.size()) - 1}));
+    }
 
     // ---- CHECK K2: 10/10 Multi-Split Passkey Needle Retrieval ----
     struct K2CaseResult {
@@ -4288,6 +4415,271 @@ int run_test_spec_verify(int argc, char** argv) {
     return 0;
 }
 
+int run_test_kv_int8() {
+    auto f16_bits_to_f32 = [](uint16_t h) -> float {
+        const uint32_t s = static_cast<uint32_t>(h & 0x8000u) << 16;
+        const uint32_t e = (h >> 10) & 0x1Fu;
+        const uint32_t m = h & 0x03FFu;
+        uint32_t bits = 0;
+        if (e == 0) {
+            if (m == 0) bits = s;
+            else {
+                uint32_t mm = m, ee = 127 - 14;
+                while ((mm & 0x0400u) == 0) { mm <<= 1; --ee; }
+                mm &= 0x03FFu;
+                bits = s | (ee << 23) | (mm << 13);
+            }
+        } else if (e == 31) {
+            bits = s | 0x7F800000u | (m << 13);
+        } else {
+            bits = s | ((e + (127 - 15)) << 23) | (m << 13);
+        }
+        float f = 0.0f;
+        std::memcpy(&f, &bits, 4);
+        return f;
+    };
+    auto bf16_to_f32 = [](uint16_t b) -> float {
+        uint32_t u = static_cast<uint32_t>(b) << 16;
+        float f = 0.0f;
+        std::memcpy(&f, &u, 4);
+        return f;
+    };
+    auto f32_to_bf16 = [](float f) -> uint16_t {
+        uint32_t u = 0;
+        std::memcpy(&u, &f, 4);
+        u += 0x7FFFu + ((u >> 16) & 1u);
+        return static_cast<uint16_t>(u >> 16);
+    };
+
+    const int n_qh = 32, n_kvh = 2, hd = 128, max_seq = 4096, num_splits = 69;
+    const float scale = 1.0f / std::sqrt(static_cast<float>(hd));
+    bool all_ok = true;
+
+    std::mt19937 rng(42);
+    std::normal_distribution<float> dist(0.0f, 1.0f);
+
+    // 1. Verify kv_cache_append_q8_bf16 + gqa_flash_decode_q8_bf16 vs exact FP32 dequant reference!
+    std::vector<uint16_t> h_k_in(static_cast<size_t>(max_seq) * n_kvh * hd);
+    std::vector<uint16_t> h_v_in(static_cast<size_t>(max_seq) * n_kvh * hd);
+    for (size_t i = 0; i < h_k_in.size(); ++i) {
+        // Vary scale per token-head to exercise FP16 scale range!
+        const int tok = static_cast<int>(i / (n_kvh * hd));
+        const float amp = (tok % 7 == 0) ? 4.0f : ((tok % 11 == 0) ? 0.05f : 1.0f);
+        h_k_in[i] = f32_to_bf16(dist(rng) * amp);
+        h_v_in[i] = f32_to_bf16(dist(rng) * amp);
+    }
+
+    cascade::bf16_t *d_k_in = nullptr, *d_v_in = nullptr, *d_q = nullptr, *d_out = nullptr;
+    int8_t *d_kq = nullptr, *d_vq = nullptr;
+    uint16_t *d_ks = nullptr, *d_vs = nullptr;
+    int32_t *d_past = nullptr;
+    float *d_sm = nullptr, *d_sl = nullptr, *d_sacc = nullptr;
+    CUDA_CHECK(cudaMalloc(&d_k_in, h_k_in.size() * sizeof(uint16_t)));
+    CUDA_CHECK(cudaMalloc(&d_v_in, h_v_in.size() * sizeof(uint16_t)));
+    CUDA_CHECK(cudaMalloc(&d_kq, static_cast<size_t>(n_kvh) * max_seq * hd * sizeof(int8_t)));
+    CUDA_CHECK(cudaMalloc(&d_vq, static_cast<size_t>(n_kvh) * max_seq * hd * sizeof(int8_t)));
+    CUDA_CHECK(cudaMalloc(&d_ks, static_cast<size_t>(n_kvh) * max_seq * sizeof(uint16_t)));
+    CUDA_CHECK(cudaMalloc(&d_vs, static_cast<size_t>(n_kvh) * max_seq * sizeof(uint16_t)));
+    CUDA_CHECK(cudaMalloc(&d_q, static_cast<size_t>(128) * n_qh * hd * sizeof(uint16_t)));
+    CUDA_CHECK(cudaMalloc(&d_out, static_cast<size_t>(128) * n_qh * hd * sizeof(uint16_t)));
+    CUDA_CHECK(cudaMalloc(&d_past, sizeof(int32_t)));
+    CUDA_CHECK(cudaMalloc(&d_sm, static_cast<size_t>(n_qh) * num_splits * sizeof(float)));
+    CUDA_CHECK(cudaMalloc(&d_sl, static_cast<size_t>(n_qh) * num_splits * sizeof(float)));
+    CUDA_CHECK(cudaMalloc(&d_sacc, static_cast<size_t>(n_qh) * num_splits * hd * sizeof(float)));
+
+    CUDA_CHECK(cudaMemcpy(d_k_in, h_k_in.data(), h_k_in.size() * sizeof(uint16_t), cudaMemcpyHostToDevice));
+    CUDA_CHECK(cudaMemcpy(d_v_in, h_v_in.data(), h_v_in.size() * sizeof(uint16_t), cudaMemcpyHostToDevice));
+    cascade::kernels::kv_cache_append_q8_bf16(d_k_in, d_v_in, d_kq, d_vq, d_ks, d_vs, max_seq, 0, max_seq, n_kvh, hd, nullptr);
+    CUDA_CHECK(cudaDeviceSynchronize());
+
+    std::vector<int8_t> h_kq(static_cast<size_t>(n_kvh) * max_seq * hd), h_vq(static_cast<size_t>(n_kvh) * max_seq * hd);
+    std::vector<uint16_t> h_ks(static_cast<size_t>(n_kvh) * max_seq), h_vs(static_cast<size_t>(n_kvh) * max_seq);
+    CUDA_CHECK(cudaMemcpy(h_kq.data(), d_kq, h_kq.size(), cudaMemcpyDeviceToHost));
+    CUDA_CHECK(cudaMemcpy(h_vq.data(), d_vq, h_vq.size(), cudaMemcpyDeviceToHost));
+    CUDA_CHECK(cudaMemcpy(h_ks.data(), d_ks, h_ks.size() * 2, cudaMemcpyDeviceToHost));
+    CUDA_CHECK(cudaMemcpy(h_vs.data(), d_vs, h_vs.size() * 2, cudaMemcpyDeviceToHost));
+
+    // Check quantization fidelity of k_q8/v_q8 vs original BF16
+    double k_diff2 = 0.0, k_ref2 = 0.0;
+    int bad_i8 = 0;
+    for (int t = 0; t < max_seq; ++t) {
+        for (int h = 0; h < n_kvh; ++h) {
+            const float sc = f16_bits_to_f32(h_ks[static_cast<size_t>(h) * max_seq + t]);
+            for (int d = 0; d < hd; ++d) {
+                const int8_t qv = h_kq[(static_cast<size_t>(h) * max_seq + t) * hd + d];
+                if (qv == static_cast<int8_t>(-128)) ++bad_i8;
+                const float orig = bf16_to_f32(h_k_in[(static_cast<size_t>(t) * n_kvh + h) * hd + d]);
+                const float deq = static_cast<float>(qv) * sc;
+                k_diff2 += static_cast<double>(deq - orig) * (deq - orig);
+                k_ref2 += static_cast<double>(orig) * orig;
+            }
+        }
+    }
+    const double q_rl2 = std::sqrt(k_diff2 / k_ref2);
+    std::printf("[test-kv-int8] quantize_q8: rel_l2=%.5f bad_i8(-128)=%d -> %s\n",
+                q_rl2, bad_i8, (q_rl2 < 0.008 && bad_i8 == 0) ? "PASS" : "FAIL");
+    if (q_rl2 >= 0.008 || bad_i8 != 0) all_ok = false;
+
+    // 2. Verify gqa_flash_decode_q8_bf16 vs exact FP32 reference over the quantized (h_kq, h_ks, h_vq, h_vs)!
+    std::vector<uint16_t> h_q(static_cast<size_t>(128) * n_qh * hd);
+    for (auto& x : h_q) x = f32_to_bf16(dist(rng));
+    CUDA_CHECK(cudaMemcpy(d_q, h_q.data(), h_q.size() * 2, cudaMemcpyHostToDevice));
+
+    for (int seq_len : {1, 15, 16, 17, 513, 4096}) {
+        const int32_t past = seq_len - 1;
+        CUDA_CHECK(cudaMemcpy(d_past, &past, sizeof(int32_t), cudaMemcpyHostToDevice));
+        cascade::kernels::gqa_flash_decode_q8_bf16(
+            d_q, d_kq, d_vq, d_ks, d_vs, d_out, d_past, max_seq, n_qh, n_kvh, hd, scale,
+            d_sm, d_sl, d_sacc, num_splits, nullptr);
+        CUDA_CHECK(cudaDeviceSynchronize());
+        std::vector<uint16_t> h_got(static_cast<size_t>(n_qh) * hd);
+        CUDA_CHECK(cudaMemcpy(h_got.data(), d_out, h_got.size() * 2, cudaMemcpyDeviceToHost));
+
+        double diff2 = 0.0, ref2 = 0.0, max_abs = 0.0;
+        for (int qh = 0; qh < n_qh; ++qh) {
+            const int kvh = qh / 16;
+            std::vector<double> scores(seq_len);
+            double smax = -1e300;
+            for (int j = 0; j < seq_len; ++j) {
+                double dot = 0.0;
+                const int8_t* kp = &h_kq[(static_cast<size_t>(kvh) * max_seq + j) * hd];
+                const double ksc = f16_bits_to_f32(h_ks[static_cast<size_t>(kvh) * max_seq + j]);
+                for (int d = 0; d < hd; ++d) dot += static_cast<double>(bf16_to_f32(h_q[qh * hd + d])) * static_cast<double>(kp[d]);
+                scores[j] = dot * ksc * scale;
+                if (scores[j] > smax) smax = scores[j];
+            }
+            double lsum = 0.0;
+            std::vector<double> out_d(hd, 0.0);
+            for (int j = 0; j < seq_len; ++j) {
+                const double p = std::exp(scores[j] - smax);
+                lsum += p;
+                const int8_t* vp = &h_vq[(static_cast<size_t>(kvh) * max_seq + j) * hd];
+                const double pv = p * f16_bits_to_f32(h_vs[static_cast<size_t>(kvh) * max_seq + j]);
+                for (int d = 0; d < hd; ++d) out_d[d] += pv * static_cast<double>(vp[d]);
+            }
+            for (int d = 0; d < hd; ++d) {
+                const double ref = out_d[d] / lsum;
+                const double got = bf16_to_f32(h_got[qh * hd + d]);
+                const double ad = std::fabs(got - ref);
+                if (ad > max_abs) max_abs = ad;
+                diff2 += (got - ref) * (got - ref);
+                ref2 += ref * ref;
+            }
+        }
+        const double rl2 = std::sqrt(diff2 / ref2);
+        const bool ok = (rl2 < 4e-3);
+        if (!ok) all_ok = false;
+        std::printf("[test-kv-int8] flash_decode_q8 seq=%4d: rel_l2=%.3e max_abs=%.3e -> %s\n",
+                    seq_len, rl2, max_abs, ok ? "PASS" : "FAIL");
+    }
+
+    // 3. Verify gqa_causal_attention_q8_bf16 (prefill) vs exact FP32 reference!
+    for (auto [T, past] : std::vector<std::pair<int,int>>{{1, 0}, {7, 17}, {33, 64}, {64, 128}}) {
+        cascade::kernels::gqa_causal_attention_q8_bf16(
+            d_q, d_kq, d_vq, d_ks, d_vs, d_out, T, past, max_seq, n_qh, n_kvh, hd, scale, nullptr);
+        CUDA_CHECK(cudaDeviceSynchronize());
+        std::vector<uint16_t> h_got(static_cast<size_t>(T) * n_qh * hd);
+        CUDA_CHECK(cudaMemcpy(h_got.data(), d_out, h_got.size() * 2, cudaMemcpyDeviceToHost));
+
+        double diff2 = 0.0, ref2 = 0.0, max_abs = 0.0;
+        for (int t = 0; t < T; ++t) {
+            const int vlen = past + t + 1;
+            for (int qh = 0; qh < n_qh; ++qh) {
+                const int kvh = qh / 16;
+                std::vector<double> scores(vlen);
+                double smax = -1e300;
+                for (int j = 0; j < vlen; ++j) {
+                    double dot = 0.0;
+                    const int8_t* kp = &h_kq[(static_cast<size_t>(kvh) * max_seq + j) * hd];
+                    const double ksc = f16_bits_to_f32(h_ks[static_cast<size_t>(kvh) * max_seq + j]);
+                    for (int d = 0; d < hd; ++d) dot += static_cast<double>(bf16_to_f32(h_q[(t * n_qh + qh) * hd + d])) * static_cast<double>(kp[d]);
+                    scores[j] = dot * ksc * scale;
+                    if (scores[j] > smax) smax = scores[j];
+                }
+                double lsum = 0.0;
+                std::vector<double> out_d(hd, 0.0);
+                for (int j = 0; j < vlen; ++j) {
+                    const double p = std::exp(scores[j] - smax);
+                    lsum += p;
+                    const int8_t* vp = &h_vq[(static_cast<size_t>(kvh) * max_seq + j) * hd];
+                    const double pv = p * f16_bits_to_f32(h_vs[static_cast<size_t>(kvh) * max_seq + j]);
+                    for (int d = 0; d < hd; ++d) out_d[d] += pv * static_cast<double>(vp[d]);
+                }
+                for (int d = 0; d < hd; ++d) {
+                    const double ref = out_d[d] / lsum;
+                    const double got = bf16_to_f32(h_got[(t * n_qh + qh) * hd + d]);
+                    const double ad = std::fabs(got - ref);
+                    if (ad > max_abs) max_abs = ad;
+                    diff2 += (got - ref) * (got - ref);
+                    ref2 += ref * ref;
+                }
+            }
+        }
+        const double rl2 = std::sqrt(diff2 / ref2);
+        const bool ok = (rl2 < 4e-3);
+        if (!ok) all_ok = false;
+        std::printf("[test-kv-int8] flash_prefill_q8 T=%2d past=%3d: rel_l2=%.3e max_abs=%.3e -> %s\n",
+                    T, past, rl2, max_abs, ok ? "PASS" : "FAIL");
+    }
+
+    CUDA_CHECK(cudaFree(d_k_in)); CUDA_CHECK(cudaFree(d_v_in));
+    CUDA_CHECK(cudaFree(d_kq)); CUDA_CHECK(cudaFree(d_vq));
+    CUDA_CHECK(cudaFree(d_ks)); CUDA_CHECK(cudaFree(d_vs));
+
+    // 4. Isolated FlashDecoding bandwidth microbench: f16 vs int8 at 128k & 256k (single layer, 6x = full model)!
+    for (int L : {131072, 262144}) {
+        cascade::bf16_t *d_kf = nullptr, *d_vf = nullptr;
+        CUDA_CHECK(cudaMalloc(&d_kf, static_cast<size_t>(n_kvh) * L * hd * 2));
+        CUDA_CHECK(cudaMalloc(&d_vf, static_cast<size_t>(n_kvh) * L * hd * 2));
+        CUDA_CHECK(cudaMemset(d_kf, 0x3C, static_cast<size_t>(n_kvh) * L * hd * 2));
+        CUDA_CHECK(cudaMemset(d_vf, 0x3C, static_cast<size_t>(n_kvh) * L * hd * 2));
+        int8_t *d_kq2 = nullptr, *d_vq2 = nullptr;
+        uint16_t *d_ks2 = nullptr, *d_vs2 = nullptr;
+        CUDA_CHECK(cudaMalloc(&d_kq2, static_cast<size_t>(n_kvh) * L * hd));
+        CUDA_CHECK(cudaMalloc(&d_vq2, static_cast<size_t>(n_kvh) * L * hd));
+        CUDA_CHECK(cudaMalloc(&d_ks2, static_cast<size_t>(n_kvh) * L * 2));
+        CUDA_CHECK(cudaMalloc(&d_vs2, static_cast<size_t>(n_kvh) * L * 2));
+        CUDA_CHECK(cudaMemset(d_kq2, 1, static_cast<size_t>(n_kvh) * L * hd));
+        CUDA_CHECK(cudaMemset(d_vq2, 1, static_cast<size_t>(n_kvh) * L * hd));
+        CUDA_CHECK(cudaMemset(d_ks2, 0x3C, static_cast<size_t>(n_kvh) * L * 2));
+        CUDA_CHECK(cudaMemset(d_vs2, 0x3C, static_cast<size_t>(n_kvh) * L * 2));
+
+        const int32_t past = L - 1;
+        CUDA_CHECK(cudaMemcpy(d_past, &past, 4, cudaMemcpyHostToDevice));
+        cudaEvent_t e0, e1;
+        CUDA_CHECK(cudaEventCreate(&e0)); CUDA_CHECK(cudaEventCreate(&e1));
+
+        for (int w = 0; w < 5; ++w)
+            cascade::kernels::gqa_flash_decode_bf16(d_q, d_kf, d_vf, d_out, d_past, L, n_qh, n_kvh, hd, scale, d_sm, d_sl, d_sacc, num_splits, nullptr);
+        CUDA_CHECK(cudaEventRecord(e0));
+        for (int i = 0; i < 40; ++i)
+            cascade::kernels::gqa_flash_decode_bf16(d_q, d_kf, d_vf, d_out, d_past, L, n_qh, n_kvh, hd, scale, d_sm, d_sl, d_sacc, num_splits, nullptr);
+        CUDA_CHECK(cudaEventRecord(e1)); CUDA_CHECK(cudaEventSynchronize(e1));
+        float ms_f16 = 0.0f; CUDA_CHECK(cudaEventElapsedTime(&ms_f16, e0, e1)); ms_f16 /= 40.0f;
+
+        for (int w = 0; w < 5; ++w)
+            cascade::kernels::gqa_flash_decode_q8_bf16(d_q, d_kq2, d_vq2, d_ks2, d_vs2, d_out, d_past, L, n_qh, n_kvh, hd, scale, d_sm, d_sl, d_sacc, num_splits, nullptr);
+        CUDA_CHECK(cudaEventRecord(e0));
+        for (int i = 0; i < 40; ++i)
+            cascade::kernels::gqa_flash_decode_q8_bf16(d_q, d_kq2, d_vq2, d_ks2, d_vs2, d_out, d_past, L, n_qh, n_kvh, hd, scale, d_sm, d_sl, d_sacc, num_splits, nullptr);
+        CUDA_CHECK(cudaEventRecord(e1)); CUDA_CHECK(cudaEventSynchronize(e1));
+        float ms_q8 = 0.0f; CUDA_CHECK(cudaEventElapsedTime(&ms_q8, e0, e1)); ms_q8 /= 40.0f;
+
+        const double gb_f16 = (static_cast<double>(n_kvh) * L * hd * 4) / (ms_f16 * 1e6);
+        const double gb_q8  = (static_cast<double>(n_kvh) * L * (hd * 2 + 4)) / (ms_q8 * 1e6);
+        std::printf("[test-kv-int8] bench seq=%6d (1L / 6L): f16=%.3f ms (6L=%.2f ms, %.1f GB/s) | q8=%.3f ms (6L=%.2f ms, %.1f GB/s) | speedup=%.2fx\n",
+                    L, ms_f16, ms_f16 * 6.0f, gb_f16, ms_q8, ms_q8 * 6.0f, gb_q8, ms_f16 / ms_q8);
+        CUDA_CHECK(cudaEventDestroy(e0)); CUDA_CHECK(cudaEventDestroy(e1));
+        CUDA_CHECK(cudaFree(d_kf)); CUDA_CHECK(cudaFree(d_vf));
+        CUDA_CHECK(cudaFree(d_kq2)); CUDA_CHECK(cudaFree(d_vq2));
+        CUDA_CHECK(cudaFree(d_ks2)); CUDA_CHECK(cudaFree(d_vs2));
+    }
+
+    CUDA_CHECK(cudaFree(d_q)); CUDA_CHECK(cudaFree(d_out)); CUDA_CHECK(cudaFree(d_past));
+    CUDA_CHECK(cudaFree(d_sm)); CUDA_CHECK(cudaFree(d_sl)); CUDA_CHECK(cudaFree(d_sacc));
+    return all_ok ? 0 : 1;
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -4337,6 +4729,7 @@ int main(int argc, char** argv) {
                 else if (std::strcmp(argv[i], "--tinker-k4-renorm") == 0) eopts.tinker_k4_renorm = true;
                 else if (std::strcmp(argv[i], "--tinker-dynamic-tau") == 0 && i + 1 < argc) eopts.tinker_dynamic_tau = std::strtof(argv[++i], nullptr);
                 else if (std::strcmp(argv[i], "--tinker-dump-routing") == 0 && i + 1 < argc) tinker_dump_dir = argv[++i];
+                else if (std::strcmp(argv[i], "--kv-int8") == 0) eopts.kv_int8 = true;
             }
             return run_eval_teacher_forced(argv[2], argv[3], argv[4], eopts, pin_exp, pin_emb,
                                            tinker_mamba_q8, tinker_cpu_shadow_bits, tinker_dump_dir);
@@ -4355,6 +4748,9 @@ int main(int argc, char** argv) {
         }
         if (argc >= 3 && std::strcmp(argv[1], "--test-spec-verify") == 0) {
             return run_test_spec_verify(argc, argv);
+        }
+        if (argc >= 2 && std::strcmp(argv[1], "--test-kv-int8") == 0) {
+            return run_test_kv_int8();
         }
         if (argc >= 3 && std::strcmp(argv[1], "--test-iq4-gemv") == 0) {
             return run_test_iq4_gemv(argv[2]);

@@ -89,7 +89,10 @@ void CascadeEngine::init(const ModelWeights& weights, int max_seq_len, int max_c
     CUDA_CHECK(cudaEventCreate(&ev_prof_a_));
     CUDA_CHECK(cudaEventCreate(&ev_prof_b_));
 
-    state_.allocate(weights_->config(), max_seq_len);
+    if (opts_.kv_int8 && opts_.spec_ngram) {
+        throw std::runtime_error("CascadeEngine::init: --kv-int8 cannot currently be combined with --spec-ngram");
+    }
+    state_.allocate(weights_->config(), max_seq_len, opts_.kv_int8);
 
     const auto& cfg = weights_->config();
     const int H = cfg.hidden_size;
@@ -670,14 +673,29 @@ void CascadeEngine::init_decode_graphs() {
                         kernels::gemv_bf16_sm86(d_norm_buf_, lw.d_k_proj, d_k_, kv_dim, H, false, nullptr, compute_stream_);
                         kernels::gemv_bf16_sm86(d_norm_buf_, lw.d_v_proj, d_v_, kv_dim, H, false, nullptr, compute_stream_);
                     }
-                    kernels::kv_cache_append_decode_bf16(
-                        d_k_, d_v_, state_.d_k_cache[aslot], state_.d_v_cache[aslot],
-                        d_past_len_, state_.max_seq_len(), cfg.num_key_value_heads, cfg.head_dim, compute_stream_);
-                    kernels::gqa_flash_decode_bf16(
-                        d_q_, state_.d_k_cache[aslot], state_.d_v_cache[aslot], d_attn_out_,
-                        d_past_len_, state_.max_seq_len(),
-                        cfg.num_attention_heads, cfg.num_key_value_heads, cfg.head_dim, attn_scale,
-                        d_attn_split_m_, d_attn_split_l_, d_attn_split_acc_, kAttnFlashSplits, compute_stream_);
+                    if (opts_.kv_int8) {
+                        kernels::kv_cache_append_q8_decode_bf16(
+                            d_k_, d_v_,
+                            state_.d_k_cache_q8[aslot], state_.d_v_cache_q8[aslot],
+                            state_.d_k_scale_q8[aslot], state_.d_v_scale_q8[aslot],
+                            d_past_len_, state_.max_seq_len(), cfg.num_key_value_heads, cfg.head_dim, compute_stream_);
+                        kernels::gqa_flash_decode_q8_bf16(
+                            d_q_,
+                            state_.d_k_cache_q8[aslot], state_.d_v_cache_q8[aslot],
+                            state_.d_k_scale_q8[aslot], state_.d_v_scale_q8[aslot],
+                            d_attn_out_, d_past_len_, state_.max_seq_len(),
+                            cfg.num_attention_heads, cfg.num_key_value_heads, cfg.head_dim, attn_scale,
+                            d_attn_split_m_, d_attn_split_l_, d_attn_split_acc_, kAttnFlashSplits, compute_stream_);
+                    } else {
+                        kernels::kv_cache_append_decode_bf16(
+                            d_k_, d_v_, state_.d_k_cache[aslot], state_.d_v_cache[aslot],
+                            d_past_len_, state_.max_seq_len(), cfg.num_key_value_heads, cfg.head_dim, compute_stream_);
+                        kernels::gqa_flash_decode_bf16(
+                            d_q_, state_.d_k_cache[aslot], state_.d_v_cache[aslot], d_attn_out_,
+                            d_past_len_, state_.max_seq_len(),
+                            cfg.num_attention_heads, cfg.num_key_value_heads, cfg.head_dim, attn_scale,
+                            d_attn_split_m_, d_attn_split_l_, d_attn_split_acc_, kAttnFlashSplits, compute_stream_);
+                    }
                     if (lw.attn_is_iq4) {
                         kernels::gemv_iq4_nl_bf16(d_attn_out_, lw.d_o_proj_iq4.qs, lw.d_o_proj_iq4.scales, d_out, 1, H, q_dim, false, compute_stream_, d_in);
                     } else {
@@ -991,12 +1009,48 @@ void CascadeEngine::forward_attention_layer(int layer_idx, const bf16_t* d_x_in,
         kernels::linear_bf16(cublas_, d_norm_buf_, lw.d_v_proj, d_v_, T, kv_dim, H);
     }
 
+    const float scale = 1.0f / std::sqrt(static_cast<float>(cfg.head_dim));
+    if (opts_.kv_int8) {
+        int8_t* k_q8 = state_.d_k_cache_q8[attn_slot];
+        int8_t* v_q8 = state_.d_v_cache_q8[attn_slot];
+        uint16_t* k_sc = state_.d_k_scale_q8[attn_slot];
+        uint16_t* v_sc = state_.d_v_scale_q8[attn_slot];
+        kernels::kv_cache_append_q8_bf16(d_k_, d_v_, k_q8, v_q8, k_sc, v_sc,
+                                         T, past_len, state_.max_seq_len(),
+                                         cfg.num_key_value_heads, cfg.head_dim, compute_stream_);
+        if (T == 1) {
+            *h_past_len_pinned_ = past_len;
+            CUDA_CHECK(cudaMemcpyAsync(d_past_len_, h_past_len_pinned_, sizeof(int32_t), cudaMemcpyHostToDevice, compute_stream_));
+            kernels::gqa_flash_decode_q8_bf16(
+                d_q_, k_q8, v_q8, k_sc, v_sc, d_attn_out_, d_past_len_, state_.max_seq_len(),
+                cfg.num_attention_heads, cfg.num_key_value_heads, cfg.head_dim, scale,
+                d_attn_split_m_, d_attn_split_l_, d_attn_split_acc_, kAttnFlashSplits, compute_stream_);
+            state_.set_attn_seq_len(attn_slot, past_len + 1);
+            if (lw.attn_is_iq4) {
+                kernels::gemv_iq4_nl_bf16(d_attn_out_, lw.d_o_proj_iq4.qs, lw.d_o_proj_iq4.scales, d_x_out, 1, H, q_dim, false, compute_stream_, d_x_in);
+            } else {
+                kernels::gemv_bf16_sm86(d_attn_out_, lw.d_o_proj, d_x_out, H, q_dim, false, d_x_in, compute_stream_);
+            }
+        } else {
+            kernels::gqa_causal_attention_q8_bf16(
+                d_q_, k_q8, v_q8, k_sc, v_sc, d_attn_out_, T, past_len, state_.max_seq_len(),
+                cfg.num_attention_heads, cfg.num_key_value_heads, cfg.head_dim, scale, compute_stream_);
+            state_.set_attn_seq_len(attn_slot, past_len + T);
+            if (lw.attn_is_iq4) {
+                launch_iq4_linear_bf16(d_attn_out_, lw.d_o_proj_iq4, d_x_out, T, H, q_dim, false, d_x_in);
+            } else {
+                kernels::linear_bf16(cublas_, d_attn_out_, lw.d_o_proj, d_mixer_out_, T, H, q_dim);
+                kernels::add_residual_bf16(d_x_in, d_mixer_out_, d_x_out, static_cast<int64_t>(T) * H, compute_stream_);
+            }
+        }
+        return;
+    }
+
     bf16_t* k_cache = state_.d_k_cache[attn_slot];
     bf16_t* v_cache = state_.d_v_cache[attn_slot];
     kernels::kv_cache_append_bf16(d_k_, d_v_, k_cache, v_cache, T, past_len, state_.max_seq_len(),
                                   cfg.num_key_value_heads, cfg.head_dim, compute_stream_);
 
-    const float scale = 1.0f / std::sqrt(static_cast<float>(cfg.head_dim));
     if (T == 1) {
         *h_past_len_pinned_ = past_len;
         CUDA_CHECK(cudaMemcpyAsync(d_past_len_, h_past_len_pinned_, sizeof(int32_t), cudaMemcpyHostToDevice, compute_stream_));
@@ -2693,8 +2747,12 @@ bool CascadeEngine::forward_tokens_spanned(const int32_t* h_token_ids, int T,
                     kernels::dequant_iq4_nl_to_bf16(lw.d_k_proj_iq4.qs, lw.d_k_proj_iq4.scales, d_w_k, kv_dim, H, compute_stream_, true);
                     kernels::dequant_iq4_nl_to_bf16(lw.d_v_proj_iq4.qs, lw.d_v_proj_iq4.scales, d_w_v, kv_dim, H, compute_stream_, true);
                     kernels::dequant_iq4_nl_to_bf16(lw.d_o_proj_iq4.qs, lw.d_o_proj_iq4.scales, d_w_o, H, q_dim, compute_stream_, true);
-                    bf16_t* k_cache = state_.d_k_cache[aslot];
-                    bf16_t* v_cache = state_.d_v_cache[aslot];
+                    bf16_t* k_cache = opts_.kv_int8 ? nullptr : state_.d_k_cache[aslot];
+                    bf16_t* v_cache = opts_.kv_int8 ? nullptr : state_.d_v_cache[aslot];
+                    int8_t* k_q8 = opts_.kv_int8 ? state_.d_k_cache_q8[aslot] : nullptr;
+                    int8_t* v_q8 = opts_.kv_int8 ? state_.d_v_cache_q8[aslot] : nullptr;
+                    uint16_t* k_sc = opts_.kv_int8 ? state_.d_k_scale_q8[aslot] : nullptr;
+                    uint16_t* v_sc = opts_.kv_int8 ? state_.d_v_scale_q8[aslot] : nullptr;
                     for (int c0 = 0; c0 < span_T; c0 += max_chunk_tokens_) {
                         const int cT = std::min(max_chunk_tokens_, span_T - c0);
                         const int past_len = state_.attn_seq_len(aslot);
@@ -2708,11 +2766,20 @@ bool CascadeEngine::forward_tokens_spanned(const int32_t* h_token_ids, int T,
                         kernels::linear_bf16(cublas_, d_norm_buf_, d_w_q, d_q_, cT, q_dim, H);
                         kernels::linear_bf16(cublas_, d_norm_buf_, d_w_k, d_k_, cT, kv_dim, H);
                         kernels::linear_bf16(cublas_, d_norm_buf_, d_w_v, d_v_, cT, kv_dim, H);
-                        kernels::kv_cache_append_bf16(d_k_, d_v_, k_cache, v_cache, cT, past_len, state_.max_seq_len(),
-                                                      cfg.num_key_value_heads, cfg.head_dim, compute_stream_);
-                        kernels::gqa_causal_attention_bf16(
-                            d_q_, k_cache, v_cache, d_attn_out_, cT, past_len, state_.max_seq_len(),
-                            cfg.num_attention_heads, cfg.num_key_value_heads, cfg.head_dim, attn_scale, compute_stream_);
+                        if (opts_.kv_int8) {
+                            kernels::kv_cache_append_q8_bf16(d_k_, d_v_, k_q8, v_q8, k_sc, v_sc,
+                                                             cT, past_len, state_.max_seq_len(),
+                                                             cfg.num_key_value_heads, cfg.head_dim, compute_stream_);
+                            kernels::gqa_causal_attention_q8_bf16(
+                                d_q_, k_q8, v_q8, k_sc, v_sc, d_attn_out_, cT, past_len, state_.max_seq_len(),
+                                cfg.num_attention_heads, cfg.num_key_value_heads, cfg.head_dim, attn_scale, compute_stream_);
+                        } else {
+                            kernels::kv_cache_append_bf16(d_k_, d_v_, k_cache, v_cache, cT, past_len, state_.max_seq_len(),
+                                                          cfg.num_key_value_heads, cfg.head_dim, compute_stream_);
+                            kernels::gqa_causal_attention_bf16(
+                                d_q_, k_cache, v_cache, d_attn_out_, cT, past_len, state_.max_seq_len(),
+                                cfg.num_attention_heads, cfg.num_key_value_heads, cfg.head_dim, attn_scale, compute_stream_);
+                        }
                         state_.set_attn_seq_len(aslot, past_len + cT);
                         kernels::linear_bf16(cublas_, d_attn_out_, d_w_o, d_mixer_out_, cT, H, q_dim);
                         kernels::add_residual_bf16(x_in, d_mixer_out_, x_out, static_cast<int64_t>(cT) * H, compute_stream_);

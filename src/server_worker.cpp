@@ -158,6 +158,7 @@ int run_generate_cli(int argc, char** argv) {
         else if (std::strcmp(argv[i], "--no-graphs") == 0) eopts.use_cuda_graphs = false;
         else if (std::strcmp(argv[i], "--spec-ngram") == 0) eopts.spec_ngram = true;
         else if (std::strcmp(argv[i], "--spec-ngram-n") == 0 && i + 1 < argc) eopts.spec_ngram_min = std::atoi(argv[++i]);
+        else if (std::strcmp(argv[i], "--kv-int8") == 0) eopts.kv_int8 = true;
     }
 
     const auto doc = parse_json_file(prompts_json_path);
@@ -314,6 +315,7 @@ int run_serve_worker(int argc, char** argv) {
         else if (std::strcmp(argv[i], "--no-graphs") == 0) eopts.use_cuda_graphs = false;
         else if (std::strcmp(argv[i], "--spec-ngram") == 0) eopts.spec_ngram = true;
         else if (std::strcmp(argv[i], "--spec-ngram-n") == 0 && i + 1 < argc) eopts.spec_ngram_min = std::atoi(argv[++i]);
+        else if (std::strcmp(argv[i], "--kv-int8") == 0) eopts.kv_int8 = true;
     }
 
     const auto t_load0 = std::chrono::steady_clock::now();

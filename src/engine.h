@@ -54,6 +54,9 @@ struct EngineOptions {
     // Slice E: In-engine n-gram/prompt-lookup speculative decoding (default OFF -> 0 extra VRAM, 0 slots lost)
     bool spec_ngram = false;
     int spec_ngram_min = 0;             // 0 = auto (4 for ctx < 16384, 6 for ctx >= 16384); >0 = explicit min n
+
+    // Slice F: Opt-in INT8 + per-token-head FP16 scale KV cache (default OFF -> f16 KV path untouched!)
+    bool kv_int8 = false;
 };
 
 struct DecodeStats {

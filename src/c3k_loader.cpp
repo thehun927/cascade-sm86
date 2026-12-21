@@ -78,13 +78,13 @@ void ModelWeights::load_c3k(const std::string& c3k_path, const LoadOptions& opts
     if (mdoc.at("q_k_permuted").bool_val) {
         throw std::runtime_error("Refusing .c3k container with permuted Q/K weights!");
     }
-    if (mdoc.at("mamba_quantized").bool_val) {
-        throw std::runtime_error("Refusing .c3k container violating Rule 3 (Mamba weights must stay BF16)!");
-    }
     if (mdoc.has("core_quant_profile")) {
         core_quant_profile_ = mdoc.at("core_quant_profile").str_val;
     } else {
         core_quant_profile_ = "bf16_core";
+    }
+    if (mdoc.at("mamba_quantized").bool_val && core_quant_profile_ != "iq4nl_q8lm_mambaq8_dtbf16") {
+        throw std::runtime_error("Refusing .c3k container with unapproved Mamba quantization profile: " + core_quant_profile_);
     }
 
     cfg_ = parse_model_config_json(mdoc.at("config"));
@@ -362,21 +362,59 @@ void ModelWeights::load_c3k(const std::string& c3k_path, const LoadOptions& opts
                 all_h_expert_iq4[static_cast<size_t>(mslot) * cfg_.n_routed_experts + e] = ptr;
             }
         } else if (lw.type == LayerType::Mamba2) {
-            if (opts.tinker_mamba_q8) {
+            const TensorSlice& in_sl = get_slice(pfx + "mixer.in_proj.weight", /*check_sha=*/false);
+            const TensorSlice& out_sl = get_slice(pfx + "mixer.out_proj.weight", /*check_sha=*/false);
+            if (in_sl.dtype == "Q8_0_SOA32_DTBF16" || in_sl.dtype == "Q8_0_SOA32") {
+                const TensorSlice& in_chk = get_slice(pfx + "mixer.in_proj.weight", /*check_sha=*/true);
+                check_shape_c3k(pfx + "mixer.in_proj.weight", in_chk, {cfg_.mamba_in_proj_dim, cfg_.hidden_size});
                 lw.mamba_is_q8 = true;
-                auto upload_bf16_as_q8 = [&](const std::string& name, int N, int K) -> Q8DeviceMatrix {
+                has_quantized_core_ = true;
+                if (in_chk.dtype == "Q8_0_SOA32_DTBF16") {
+                    const int N_q8 = cfg_.mamba_d_inner + cfg_.mamba_conv_dim;
+                    const int N_dt = cfg_.mamba_num_heads;
+                    const int K = cfg_.hidden_size;
+                    const size_t exp_nb = q8_0_dtbf16_matrix_bytes(N_q8, N_dt, K);
+                    if (in_chk.nbytes != exp_nb) {
+                        throw std::runtime_error("C3K Q8_0_SOA32_DTBF16 nbytes mismatch for " + pfx + "mixer.in_proj.weight");
+                    }
+                    void* d_ptr = nullptr;
+                    CUDA_CHECK(cudaMalloc(&d_ptr, in_chk.nbytes));
+                    CUDA_CHECK(cudaMemcpy(d_ptr, in_chk.host_ptr, in_chk.nbytes, cudaMemcpyHostToDevice));
+                    gpu_allocs_.push_back(d_ptr);
+                    vram_bytes_ += in_chk.nbytes;
+                    const auto* base_u8 = static_cast<const uint8_t*>(d_ptr);
+                    lw.mamba_in_q8_rows = N_q8;
+                    lw.d_ssm_in_q8 = Q8DeviceMatrix{
+                        reinterpret_cast<const int8_t*>(base_u8),
+                        reinterpret_cast<const uint16_t*>(base_u8 + q8_0_qs_bytes(N_q8, K))
+                    };
+                    lw.d_ssm_in_dt_bf16 = reinterpret_cast<bf16_t*>(
+                        const_cast<uint8_t*>(base_u8 + q8_0_dtbf16_dt_offset(N_q8, K)));
+                } else {
+                    lw.mamba_in_q8_rows = cfg_.mamba_in_proj_dim;
+                    lw.d_ssm_in_q8 = upload_q8_matrix(pfx + "mixer.in_proj.weight", {cfg_.mamba_in_proj_dim, cfg_.hidden_size});
+                    lw.d_ssm_in_dt_bf16 = nullptr;
+                }
+                if (out_sl.dtype != "Q8_0_SOA32") {
+                    throw std::runtime_error("Expected Q8_0_SOA32 for " + pfx + "mixer.out_proj.weight");
+                }
+                lw.d_ssm_out_q8 = upload_q8_matrix(pfx + "mixer.out_proj.weight", {cfg_.hidden_size, cfg_.mamba_d_inner});
+            } else if (opts.tinker_mamba_q8) {
+                lw.mamba_is_q8 = true;
+                has_quantized_core_ = true;
+                auto upload_bf16_as_q8 = [&](const std::string& name, int N_tot, int N_q8, int K) -> Q8DeviceMatrix {
                     const TensorSlice& sl = get_slice(name, /*check_sha=*/true);
                     check_dtype_c3k(name, sl, "BF16");
-                    check_shape_c3k(name, sl, {N, K});
-                    const size_t qs_b = q8_0_qs_bytes(N, K);
-                    const size_t tot_b = q8_0_matrix_bytes(N, K);
+                    check_shape_c3k(name, sl, {N_tot, K});
+                    const size_t qs_b = q8_0_qs_bytes(N_q8, K);
+                    const size_t tot_b = q8_0_matrix_bytes(N_q8, K);
                     std::vector<uint8_t> buf(tot_b);
                     auto* qs_dst = reinterpret_cast<int8_t*>(buf.data());
                     auto* sc_dst = reinterpret_cast<uint16_t*>(buf.data() + qs_b);
                     const auto* src_bf16 = static_cast<const uint16_t*>(sl.host_ptr);
                     const int nb = K / kQ80BlockSize;
                     #pragma omp parallel for schedule(static)
-                    for (int row = 0; row < N; ++row) {
+                    for (int row = 0; row < N_q8; ++row) {
                         float xb[32];
                         const uint16_t* sr = src_bf16 + static_cast<size_t>(row) * K;
                         int8_t* qr = qs_dst + static_cast<size_t>(row) * K;
@@ -395,7 +433,10 @@ void ModelWeights::load_c3k(const std::string& c3k_path, const LoadOptions& opts
                     return Q8DeviceMatrix{reinterpret_cast<const int8_t*>(base_u8),
                                           reinterpret_cast<const uint16_t*>(base_u8 + qs_b)};
                 };
-                lw.d_ssm_in_q8 = upload_bf16_as_q8(pfx + "mixer.in_proj.weight", cfg_.mamba_in_proj_dim, cfg_.hidden_size);
+                const int N_q8 = opts.tinker_mamba_keep_dt_bf16
+                    ? (cfg_.mamba_d_inner + cfg_.mamba_conv_dim) : cfg_.mamba_in_proj_dim;
+                lw.mamba_in_q8_rows = N_q8;
+                lw.d_ssm_in_q8 = upload_bf16_as_q8(pfx + "mixer.in_proj.weight", cfg_.mamba_in_proj_dim, N_q8, cfg_.hidden_size);
                 if (opts.tinker_mamba_keep_dt_bf16) {
                     const TensorSlice& sl = get_slice(pfx + "mixer.in_proj.weight", /*check_sha=*/false);
                     const int dt_row0 = cfg_.mamba_d_inner + cfg_.mamba_conv_dim; // 10240
@@ -408,7 +449,7 @@ void ModelWeights::load_c3k(const std::string& c3k_path, const LoadOptions& opts
                     vram_bytes_ += dt_bytes;
                     lw.d_ssm_in_dt_bf16 = static_cast<bf16_t*>(d_dt);
                 }
-                lw.d_ssm_out_q8 = upload_bf16_as_q8(pfx + "mixer.out_proj.weight", cfg_.hidden_size, cfg_.mamba_d_inner);
+                lw.d_ssm_out_q8 = upload_bf16_as_q8(pfx + "mixer.out_proj.weight", cfg_.hidden_size, cfg_.hidden_size, cfg_.mamba_d_inner);
             } else {
                 lw.d_ssm_in = upload_bf16(pfx + "mixer.in_proj.weight", {cfg_.mamba_in_proj_dim, cfg_.hidden_size});
                 lw.d_ssm_out = upload_bf16(pfx + "mixer.out_proj.weight", {cfg_.hidden_size, cfg_.mamba_d_inner});

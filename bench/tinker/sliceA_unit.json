@@ -1,0 +1,123 @@
+{
+  "evaluated_at": "2026-12-20T22:44:21.497972+00:00",
+  "wall_s": 17.32,
+  "container": "models/cascade3_iq4nl_qcore_mambaq8.c3k",
+  "gpu_start": {
+    "gpu": "NVIDIA GeForce RTX 3070, 8192 MiB, 412 MiB, 7428 MiB, 31 %, 49.66, 54.62 W, 210 MHz, 7001 MHz",
+    "compute_apps": [
+      "2720, /usr/bin/kwin_wayland, 136 MiB"
+    ]
+  },
+  "gpu_end": {
+    "gpu": "NVIDIA GeForce RTX 3070, 8192 MiB, 412 MiB, 7428 MiB, 10 %, 51.53, 81.61 W, 1935 MHz, 7001 MHz",
+    "compute_apps": [
+      "2720, /usr/bin/kwin_wayland, 136 MiB"
+    ]
+  },
+  "c3k_verify": "[verify] models/cascade3_iq4nl_qcore_mambaq8.c3k: 17.612 GiB (6243 tensors), checking all SHA-256 checksums...\n[verify] PASS: 6243/6243 SHA-256 checksums verified bit-exact in 5.96s",
+  "bf16_baseline_verified": 20,
+  "unit_tests": {
+    "iq4_gemv": "[L01 E000 up_M1  ] vs_CPU64: cos=1.00000000 rel_l2=0.00e+00 exact=1856/1856 | vs_deqSGEMM: cos=1.00000000 rel_l2=0.00e+00 exact=1856/1856 | PASS\n  [L01 E000 down_M1] vs_CPU64: cos=1.00000000 rel_l2=8.90e-05 exact=2687/2688 | vs_deqSGEMM: cos=1.00000000 rel_l2=0.00e+00 exact=2688/2688 | PASS\n  [L01 E042 up_M1  ] vs_CPU64: cos=1.00000000 rel_l2=0.00e+00 exact=1856/1856 | vs_deqSGEMM: cos=1.00000000 rel_l2=0.00e+00 exact=1856/1856 | PASS\n  [L01 E042 down_M1] vs_CPU64: cos=1.00000000 rel_l2=0.00e+00 exact=2688/2688 | vs_deqSGEMM: cos=1.00000000 rel_l2=1.05e-05 exact=2685/2688 | PASS\n  [L01 E127 up_M1  ] vs_CPU64: cos=1.00000000 rel_l2=0.00e+00 exact=1856/1856 | vs_deqSGEMM: cos=1.00000000 rel_l2=0.00e+00 exact=1856/1856 | PASS\n  [L01 E127 down_M1] vs_CPU64: cos=1.00000000 rel_l2=0.00e+00 exact=2688/2688 | vs_deqSGEMM: cos=1.00000000 rel_l2=0.00e+00 exact=2688/2688 | PASS\n  [L20 E000 up_M1  ] vs_CPU64: cos=1.00000000 rel_l2=5.68e-05 exact=1854/1856 | vs_deqSGEMM: cos=1.00000000 rel_l2=0.00e+00 exact=1856/1856 | PASS\n  [L20 E000 down_M1] vs_CPU64: cos=1.00000000 rel_l2=5.42e-06 exact=2687/2688 | vs_deqSGEMM: cos=1.00000000 rel_l2=0.00e+00 exact=2688/2688 | PASS\n  [L20 E042 up_M1  ] vs_CPU64: cos=1.00000000 rel_l2=0.00e+00 exact=1856/1856 | vs_deqSGEMM: cos=1.00000000 rel_l2=4.89e-06 exact=1853/1856 | PASS\n  [L20 E042 down_M1] vs_CPU64: cos=1.00000000 rel_l2=0.00e+00 exact=2688/2688 | vs_deqSGEMM: cos=1.00000000 rel_l2=8.36e-08 exact=2686/2688 | PASS\n  [L20 E042 up_M4  ] vs_CPU64: cos=1.00000000 rel_l2=0.00e+00 exact=7424/7424 | vs_deqSGEMM: cos=1.00000000 rel_l2=1.95e-05 exact=7422/7424 | PASS\n  [L20 E042 down_M4] vs_CPU64: cos=1.00000000 rel_l2=1.03e-05 exact=10750/10752 | vs_deqSGEMM: cos=1.00000000 rel_l2=2.05e-05 exact=10749/10752 | PASS\n  [L20 E127 up_M1  ] vs_CPU64: cos=1.00000000 rel_l2=0.00e+00 exact=1856/1856 | vs_deqSGEMM: cos=1.00000000 rel_l2=0.00e+00 exact=1856/1856 | PASS\n  [L20 E127 down_M1] vs_CPU64: cos=1.00000000 rel_l2=3.92e-08 exact=2687/2688 | vs_deqSGEMM: cos=1.00000000 rel_l2=8.82e-08 exact=2685/2688 | PASS\n  [L51 E000 up_M1  ] vs_CPU64: cos=1.00000000 rel_l2=0.00e+00 exact=1856/1856 | vs_deqSGEMM: cos=1.00000000 rel_l2=0.00e+00 exact=1856/1856 | PASS\n  [L51 E000 down_M1] vs_CPU64: cos=1.00000000 rel_l2=0.00e+00 exact=2688/2688 | vs_deqSGEMM: cos=1.00000000 rel_l2=0.00e+00 exact=2688/2688 | PASS\n  [L51 E042 up_M1  ] vs_CPU64: cos=1.00000000 rel_l2=0.00e+00 exact=1856/1856 | vs_deqSGEMM: cos=1.00000000 rel_l2=0.00e+00 exact=1856/1856 | PASS\n  [L51 E042 down_M1] vs_CPU64: cos=1.00000000 rel_l2=2.45e-06 exact=2686/2688 | vs_deqSGEMM: cos=1.00000000 rel_l2=2.45e-06 exact=2686/2688 | PASS\n  [L51 E127 up_M1  ] vs_CPU64: cos=1.00000000 rel_l2=0.00e+00 exact=1856/1856 | vs_deqSGEMM: cos=1.00000000 rel_l2=0.00e+00 exact=1856/1856 | PASS\n  [L51 E127 down_M1] vs_CPU64: cos=1.00000000 rel_l2=0.00e+00 exact=2688/2688 | vs_deqSGEMM: cos=1.00000000 rel_l2=0.00e+00 exact=2688/2688 | PASS\n[iq4-bench] up_proj    [1, 2688] x [1856, 2688]: 7.87 us/call (357.5 GB/s effective VRAM/L2)\n[iq4-bench] down_proj  [1, 1856] x [2688, 1856]: 7.44 us/call (378.5 GB/s effective VRAM/L2)\n[iq4-gemv] Summary: 20/20 unit checks PASS",
+    "qcore_gemv": "[qcore lm_head       ] [131072,2688] Q8_0   cos=1.00000000 rel=2.52e-07 max=8.05e-07 | 1091.73 us (342.9 GB/s) | PASS\n  [qcore L01_shared_up ] [  3712,2688] IQ4_NL cos=1.00000000 rel=8.72e-10 exact=3711/3712 |  16.89 us (332.4 GB/s) | PASS\n  [qcore L01_shared_down] [  2688,3712] IQ4_NL cos=1.00000000 rel=0.00e+00 exact=2688/2688 |  16.17 us (347.1 GB/s) | PASS\n  [qcore L20_shared_up ] [  3712,2688] IQ4_NL cos=1.00000000 rel=0.00e+00 exact=3712/3712 |  16.77 us (334.7 GB/s) | PASS\n  [qcore L20_shared_down] [  2688,3712] IQ4_NL cos=1.00000000 rel=0.00e+00 exact=2688/2688 |  20.50 us (273.8 GB/s) | PASS\n  [qcore L05_attn_q    ] [  4096,2688] IQ4_NL cos=1.00000000 rel=9.84e-06 exact=4095/4096 |  18.55 us (333.8 GB/s) | PASS\n  [qcore L05_attn_k    ] [   256,2688] IQ4_NL cos=1.00000000 rel=0.00e+00 exact= 256/ 256 |   3.77 us (102.7 GB/s) | PASS\n  [qcore L05_attn_v    ] [   256,2688] IQ4_NL cos=1.00000000 rel=0.00e+00 exact= 256/ 256 |   3.75 us (103.3 GB/s) | PASS\n  [qcore L05_attn_o_res] [  2688,4096] IQ4_NL cos=1.00000000 rel=0.00e+00 exact=2688/2688 |  21.69 us (285.5 GB/s) | PASS\n  [qcore L42_attn_o_res] [  2688,4096] IQ4_NL cos=1.00000000 rel=0.00e+00 exact=2688/2688 |  17.96 us (344.8 GB/s) | PASS\n  [qcore L05_attn_qkv  ] [  4608,2688] IQ4_NL exact=4608/4608 |  20.51 us (339.7 GB/s) | PASS\n  [qcore L00_mamba_in  ] [ 10304,2688] Q8+DT  cos=0.99999999 rel=1.19e-04 dt_ex=64/64 |  85.18 us (347.4 GB/s) | PASS\n  [qcore L00_mamba_out ] [  2688,4096] Q8_res cos=1.00000000 rel=0.00e+00 exact=2688/2688 |  37.30 us (313.6 GB/s) | PASS\n[qcore-gemv] Summary: 13/13 unit checks PASS",
+    "cpu_iq4": "[cpu-iq4 L01 E000] vs GPU gemv: cos=1.00000000 rel_l2=4.77e-08 exact=2686/2688 | PASS\n  [cpu-iq4 L01 E042] vs GPU gemv: cos=1.00000000 rel_l2=0.00e+00 exact=2688/2688 | PASS\n  [cpu-iq4 L01 E127] vs GPU gemv: cos=1.00000000 rel_l2=0.00e+00 exact=2688/2688 | PASS\n  [cpu-iq4 L20 E000] vs GPU gemv: cos=1.00000000 rel_l2=1.68e-06 exact=2687/2688 | PASS\n  [cpu-iq4 L20 E042] vs GPU gemv: cos=1.00000000 rel_l2=0.00e+00 exact=2688/2688 | PASS\n  [cpu-iq4 L20 E127] vs GPU gemv: cos=1.00000000 rel_l2=0.00e+00 exact=2688/2688 | PASS\n  [cpu-iq4 L51 E000] vs GPU gemv: cos=1.00000000 rel_l2=5.56e-07 exact=2687/2688 | PASS\n  [cpu-iq4 L51 E042] vs GPU gemv: cos=1.00000000 rel_l2=0.00e+00 exact=2688/2688 | PASS\n  [cpu-iq4 L51 E127] vs GPU gemv: cos=1.00000000 rel_l2=7.71e-08 exact=2687/2688 | PASS\n[cpu-bench t=8] batch=1 experts: 91.9 us/call (91.9 us/expert, 61.1 GB/s effective RAM)\n[cpu-bench t=8] batch=2 experts: 208.3 us/call (104.2 us/expert, 53.9 GB/s effective RAM)\n[cpu-bench t=8] batch=3 experts: 287.0 us/call (95.7 us/expert, 58.7 GB/s effective RAM)\n[cpu-bench t=8] batch=4 experts: 369.3 us/call (92.3 us/expert, 60.8 GB/s effective RAM)\n[cpu-iq4] Summary: 9/9 checks PASS"
+  },
+  "layer_invariance": {
+    "foundation": {
+      "embeddings_bit_exact": true,
+      "norm_f_bit_exact": true,
+      "lm_head_q8_vs_bf16": [
+        {
+          "tag": "prefill",
+          "cosine": 0.99998764,
+          "rel_l2": 0.004972,
+          "non_finite": 0
+        },
+        {
+          "tag": "decode1",
+          "cosine": 0.99998305,
+          "rel_l2": 0.005822,
+          "non_finite": 0
+        }
+      ]
+    },
+    "mamba2_q8_vs_bf16": {
+      "non_finite_total": 0,
+      "min_out_cos": 0.99998244,
+      "min_ssm_cos": 0.99999766,
+      "checks": [
+        {
+          "file": "prefill_layer0_out.bin",
+          "cosine": 0.99998244,
+          "rel_l2": 0.006032,
+          "max_abs": 0.003906,
+          "non_finite": 0
+        },
+        {
+          "file": "decode1_layer0_out.bin",
+          "cosine": 0.99999144,
+          "rel_l2": 0.004155,
+          "max_abs": 0.001953,
+          "non_finite": 0
+        },
+        {
+          "file": "prefill_layer0_conv_state.bin",
+          "cosine": 0.99999195,
+          "rel_l2": 0.004012,
+          "max_abs": 0.0625,
+          "non_finite": 0
+        },
+        {
+          "file": "prefill_layer0_ssm_state.bin",
+          "cosine": 0.99999766,
+          "rel_l2": 0.002212,
+          "max_abs": 2.424957,
+          "non_finite": 0
+        },
+        {
+          "file": "decode1_layer0_conv_state.bin",
+          "cosine": 0.99999209,
+          "rel_l2": 0.003977,
+          "max_abs": 0.0625,
+          "non_finite": 0
+        },
+        {
+          "file": "decode1_layer0_ssm_state.bin",
+          "cosine": 0.99999808,
+          "rel_l2": 0.001979,
+          "max_abs": 3.08139,
+          "non_finite": 0
+        },
+        {
+          "file": "prefill_layer2_out.bin",
+          "cosine": 0.99998706,
+          "rel_l2": 0.005092,
+          "max_abs": 0.003906,
+          "non_finite": 0
+        },
+        {
+          "file": "decode1_layer2_out.bin",
+          "cosine": 0.99998779,
+          "rel_l2": 0.004945,
+          "max_abs": 0.001953,
+          "non_finite": 0
+        },
+        {
+          "file": "multichunk_layer0_out.bin",
+          "cosine": 0.99998962,
+          "rel_l2": 0.004562,
+          "max_abs": 0.003906,
+          "non_finite": 0
+        },
+        {
+          "file": "multichunk_layer0_ssm_state.bin",
+          "cosine": 0.99999945,
+          "rel_l2": 0.001056,
+          "max_abs": 6.737793,
+          "non_finite": 0
+        }
+      ]
+    },
+    "moe_router_bit_exact": true
+  },
+  "all_pass": true
+}

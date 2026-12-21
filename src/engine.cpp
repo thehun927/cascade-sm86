@@ -42,6 +42,7 @@ void CascadeEngine::init(const ModelWeights& weights, int max_seq_len, int max_c
     CUDA_CHECK(cudaStreamCreateWithPriority(&d2h_stream_, cudaStreamNonBlocking, prio_hi));
     CUDA_CHECK(cudaStreamCreateWithPriority(&h2d_stream_, cudaStreamNonBlocking, prio_lo));
     kernels::init_attention_kernels();
+    kernels::init_iq4_q8_kernels();
 
     CUBLAS_CHECK(cublasCreate(&cublas_));
     CUBLAS_CHECK(cublasSetMathMode(
@@ -399,13 +400,11 @@ void CascadeEngine::init_decode_graphs() {
                     const int mslot = cfg.layer_type_slot[l];
                     kernels::rms_norm_bf16(d_in, lw.d_norm, d_norm_buf_, 1, H, cfg.rms_norm_eps, compute_stream_);
                     if (lw.mamba_is_q8) {
-                        kernels::gemv_q8_0_to_bf16_sm86(d_norm_buf_, lw.d_ssm_in_q8.qs, lw.d_ssm_in_q8.scales,
-                                                        d_ssm_proj_, cfg.mamba_in_proj_dim, H, nullptr, compute_stream_);
-                        if (lw.d_ssm_in_dt_bf16 != nullptr) {
-                            const int dt_off = cfg.mamba_d_inner + cfg.mamba_conv_dim;
-                            kernels::gemv_bf16_sm86(d_norm_buf_, lw.d_ssm_in_dt_bf16, d_ssm_proj_ + dt_off,
-                                                    cfg.mamba_num_heads, H, false, nullptr, compute_stream_);
-                        }
+                        const int n_q8 = (lw.mamba_in_q8_rows > 0) ? lw.mamba_in_q8_rows : cfg.mamba_in_proj_dim;
+                        const int n_dt = (lw.d_ssm_in_dt_bf16 != nullptr) ? (cfg.mamba_in_proj_dim - n_q8) : 0;
+                        kernels::gemv_q8_0_with_bf16_tail_to_bf16_sm86(
+                            d_norm_buf_, lw.d_ssm_in_q8.qs, lw.d_ssm_in_q8.scales, n_q8,
+                            lw.d_ssm_in_dt_bf16, n_dt, d_ssm_proj_, H, compute_stream_);
                     } else {
                         kernels::gemv_bf16_sm86(d_norm_buf_, lw.d_ssm_in, d_ssm_proj_, cfg.mamba_in_proj_dim, H, false, nullptr, compute_stream_);
                     }
@@ -1417,9 +1416,9 @@ void CascadeEngine::forward_mamba_layer(int layer_idx, const bf16_t* d_x_in, int
     const int H = cfg.hidden_size;
 
     // Helper for T > 1 Q8_0_SOA32 tiled BF16 dequant + cuBLAS pedantic GEMM using existing d_exp_w_f32_ scratch
-    auto launch_q8_linear_bf16 = [&](const bf16_t* d_x, const Q8DeviceMatrix& wq8, bf16_t* d_y, int N, int K) {
+    auto launch_q8_linear_bf16 = [&](const bf16_t* d_x, const Q8DeviceMatrix& wq8, bf16_t* d_y, int N, int K, int ldc) {
         bf16_t* d_w_bf16 = reinterpret_cast<bf16_t*>(d_exp_w_f32_);
-        const int max_rows = (K == H) ? 5152 : 2688; // 5152*2688*2 = 27.7 MB <= 44 MB; 2688*4096*2 = 22.0 MB <= 44 MB
+        const int max_rows = (K == H) ? 5120 : 2688; // 5120*2688*2 = 27.5 MB <= 44 MB; 2688*4096*2 = 22.0 MB <= 44 MB
         const int nb = K / 32;
         for (int r0 = 0; r0 < N; r0 += max_rows) {
             const int rn = std::min(max_rows, N - r0);
@@ -1427,26 +1426,23 @@ void CascadeEngine::forward_mamba_layer(int layer_idx, const bf16_t* d_x_in, int
                 wq8.qs + static_cast<int64_t>(r0) * K,
                 wq8.scales + static_cast<int64_t>(r0) * nb,
                 d_w_bf16, rn, K, compute_stream_);
-            kernels::linear_bf16_ldc(cublas_, d_x, d_w_bf16, d_y + r0, T, rn, K, N);
+            kernels::linear_bf16_ldc(cublas_, d_x, d_w_bf16, d_y + r0, T, rn, K, ldc);
         }
     };
 
     kernels::rms_norm_bf16(d_x_in, lw.d_norm, d_norm_buf_, T, H, cfg.rms_norm_eps, compute_stream_);
     if (lw.mamba_is_q8) {
+        const int n_q8 = (lw.mamba_in_q8_rows > 0) ? lw.mamba_in_q8_rows : cfg.mamba_in_proj_dim;
+        const int n_dt = (lw.d_ssm_in_dt_bf16 != nullptr) ? (cfg.mamba_in_proj_dim - n_q8) : 0;
         if (T == 1) {
-            kernels::gemv_q8_0_to_bf16_sm86(d_norm_buf_, lw.d_ssm_in_q8.qs, lw.d_ssm_in_q8.scales,
-                                            d_ssm_proj_, cfg.mamba_in_proj_dim, H, nullptr, compute_stream_);
-            if (lw.d_ssm_in_dt_bf16 != nullptr) {
-                const int dt_off = cfg.mamba_d_inner + cfg.mamba_conv_dim;
-                kernels::gemv_bf16_sm86(d_norm_buf_, lw.d_ssm_in_dt_bf16, d_ssm_proj_ + dt_off,
-                                        cfg.mamba_num_heads, H, false, nullptr, compute_stream_);
-            }
+            kernels::gemv_q8_0_with_bf16_tail_to_bf16_sm86(
+                d_norm_buf_, lw.d_ssm_in_q8.qs, lw.d_ssm_in_q8.scales, n_q8,
+                lw.d_ssm_in_dt_bf16, n_dt, d_ssm_proj_, H, compute_stream_);
         } else {
-            launch_q8_linear_bf16(d_norm_buf_, lw.d_ssm_in_q8, d_ssm_proj_, cfg.mamba_in_proj_dim, H);
-            if (lw.d_ssm_in_dt_bf16 != nullptr) {
-                const int dt_off = cfg.mamba_d_inner + cfg.mamba_conv_dim;
-                kernels::linear_bf16_ldc(cublas_, d_norm_buf_, lw.d_ssm_in_dt_bf16, d_ssm_proj_ + dt_off,
-                                         T, cfg.mamba_num_heads, H, cfg.mamba_in_proj_dim);
+            launch_q8_linear_bf16(d_norm_buf_, lw.d_ssm_in_q8, d_ssm_proj_, n_q8, H, cfg.mamba_in_proj_dim);
+            if (n_dt > 0) {
+                kernels::linear_bf16_ldc(cublas_, d_norm_buf_, lw.d_ssm_in_dt_bf16, d_ssm_proj_ + n_q8,
+                                         T, n_dt, H, cfg.mamba_in_proj_dim);
             }
         }
     } else if (T == 1) {
@@ -1472,7 +1468,7 @@ void CascadeEngine::forward_mamba_layer(int layer_idx, const bf16_t* d_x_in, int
             kernels::gemv_q8_0_to_bf16_sm86(d_ssm_normed_, lw.d_ssm_out_q8.qs, lw.d_ssm_out_q8.scales,
                                             d_x_out, H, cfg.mamba_d_inner, d_x_in, compute_stream_);
         } else {
-            launch_q8_linear_bf16(d_ssm_normed_, lw.d_ssm_out_q8, d_mixer_out_, H, cfg.mamba_d_inner);
+            launch_q8_linear_bf16(d_ssm_normed_, lw.d_ssm_out_q8, d_mixer_out_, H, cfg.mamba_d_inner, H);
             kernels::add_residual_bf16(d_x_in, d_mixer_out_, d_x_out, static_cast<int64_t>(T) * H, compute_stream_);
         }
     } else if (T == 1) {

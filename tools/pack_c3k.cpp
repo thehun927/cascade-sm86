@@ -180,7 +180,7 @@ int run_verify(const std::string& c3k_path) {
     return 0;
 }
 
-int run_pack(const std::string& model_dir, const std::string& out_path, bool quant_core) {
+int run_pack(const std::string& model_dir, const std::string& out_path, bool quant_core, bool quant_mamba_q8) {
     cascade::Sha256::self_test();
     const auto t_start = std::chrono::steady_clock::now();
 
@@ -261,6 +261,11 @@ int run_pack(const std::string& model_dir, const std::string& out_path, bool qua
     //        attention Q/K/V/O -> IQ4_NL_SOA32 (32-wide, Q/K strictly UN-PERMUTED)
     //        lm_head -> Q8_0_SOA32 (32-wide symmetric)
     //        ALL Mamba-2 tensors (Rule 3), embeddings, routers, and norms stay strictly BF16/F32!
+    //    - Mamba-Q8 mode (Slice A, Attila Rule 3 waiver 2026-12-20):
+    //        same as Quantized-core PLUS weight-only Mamba-2 in_proj -> Q8_0_SOA32_DTBF16
+    //        (rows 0..10239 Q8_0_SOA32 + rows 10240..10303 dt[64] preserved bit-exact BF16)
+    //        and out_proj -> Q8_0_SOA32. conv1d, dt_bias, A_log, D, norm stay strictly BF16;
+    //        runtime SSM & conv states stay strictly FP32.
     struct CoreSpec {
         std::string name;
         std::string src_dtype;
@@ -273,6 +278,10 @@ int run_pack(const std::string& model_dir, const std::string& out_path, bool qua
     const std::string q_attn = quant_core ? "IQ4_NL_SOA32" : "BF16";
     const std::string q_sh   = quant_core ? "IQ4_NL_SOA32" : "BF16";
     const std::string q_lm   = quant_core ? "Q8_0_SOA32"   : "BF16";
+    const std::string q_m_in  = quant_mamba_q8 ? "Q8_0_SOA32_DTBF16" : "BF16";
+    const std::string q_m_out = quant_mamba_q8 ? "Q8_0_SOA32"        : "BF16";
+    const std::string profile_name = quant_mamba_q8 ? "iq4nl_q8lm_mambaq8_dtbf16"
+                                                    : (quant_core ? "iq4nl_q8lm_ssmbf16" : "bf16_core");
 
     core_specs.push_back({"backbone.embeddings.weight", "BF16", "BF16", {cfg.vocab_size, cfg.hidden_size}});
     core_specs.push_back({"backbone.norm_f.weight", "BF16", "BF16", {cfg.hidden_size}});
@@ -297,15 +306,15 @@ int run_pack(const std::string& model_dir, const std::string& out_path, bool qua
             core_specs.push_back({pfx + "mixer.shared_experts.up_proj.weight", "BF16", q_sh, {cfg.moe_shared_expert_intermediate_size, cfg.hidden_size}});
             core_specs.push_back({pfx + "mixer.shared_experts.down_proj.weight", "BF16", q_sh, {cfg.hidden_size, cfg.moe_shared_expert_intermediate_size}});
         } else {
-            // Rule 3: Mamba-2 weights ALWAYS stay strictly BF16!
-            core_specs.push_back({pfx + "mixer.in_proj.weight", "BF16", "BF16", {cfg.mamba_in_proj_dim, cfg.hidden_size}});
+            // Mamba-2: BF16 by default (Rule 3); weight-only Q8_0_SOA32 + BF16 dt[64] only under --pack-mambaq8 waiver.
+            core_specs.push_back({pfx + "mixer.in_proj.weight", "BF16", q_m_in, {cfg.mamba_in_proj_dim, cfg.hidden_size}});
             core_specs.push_back({pfx + "mixer.conv1d.weight", "BF16", "BF16", {cfg.mamba_conv_dim, 1, cfg.conv_kernel}});
             core_specs.push_back({pfx + "mixer.conv1d.bias", "BF16", "BF16", {cfg.mamba_conv_dim}});
             core_specs.push_back({pfx + "mixer.dt_bias", "BF16", "BF16", {cfg.mamba_num_heads}});
             core_specs.push_back({pfx + "mixer.A_log", "BF16", "BF16", {cfg.mamba_num_heads}});
             core_specs.push_back({pfx + "mixer.D", "BF16", "BF16", {cfg.mamba_num_heads}});
             core_specs.push_back({pfx + "mixer.norm.weight", "BF16", "BF16", {cfg.mamba_d_inner}});
-            core_specs.push_back({pfx + "mixer.out_proj.weight", "BF16", "BF16", {cfg.hidden_size, cfg.mamba_d_inner}});
+            core_specs.push_back({pfx + "mixer.out_proj.weight", "BF16", q_m_out, {cfg.hidden_size, cfg.mamba_d_inner}});
         }
     }
 
@@ -343,6 +352,15 @@ int run_pack(const std::string& model_dir, const std::string& out_path, bool qua
             const int K = static_cast<int>(st.shape[1]);
             out_nb = cascade::q8_0_matrix_bytes(N, K);
             core_qbufs[i].resize(out_nb);
+        } else if (core_specs[i].dst_dtype == "Q8_0_SOA32_DTBF16") {
+            const int N_q8 = cfg.mamba_d_inner + cfg.mamba_conv_dim;
+            const int N_dt = cfg.mamba_num_heads;
+            const int K = static_cast<int>(st.shape[1]);
+            if (static_cast<int>(st.shape[0]) != N_q8 + N_dt) {
+                throw std::runtime_error("Unexpected shape for Q8_0_SOA32_DTBF16 tensor " + core_specs[i].name);
+            }
+            out_nb = cascade::q8_0_dtbf16_matrix_bytes(N_q8, N_dt, K);
+            core_qbufs[i].resize(out_nb);
         }
         core_meta[i].name = core_specs[i].name;
         core_meta[i].section = "core";
@@ -357,22 +375,25 @@ int run_pack(const std::string& model_dir, const std::string& out_path, bool qua
 
     std::printf("[pack] Processing & hashing 355 non-expert core tensors (%.3f GiB, profile=%s)...\n",
                 static_cast<double>(core_data_bytes) / (1024.0 * 1024.0 * 1024.0),
-                quant_core ? "iq4nl_q8lm_ssmbf16" : "bf16_core");
+                profile_name.c_str());
     std::fflush(stdout);
 
     size_t core_non_finite = 0;
-    // Handle Q8_0_SOA32 (lm_head: 131,072 rows) with row-level OpenMP parallelism first
+    // Handle Q8_0_SOA32 & Q8_0_SOA32_DTBF16 tensors with row-level OpenMP parallelism first
     for (size_t i = 0; i < core_specs.size(); ++i) {
-        if (core_specs[i].dst_dtype != "Q8_0_SOA32") continue;
-        const int N = static_cast<int>(core_srcs[i]->shape[0]);
+        if (core_specs[i].dst_dtype != "Q8_0_SOA32" && core_specs[i].dst_dtype != "Q8_0_SOA32_DTBF16") continue;
+        const bool has_dt = (core_specs[i].dst_dtype == "Q8_0_SOA32_DTBF16");
+        const int N_tot = static_cast<int>(core_srcs[i]->shape[0]);
+        const int N_q8 = has_dt ? (cfg.mamba_d_inner + cfg.mamba_conv_dim) : N_tot;
+        const int N_dt = N_tot - N_q8;
         const int K = static_cast<int>(core_srcs[i]->shape[1]);
         const int nb = K / cascade::kQ80BlockSize;
         const auto* src_bf16 = static_cast<const uint16_t*>(core_srcs[i]->ptr);
         auto* qs_base = reinterpret_cast<int8_t*>(core_qbufs[i].data());
-        auto* sc_base = reinterpret_cast<uint16_t*>(core_qbufs[i].data() + cascade::q8_0_qs_bytes(N, K));
+        auto* sc_base = reinterpret_cast<uint16_t*>(core_qbufs[i].data() + cascade::q8_0_qs_bytes(N_q8, K));
         size_t q8_nf = 0;
 #pragma omp parallel for schedule(static) reduction(+ : q8_nf)
-        for (int row = 0; row < N; ++row) {
+        for (int row = 0; row < N_q8; ++row) {
             const uint16_t* srow = src_bf16 + static_cast<size_t>(row) * K;
             int8_t* qrow = qs_base + static_cast<size_t>(row) * K;
             uint16_t* scrow = sc_base + static_cast<size_t>(row) * nb;
@@ -387,13 +408,19 @@ int run_pack(const std::string& model_dir, const std::string& out_path, bool qua
                 cascade::quantize_block_q8_0(xb, qrow + static_cast<size_t>(b) * 32ULL, scrow[b]);
             }
         }
+        if (has_dt) {
+            const uint16_t* src_dt = src_bf16 + static_cast<size_t>(N_q8) * K;
+            const size_t dt_bytes = static_cast<size_t>(N_dt) * K * sizeof(uint16_t);
+            q8_nf += check_source_finite(src_dt, dt_bytes, "BF16");
+            std::memcpy(core_qbufs[i].data() + cascade::q8_0_dtbf16_dt_offset(N_q8, K), src_dt, dt_bytes);
+        }
         core_non_finite += q8_nf;
         core_meta[i].sha256 = cascade::Sha256::hex(core_qbufs[i].data(), core_qbufs[i].size());
     }
 
 #pragma omp parallel for schedule(dynamic, 1) reduction(+ : core_non_finite)
     for (size_t i = 0; i < core_specs.size(); ++i) {
-        if (core_specs[i].dst_dtype == "Q8_0_SOA32") continue;
+        if (core_specs[i].dst_dtype == "Q8_0_SOA32" || core_specs[i].dst_dtype == "Q8_0_SOA32_DTBF16") continue;
         if (core_specs[i].dst_dtype == "IQ4_NL_SOA32") {
             const int N = static_cast<int>(core_srcs[i]->shape[0]);
             const int K = static_cast<int>(core_srcs[i]->shape[1]);
@@ -527,9 +554,19 @@ int run_pack(const std::string& model_dir, const std::string& out_path, bool qua
     js << "  \"version\": " << cascade::kC3kVersion << ",\n";
     js << "  \"model_id\": \"nvidia/Nemotron-Labs-Cascade-3-30B-A3B\",\n";
     js << "  \"source_dir\": \"" << json_escape(model_dir) << "\",\n";
-    js << "  \"core_quant_profile\": \"" << (quant_core ? "iq4nl_q8lm_ssmbf16" : "bf16_core") << "\",\n";
+    js << "  \"core_quant_profile\": \"" << profile_name << "\",\n";
     js << "  \"q_k_permuted\": false,\n";
-    js << "  \"mamba_quantized\": false,\n";
+    js << "  \"mamba_quantized\": " << (quant_mamba_q8 ? "true" : "false") << ",\n";
+    if (quant_mamba_q8) {
+        js << "  \"mamba_quant_spec\": {\n";
+        js << "    \"in_proj_dtype\": \"Q8_0_SOA32_DTBF16\",\n";
+        js << "    \"in_proj_q8_rows\": " << (cfg.mamba_d_inner + cfg.mamba_conv_dim) << ",\n";
+        js << "    \"in_proj_dt_bf16_rows\": " << cfg.mamba_num_heads << ",\n";
+        js << "    \"out_proj_dtype\": \"Q8_0_SOA32\",\n";
+        js << "    \"ssm_state_dtype\": \"F32\",\n";
+        js << "    \"conv_state_dtype\": \"F32\"\n";
+        js << "  },\n";
+    }
     js << "  \"total_tensors\": " << all_meta.size() << ",\n";
     js << "  \"core_tensors\": 355,\n";
     js << "  \"routed_expert_tensors\": 5888,\n";
@@ -670,18 +707,22 @@ int run_pack(const std::string& model_dir, const std::string& out_path, bool qua
 int main(int argc, char** argv) {
     try {
         if (argc == 4 && std::strcmp(argv[1], "--pack") == 0) {
-            return run_pack(argv[2], argv[3], /*quant_core=*/false);
+            return run_pack(argv[2], argv[3], /*quant_core=*/false, /*quant_mamba_q8=*/false);
         }
         if (argc == 4 && std::strcmp(argv[1], "--pack-qcore") == 0) {
-            return run_pack(argv[2], argv[3], /*quant_core=*/true);
+            return run_pack(argv[2], argv[3], /*quant_core=*/true, /*quant_mamba_q8=*/false);
+        }
+        if (argc == 4 && std::strcmp(argv[1], "--pack-mambaq8") == 0) {
+            return run_pack(argv[2], argv[3], /*quant_core=*/true, /*quant_mamba_q8=*/true);
         }
         if (argc == 3 && std::strcmp(argv[1], "--verify") == 0) {
             return run_verify(argv[2]);
         }
         std::printf("cascade_pack (Cascade-3 .c3k container packer & verifier)\n");
         std::printf("Usage:\n");
-        std::printf("  %s --pack <hf_model_dir> <out.c3k>        (BF16 core + IQ4_NL experts)\n", argv[0]);
-        std::printf("  %s --pack-qcore <hf_model_dir> <out.c3k>  (IQ4_NL attn/shared + Q8_0 lm_head + BF16 Mamba)\n", argv[0]);
+        std::printf("  %s --pack <hf_model_dir> <out.c3k>          (BF16 core + IQ4_NL experts)\n", argv[0]);
+        std::printf("  %s --pack-qcore <hf_model_dir> <out.c3k>    (IQ4_NL attn/shared + Q8_0 lm_head + BF16 Mamba)\n", argv[0]);
+        std::printf("  %s --pack-mambaq8 <hf_model_dir> <out.c3k>  (qcore + Mamba-2 Q8_0_SOA32 + BF16 dt[64], Rule 3 waiver)\n", argv[0]);
         std::printf("  %s --verify <in.c3k>\n", argv[0]);
         return 0;
     } catch (const std::exception& e) {

@@ -238,7 +238,8 @@ __global__ void dequant_iq4_nl_to_f32_kernel(const uint8_t* __restrict__ qs,
     dst[j + 16] = d * s_lut[q >> 4];
 }
 
-__device__ __forceinline__ float dot_i8x4_f4(uint32_t w, const float4& xv) {
+// Bit-exact int8x4 -> fp32 dot product (exact arithmetic shift -> BFE.S32 + I2F on parallel XU/MIO pipe).
+__device__ __forceinline__ float dot_i8x4_f4_fast(uint32_t w, const float4& xv) {
     const int32_t i0 = static_cast<int32_t>(w << 24) >> 24;
     const int32_t i1 = static_cast<int32_t>(w << 16) >> 24;
     const int32_t i2 = static_cast<int32_t>(w <<  8) >> 24;
@@ -250,16 +251,34 @@ __device__ __forceinline__ float dot_i8x4_f4(uint32_t w, const float4& xv) {
     return s;
 }
 
-// Coalesced sm_86 Q8_0_SOA32 GEMV (T == 1, strict FP32 accumulation -> FP32 or BF16 + optional residual):
-//   qs: [N, nb, 32] int8 (2 x uint4 per 32-element block), scales: [N, nb] FP16.
-//   8 warps/block x 2 rows/warp = 16 rows/block; stride-36 s_x gives 0 bank conflicts on LDS.128!
-template <int WARPS_PER_BLOCK, bool OUT_BF16, bool FUSE_RESIDUAL>
-__global__ void gemv_q8_0_2row_kernel(const bf16_t* __restrict__ x,
-                                      const int8_t* __restrict__ qs,
-                                      const uint16_t* __restrict__ scales_u16,
-                                      const bf16_t* __restrict__ residual,
-                                      void* __restrict__ y_out,
-                                      int N, int K, int nb) {
+__device__ __forceinline__ float dot_u4_bf16_q8tail(uint4 x4, uint4 w4) {
+    float s = 0.0f;
+    const __nv_bfloat162* xb = reinterpret_cast<const __nv_bfloat162*>(&x4);
+    const __nv_bfloat162* wb = reinterpret_cast<const __nv_bfloat162*>(&w4);
+    #pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        const float2 xf = __bfloat1622float2(xb[i]);
+        const float2 wf = __bfloat1622float2(wb[i]);
+        s = fmaf(xf.x, wf.x, s);
+        s = fmaf(xf.y, wf.y, s);
+    }
+    return s;
+}
+
+// Coalesced sm_86 Q8_0_SOA32 GEMV (T == 1, strict FP32 accumulation, stride-36 FP32 SMEM s_x with
+// 0 bank conflicts on LDS.128, zero-I2F bit-exact PRMT int8->fp32, and optional fused BF16 tail
+// rows e.g. Mamba-2 dt[64] in ONE kernel launch -> 0 separate dt launches!).
+//   qs: [N_q8, nb, 32] int8 (2 x uint4 per 32-element block), scales: [N_q8, nb] FP16.
+//   tail_bf16 (optional): [N_tail, K] BF16 for rows [N_q8 .. N_q8 + N_tail - 1] (N_q8 must be even).
+template <int WARPS_PER_BLOCK, bool OUT_BF16, bool FUSE_RESIDUAL, bool HAS_BF16_TAIL>
+__global__ void __launch_bounds__(WARPS_PER_BLOCK * 32, 5)
+gemv_q8_0_2row_smem_kernel(const bf16_t* __restrict__ x,
+                           const int8_t* __restrict__ qs,
+                           const uint16_t* __restrict__ scales_u16,
+                           const bf16_t* __restrict__ tail_bf16,
+                           const bf16_t* __restrict__ residual,
+                           void* __restrict__ y_out,
+                           int N_q8, int N_total, int K, int nb) {
     extern __shared__ float s_x[]; // [nb * 36]
     for (int idx = threadIdx.x; idx < K; idx += blockDim.x) {
         const int blk = idx >> 5;
@@ -271,17 +290,47 @@ __global__ void gemv_q8_0_2row_kernel(const bf16_t* __restrict__ x,
     const int warp_id = threadIdx.x >> 5;
     const int lane = threadIdx.x & 31;
     const int row0 = (blockIdx.x * WARPS_PER_BLOCK + warp_id) * 2;
-    if (row0 >= N) return;
+    if (row0 >= N_total) return;
     const int row1 = row0 + 1;
-    const bool has_r1 = (row1 < N);
+
+    float acc0 = 0.0f;
+    float acc1 = 0.0f;
+    bool has_r1 = (row1 < N_total);
+
+    if constexpr (HAS_BF16_TAIL) {
+        if (row0 >= N_q8) {
+            const int dt_r0 = row0 - N_q8;
+            const int K_vec8 = K >> 3;
+            const uint4* x_u4 = reinterpret_cast<const uint4*>(x);
+            const uint4* w_r0 = reinterpret_cast<const uint4*>(tail_bf16) + static_cast<int64_t>(dt_r0) * K_vec8;
+            const uint4* w_r1 = has_r1 ? (w_r0 + K_vec8) : w_r0;
+            for (int k = lane; k < K_vec8; k += 32) {
+                const uint4 xv = __ldg(x_u4 + k);
+                const uint4 w0 = __ldg(w_r0 + k);
+                const uint4 w1 = __ldg(w_r1 + k);
+                acc0 += dot_u4_bf16_q8tail(xv, w0);
+                acc1 += dot_u4_bf16_q8tail(xv, w1);
+            }
+            #pragma unroll
+            for (int offset = 16; offset > 0; offset >>= 1) {
+                acc0 += __shfl_down_sync(0xFFFFFFFFu, acc0, offset);
+                acc1 += __shfl_down_sync(0xFFFFFFFFu, acc1, offset);
+            }
+            if (lane == 0) {
+                bf16_t* yb = static_cast<bf16_t*>(y_out);
+                yb[row0] = __float2bfloat16(acc0);
+                if (has_r1) yb[row1] = __float2bfloat16(acc1);
+            }
+            return;
+        }
+        has_r1 = (row1 < N_q8);
+    }
 
     const uint4* qs_r0 = reinterpret_cast<const uint4*>(qs) + static_cast<int64_t>(row0) * (nb * 2);
     const __half* sc_r0 = reinterpret_cast<const __half*>(scales_u16) + static_cast<int64_t>(row0) * nb;
     const uint4* qs_r1 = has_r1 ? (qs_r0 + (nb * 2)) : qs_r0;
     const __half* sc_r1 = has_r1 ? (sc_r0 + nb) : sc_r0;
 
-    float acc0 = 0.0f;
-    float acc1 = 0.0f;
     for (int b0 = 0; b0 < nb; b0 += 32) {
         const int b = b0 + lane;
         if (b < nb) {
@@ -297,19 +346,19 @@ __global__ void gemv_q8_0_2row_kernel(const bf16_t* __restrict__ x,
             const float4 x1 = *reinterpret_cast<const float4*>(xb +  4);
             const float4 x2 = *reinterpret_cast<const float4*>(xb +  8);
             const float4 x3 = *reinterpret_cast<const float4*>(xb + 12);
-            float bsum0 = dot_i8x4_f4(q0_lo.x, x0) + dot_i8x4_f4(q0_lo.y, x1) +
-                          dot_i8x4_f4(q0_lo.z, x2) + dot_i8x4_f4(q0_lo.w, x3);
-            float bsum1 = dot_i8x4_f4(q1_lo.x, x0) + dot_i8x4_f4(q1_lo.y, x1) +
-                          dot_i8x4_f4(q1_lo.z, x2) + dot_i8x4_f4(q1_lo.w, x3);
+            float bsum0 = dot_i8x4_f4_fast(q0_lo.x, x0) + dot_i8x4_f4_fast(q0_lo.y, x1) +
+                          dot_i8x4_f4_fast(q0_lo.z, x2) + dot_i8x4_f4_fast(q0_lo.w, x3);
+            float bsum1 = dot_i8x4_f4_fast(q1_lo.x, x0) + dot_i8x4_f4_fast(q1_lo.y, x1) +
+                          dot_i8x4_f4_fast(q1_lo.z, x2) + dot_i8x4_f4_fast(q1_lo.w, x3);
 
             const float4 x4 = *reinterpret_cast<const float4*>(xb + 16);
             const float4 x5 = *reinterpret_cast<const float4*>(xb + 20);
             const float4 x6 = *reinterpret_cast<const float4*>(xb + 24);
             const float4 x7 = *reinterpret_cast<const float4*>(xb + 28);
-            bsum0 += dot_i8x4_f4(q0_hi.x, x4) + dot_i8x4_f4(q0_hi.y, x5) +
-                     dot_i8x4_f4(q0_hi.z, x6) + dot_i8x4_f4(q0_hi.w, x7);
-            bsum1 += dot_i8x4_f4(q1_hi.x, x4) + dot_i8x4_f4(q1_hi.y, x5) +
-                     dot_i8x4_f4(q1_hi.z, x6) + dot_i8x4_f4(q1_hi.w, x7);
+            bsum0 += dot_i8x4_f4_fast(q0_hi.x, x4) + dot_i8x4_f4_fast(q0_hi.y, x5) +
+                     dot_i8x4_f4_fast(q0_hi.z, x6) + dot_i8x4_f4_fast(q0_hi.w, x7);
+            bsum1 += dot_i8x4_f4_fast(q1_hi.x, x4) + dot_i8x4_f4_fast(q1_hi.y, x5) +
+                     dot_i8x4_f4_fast(q1_hi.z, x6) + dot_i8x4_f4_fast(q1_hi.w, x7);
 
             acc0 = fmaf(d0, bsum0, acc0);
             acc1 = fmaf(d1, bsum1, acc1);
@@ -443,6 +492,20 @@ void dequant_iq4_nl_to_f32(const uint8_t* qs, const uint16_t* scales_u16,
     CUDA_CHECK(cudaGetLastError());
 }
 
+void init_iq4_q8_kernels() {
+    static bool done = false;
+    if (done) return;
+    cudaFuncSetAttribute(gemv_q8_0_2row_smem_kernel<8, false, false, false>,
+                         cudaFuncAttributePreferredSharedMemoryCarveout, 100);
+    cudaFuncSetAttribute(gemv_q8_0_2row_smem_kernel<8, true, true, false>,
+                         cudaFuncAttributePreferredSharedMemoryCarveout, 100);
+    cudaFuncSetAttribute(gemv_q8_0_2row_smem_kernel<8, true, false, false>,
+                         cudaFuncAttributePreferredSharedMemoryCarveout, 100);
+    cudaFuncSetAttribute(gemv_q8_0_2row_smem_kernel<8, true, false, true>,
+                         cudaFuncAttributePreferredSharedMemoryCarveout, 100);
+    done = true;
+}
+
 void gemv_q8_0_to_f32_sm86(const bf16_t* x, const int8_t* qs, const uint16_t* scales_u16,
                            float* y, int N, int K, cudaStream_t stream) {
     if (N <= 0 || K <= 0 || (K % 32) != 0) {
@@ -454,8 +517,8 @@ void gemv_q8_0_to_f32_sm86(const bf16_t* x, const int8_t* qs, const uint16_t* sc
     const size_t smem_bytes = static_cast<size_t>(nb) * 36ULL * sizeof(float);
     dim3 block(kWarpsPerBlock * 32);
     dim3 grid((N + kRowsPerBlock - 1) / kRowsPerBlock);
-    gemv_q8_0_2row_kernel<kWarpsPerBlock, false, false><<<grid, block, smem_bytes, stream>>>(
-        x, qs, scales_u16, nullptr, y, N, K, nb);
+    gemv_q8_0_2row_smem_kernel<kWarpsPerBlock, false, false, false><<<grid, block, smem_bytes, stream>>>(
+        x, qs, scales_u16, nullptr, nullptr, y, N, N, K, nb);
     CUDA_CHECK(cudaGetLastError());
 }
 
@@ -471,12 +534,35 @@ void gemv_q8_0_to_bf16_sm86(const bf16_t* x, const int8_t* qs, const uint16_t* s
     dim3 block(kWarpsPerBlock * 32);
     dim3 grid((N + kRowsPerBlock - 1) / kRowsPerBlock);
     if (residual != nullptr) {
-        gemv_q8_0_2row_kernel<kWarpsPerBlock, true, true><<<grid, block, smem_bytes, stream>>>(
-            x, qs, scales_u16, residual, y, N, K, nb);
+        gemv_q8_0_2row_smem_kernel<kWarpsPerBlock, true, true, false><<<grid, block, smem_bytes, stream>>>(
+            x, qs, scales_u16, nullptr, residual, y, N, N, K, nb);
     } else {
-        gemv_q8_0_2row_kernel<kWarpsPerBlock, true, false><<<grid, block, smem_bytes, stream>>>(
-            x, qs, scales_u16, nullptr, y, N, K, nb);
+        gemv_q8_0_2row_smem_kernel<kWarpsPerBlock, true, false, false><<<grid, block, smem_bytes, stream>>>(
+            x, qs, scales_u16, nullptr, nullptr, y, N, N, K, nb);
     }
+    CUDA_CHECK(cudaGetLastError());
+}
+
+void gemv_q8_0_with_bf16_tail_to_bf16_sm86(const bf16_t* x,
+                                           const int8_t* qs, const uint16_t* scales_u16, int N_q8,
+                                           const bf16_t* tail_bf16, int N_tail,
+                                           bf16_t* y, int K, cudaStream_t stream) {
+    if (N_q8 <= 0 || N_tail < 0 || K <= 0 || (K % 32) != 0 || (N_q8 % 2) != 0) {
+        throw std::runtime_error("gemv_q8_0_with_bf16_tail_to_bf16_sm86: invalid dimensions");
+    }
+    if (N_tail == 0 || tail_bf16 == nullptr) {
+        gemv_q8_0_to_bf16_sm86(x, qs, scales_u16, y, N_q8, K, nullptr, stream);
+        return;
+    }
+    constexpr int kWarpsPerBlock = 8;
+    constexpr int kRowsPerBlock = kWarpsPerBlock * 2;
+    const int nb = K / 32;
+    const size_t smem_bytes = static_cast<size_t>(nb) * 36ULL * sizeof(float);
+    const int N_total = N_q8 + N_tail;
+    dim3 block(kWarpsPerBlock * 32);
+    dim3 grid((N_total + kRowsPerBlock - 1) / kRowsPerBlock);
+    gemv_q8_0_2row_smem_kernel<kWarpsPerBlock, true, false, true><<<grid, block, smem_bytes, stream>>>(
+        x, qs, scales_u16, tail_bf16, nullptr, y, N_q8, N_total, K, nb);
     CUDA_CHECK(cudaGetLastError());
 }
 

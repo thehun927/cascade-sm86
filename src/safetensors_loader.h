@@ -66,9 +66,10 @@ struct LayerWeights {
 
     // Mamba-2 (M)
     bool mamba_is_q8 = false;
+    int mamba_in_q8_rows = 0;       // 10240 when dt[64] is BF16, 10304 if pure Q8
     bf16_t* d_ssm_in = nullptr;     // [10304, 2688]
-    Q8DeviceMatrix d_ssm_in_q8{};   // [10304, 2688] Q8_0_SOA32 (tinker probe only)
-    bf16_t* d_ssm_in_dt_bf16 = nullptr; // [64, 2688] BF16 exact dt rows [10240..10303] (tinker probe only)
+    Q8DeviceMatrix d_ssm_in_q8{};   // [mamba_in_q8_rows, 2688] Q8_0_SOA32
+    bf16_t* d_ssm_in_dt_bf16 = nullptr; // [64, 2688] BF16 exact dt rows [10240..10303]
     float* d_conv1d_w = nullptr;    // [6144, 4] FP32
     float* d_conv1d_b = nullptr;    // [6144] FP32
     float* d_dt_bias = nullptr;     // [64] FP32

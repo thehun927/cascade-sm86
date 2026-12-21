@@ -92,6 +92,16 @@ inline constexpr size_t q8_0_matrix_bytes(int N, int K) {
     return q8_0_qs_bytes(N, K) + q8_0_scales_bytes(N, K);
 }
 
+// Hybrid Mamba-2 in_proj layout: [N_q8, K] Q8_0_SOA32 followed immediately by [N_dt, K] raw BF16.
+// For Cascade-3 (N_q8=10240, N_dt=64, K=2688): all three sub-arrays are exact multiples of 256 bytes!
+inline constexpr size_t q8_0_dtbf16_dt_offset(int N_q8, int K) {
+    return q8_0_matrix_bytes(N_q8, K);
+}
+
+inline constexpr size_t q8_0_dtbf16_matrix_bytes(int N_q8, int N_dt, int K) {
+    return q8_0_matrix_bytes(N_q8, K) + static_cast<size_t>(N_dt) * static_cast<size_t>(K) * 2ULL;
+}
+
 inline constexpr uint64_t align_up(uint64_t val, uint64_t align) {
     return (val + align - 1ULL) & ~(align - 1ULL);
 }

@@ -1921,11 +1921,12 @@ int run_test_bf16_gemv() {
 // Phase 3 Step 5 Unit Test: verifies Q8_0_SOA32 lm_head GEMV & tiled dequant+SGEMM, plus IQ4_NL_SOA32
 // quantized-core GEMVs (shared_up/down, attn Q/K/V/O + residual fusion) vs GPU dequant+SGEMM & measures GB/s.
 int run_test_qcore_gemv(const std::string& c3k_path) {
+    cascade::kernels::init_iq4_q8_kernels();
     cascade::LoadOptions opts;
     opts.load_embeddings = false;
     opts.load_lm_head = true;
     opts.load_all_layers = false;
-    opts.only_layers = {1, 5, 20, 42};
+    opts.only_layers = {0, 1, 5, 20, 42};
 
     cascade::ModelWeights weights;
     const auto cfg = load_model_auto(c3k_path, weights, opts, /*verify_c3k_core=*/true);
@@ -2129,6 +2130,82 @@ int run_test_qcore_gemv(const std::string& c3k_path) {
         CUDA_CHECK(cudaFree(d_fq));
         CUDA_CHECK(cudaFree(d_fk));
         CUDA_CHECK(cudaFree(d_fv));
+    }
+
+    // 4. Optional Slice A Mamba-2 Q8_0_SOA32 (+ fused BF16 dt[64]) unit & bandwidth check (L00)
+    if (weights.layers[0].mamba_is_q8) {
+        const auto& lw = weights.layers[0];
+        const int d_in = cfg.mamba_in_proj_dim;
+        const int d_inner = cfg.mamba_d_inner;
+        const int n_q8 = lw.mamba_in_q8_rows;
+        const int n_dt = (lw.d_ssm_in_dt_bf16 != nullptr) ? (d_in - n_q8) : 0;
+        cascade::bf16_t *d_min0 = nullptr, *d_min1 = nullptr;
+        CUDA_CHECK(cudaMalloc(&d_min0, static_cast<size_t>(d_in) * sizeof(cascade::bf16_t)));
+        CUDA_CHECK(cudaMalloc(&d_min1, static_cast<size_t>(d_in) * sizeof(cascade::bf16_t)));
+
+        upload_f32_as_bf16(make_vec(H, 8888u), d_x);
+        cascade::kernels::gemv_q8_0_with_bf16_tail_to_bf16_sm86(
+            d_x, lw.d_ssm_in_q8.qs, lw.d_ssm_in_q8.scales, n_q8,
+            lw.d_ssm_in_dt_bf16, n_dt, d_min0, H);
+        // Reference: tiled Q8 dequant + cuBLAS SGEMM for rows 0..n_q8-1, exact gemv_bf16_sm86 for dt[64]
+        cascade::kernels::cast_bf16_to_f32(d_x, d_x_f32, H);
+        const int nb_h = H / 32;
+        for (int r0 = 0; r0 < n_q8; r0 += 4096) {
+            const int nt = std::min(4096, n_q8 - r0);
+            cascade::kernels::dequant_q8_0_to_f32(lw.d_ssm_in_q8.qs + static_cast<size_t>(r0) * H,
+                                                  lw.d_ssm_in_q8.scales + static_cast<size_t>(r0) * nb_h,
+                                                  d_w_f32, nt, H);
+            cascade::kernels::linear_f32(cublas, d_x_f32, d_w_f32, d_y_f32, 1, nt, H);
+            cascade::kernels::cast_f32_to_bf16(d_y_f32, d_min1 + r0, nt);
+        }
+        if (n_dt > 0) {
+            cascade::kernels::gemv_bf16_sm86(d_x, lw.d_ssm_in_dt_bf16, d_min1 + n_q8, n_dt, H);
+        }
+        CUDA_CHECK(cudaDeviceSynchronize());
+        auto a = download_bf16_as_f32(d_min0, d_in);
+        auto b = download_bf16_as_f32(d_min1, d_in);
+        double ma, rl, cos;
+        int ex, nf;
+        compare_vec(a, b, ma, rl, cos, ex, nf);
+        int dt_exact = 0;
+        for (int r = n_q8; r < d_in; ++r) if (a[r] == b[r]) ++dt_exact;
+        const double us = time_us([&]() {
+            cascade::kernels::gemv_q8_0_with_bf16_tail_to_bf16_sm86(
+                d_x, lw.d_ssm_in_q8.qs, lw.d_ssm_in_q8.scales, n_q8,
+                lw.d_ssm_in_dt_bf16, n_dt, d_min0, H);
+        }, 100);
+        const size_t bytes_in = cascade::q8_0_dtbf16_matrix_bytes(n_q8, n_dt, H);
+        const double gb_s = static_cast<double>(bytes_in) / (us * 1e3);
+        const bool ok = (nf == 0 && cos >= 0.9999999 && rl < 1e-3 && dt_exact == n_dt);
+        if (!ok) all_pass = false;
+        ++checks;
+        std::printf("  [qcore %-14s] [%6d,%4d] Q8+DT  cos=%.8f rel=%.2e dt_ex=%d/%d | %6.2f us (%5.1f GB/s) | %s\n",
+                    "L00_mamba_in", d_in, H, cos, rl, dt_exact, n_dt, us, gb_s, ok ? "PASS" : "FAIL");
+        CUDA_CHECK(cudaFree(d_min0));
+        CUDA_CHECK(cudaFree(d_min1));
+
+        // out_proj [2688, 4096] with residual fusion
+        upload_f32_as_bf16(make_vec(d_inner, 9999u), d_x);
+        upload_f32_as_bf16(make_vec(H, 1234u), d_res);
+        cascade::kernels::gemv_q8_0_to_bf16_sm86(d_x, lw.d_ssm_out_q8.qs, lw.d_ssm_out_q8.scales, d_y0, H, d_inner, d_res);
+        cascade::kernels::dequant_q8_0_to_f32(lw.d_ssm_out_q8.qs, lw.d_ssm_out_q8.scales, d_w_f32, H, d_inner);
+        cascade::kernels::cast_bf16_to_f32(d_x, d_x_f32, d_inner);
+        cascade::kernels::linear_f32(cublas, d_x_f32, d_w_f32, d_y_f32, 1, H, d_inner);
+        cascade::kernels::cast_f32_to_bf16(d_y_f32, d_y1, H);
+        cascade::kernels::add_residual_bf16(d_res, d_y1, d_y1, H);
+        CUDA_CHECK(cudaDeviceSynchronize());
+        auto ao = download_bf16_as_f32(d_y0, H);
+        auto bo = download_bf16_as_f32(d_y1, H);
+        compare_vec(ao, bo, ma, rl, cos, ex, nf);
+        const double us_o = time_us([&]() {
+            cascade::kernels::gemv_q8_0_to_bf16_sm86(d_x, lw.d_ssm_out_q8.qs, lw.d_ssm_out_q8.scales, d_y0, H, d_inner, d_res);
+        }, 200);
+        const double gb_so = static_cast<double>(cascade::q8_0_matrix_bytes(H, d_inner)) / (us_o * 1e3);
+        const bool ok_o = (nf == 0 && cos >= 0.9999999 && rl < 1e-3);
+        if (!ok_o) all_pass = false;
+        ++checks;
+        std::printf("  [qcore %-14s] [%6d,%4d] Q8_res cos=%.8f rel=%.2e exact=%4d/%4d | %6.2f us (%5.1f GB/s) | %s\n",
+                    "L00_mamba_out", H, d_inner, cos, rl, ex, H, us_o, gb_so, ok_o ? "PASS" : "FAIL");
     }
 
     CUDA_CHECK(cudaEventDestroy(ev0));

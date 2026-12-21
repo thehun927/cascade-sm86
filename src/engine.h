@@ -15,6 +15,10 @@
 
 namespace cascade {
 
+// Slice B validated mid/late top-k=4 bitmask (eslots [1,9,12,13,14,15,17,18,19,20,21,22]
+// = layers L03,L22,L29,L31,L34,L36,L40,L43,L45,L47,L49,L51), strictly NO renormalization.
+static constexpr uint32_t kK4MidLateMask = 0x7ef202u;
+
 struct EngineOptions {
     // VRAM hot-expert cache sizing:
     //   -1 = auto-fit inside <= 7.5 GiB total VRAM (target ~7,350 MiB total incl. desktop/context)
@@ -43,10 +47,12 @@ struct EngineOptions {
     // 4k (+1.89 tok/s -> 104.21) and 128k (+1.54 tok/s -> 89.37). Configurable via --max-bg-promos N.
     int max_bg_promos_per_tok = 1;
 
+    // Slice B opt-in per-layer K=6->4 mask (bit eslot 0..22): drop ranks 4,5 WITHOUT renormalization.
+    // Default 0 = K=6 everywhere (bit-identical to shipped behavior). --k4-midlate sets kK4MidLateMask.
+    uint32_t k4_mask = 0;
+
     // Tinker sandbox probe controls (default OFF -> bit-exact shipped behavior)
     bool tinker_dump_routing = false;   // record per-expert counts[2944] & top-6 weights across prefill+decode
-    uint32_t tinker_k4_mask = 0;        // bit eslot (0..22): drop ranks 4,5 (K=6->4) on that MoE layer
-    bool tinker_k4_renorm = false;      // true: rescale surviving weights to sum6; false: no-renorm (lower rel_l2!)
     float tinker_dynamic_tau = 0.0f;    // >0: on eslot>0, drop ranks 4/5 if w_rank / sum6 < tau
     bool disable_span_prefill = false;  // test-only override to force 1-chunk prefill for equivalence verification
     int force_span_tokens = 0;          // test-only cap on span tokens (0 = auto widest fitting up to 32768)

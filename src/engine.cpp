@@ -855,33 +855,29 @@ void CascadeEngine::forward_moe_layer(int layer_idx, const bf16_t* d_x_in, int T
     }
 
     // 4. Two-pass zero-allocation counting sort into flat pinned bucket arrays (ascending expert-ID order 0..127)
-    const bool layer_k4 = ((opts_.tinker_k4_mask >> eslot) & 1u) != 0u;
+    // Slice B (--k4-midlate): drop ranks 4,5 on masked mid/late layers with NO renormalization.
+    const bool layer_k4 = ((opts_.k4_mask >> eslot) & 1u) != 0u;
     int exp_cnt[128] = {};
     int exp_off[128] = {};
     int exp_cur[128] = {};
     int total_pairs = 0;
 
-    auto token_k_keep = [&](int t, float& out_renorm) -> int {
+    auto token_k_keep = [&](int t) -> int {
         int k_keep = layer_k4 ? 4 : K;
-        float sum_all = 0.0f;
-        for (int k = 0; k < K; ++k) sum_all += h_pf_topk_w_[t * K + k];
-        if (!layer_k4 && opts_.tinker_dynamic_tau > 0.0f && eslot > 0 && sum_all > 0.0f) {
-            while (k_keep > 4 && (h_pf_topk_w_[t * K + (k_keep - 1)] / sum_all) < opts_.tinker_dynamic_tau) {
-                --k_keep;
+        if (!layer_k4 && opts_.tinker_dynamic_tau > 0.0f && eslot > 0) {
+            float sum_all = 0.0f;
+            for (int k = 0; k < K; ++k) sum_all += h_pf_topk_w_[t * K + k];
+            if (sum_all > 0.0f) {
+                while (k_keep > 4 && (h_pf_topk_w_[t * K + (k_keep - 1)] / sum_all) < opts_.tinker_dynamic_tau) {
+                    --k_keep;
+                }
             }
-        }
-        out_renorm = 1.0f;
-        if (k_keep < K && opts_.tinker_k4_renorm) {
-            float sum_k = 0.0f;
-            for (int k = 0; k < k_keep; ++k) sum_k += h_pf_topk_w_[t * K + k];
-            if (sum_k > 1e-12f) out_renorm = sum_all / sum_k;
         }
         return k_keep;
     };
 
     for (int t = 0; t < T; ++t) {
-        float dummy_rn = 1.0f;
-        const int k_keep = token_k_keep(t, dummy_rn);
+        const int k_keep = token_k_keep(t);
         for (int k = 0; k < k_keep; ++k) {
             ++exp_cnt[h_pf_topk_idx_[t * K + k]];
         }
@@ -892,13 +888,12 @@ void CascadeEngine::forward_moe_layer(int layer_idx, const bf16_t* d_x_in, int T
         total_pairs += exp_cnt[e];
     }
     for (int t = 0; t < T; ++t) {
-        float renorm_scale = 1.0f;
-        const int k_keep = token_k_keep(t, renorm_scale);
+        const int k_keep = token_k_keep(t);
         for (int k = 0; k < k_keep; ++k) {
             const int e = h_pf_topk_idx_[t * K + k];
             const int pos = exp_cur[e]++;
             h_pf_bucket_tok_[pos] = t;
-            h_pf_bucket_w_[pos] = h_pf_topk_w_[t * K + k] * renorm_scale;
+            h_pf_bucket_w_[pos] = h_pf_topk_w_[t * K + k];
         }
     }
 
@@ -942,9 +937,10 @@ void CascadeEngine::forward_moe_layer(int layer_idx, const bf16_t* d_x_in, int T
             const int hot_start = std::max(0, tot - 512);
             if (chunk_offset + T > tail_start) {
                 const int t0 = std::max(0, tail_start - chunk_offset);
+                const int k_track = layer_k4 ? 4 : K;
                 for (int t = t0; t < T; ++t) {
                     const uint32_t w = ((chunk_offset + t) >= hot_start) ? 4u : 1u;
-                    for (int k = 0; k < K; ++k) {
+                    for (int k = 0; k < k_track; ++k) {
                         expert_cache_.record_prefill_use(eslot * E + h_pf_topk_idx_[t * K + k], w);
                     }
                 }
@@ -1085,29 +1081,26 @@ void CascadeEngine::forward_moe_decode_streaming(int layer_idx, int eslot, const
         }
     }
 
-    int k_active = (((opts_.tinker_k4_mask >> eslot) & 1u) != 0u) ? 4 : 6;
-    float sum_all_w = 0.0f;
-    for (int k = 0; k < 6; ++k) sum_all_w += h_topk_w_pinned_[k];
-    if (k_active == 6 && opts_.tinker_dynamic_tau > 0.0f && eslot > 0 && sum_all_w > 0.0f) {
-        while (k_active > 4 && (h_topk_w_pinned_[k_active - 1] / sum_all_w) < opts_.tinker_dynamic_tau) {
-            --k_active;
+    int k_active = (((opts_.k4_mask >> eslot) & 1u) != 0u) ? 4 : 6;
+    if (k_active == 6 && opts_.tinker_dynamic_tau > 0.0f && eslot > 0) {
+        float sum_all_w = 0.0f;
+        for (int k = 0; k < 6; ++k) sum_all_w += h_topk_w_pinned_[k];
+        if (sum_all_w > 0.0f) {
+            while (k_active > 4 && (h_topk_w_pinned_[k_active - 1] / sum_all_w) < opts_.tinker_dynamic_tau) {
+                --k_active;
+            }
         }
-    }
-    float k_renorm = 1.0f;
-    if (k_active < 6 && opts_.tinker_k4_renorm) {
-        float sum_k_w = 0.0f;
-        for (int k = 0; k < k_active; ++k) sum_k_w += h_topk_w_pinned_[k];
-        if (sum_k_w > 1e-12f) k_renorm = sum_all_w / sum_k_w;
     }
     tinker_kept_experts_sum_ += static_cast<uint64_t>(k_active);
     ++tinker_kept_layers_sum_;
 
-    // Insertion-sort the k_active selected experts in strict ascending expert-ID order (zero allocations)
+    // Insertion-sort the k_active selected experts in strict ascending expert-ID order (zero allocations).
+    // Strictly NO renormalization when k_active < 6 (Slice B rule: renorm is proven poison).
     int32_t s_idx[6];
     float s_w[6];
     for (int k = 0; k < k_active; ++k) {
         s_idx[k] = h_topk_idx_pinned_[k];
-        s_w[k] = h_topk_w_pinned_[k] * k_renorm;
+        s_w[k] = h_topk_w_pinned_[k];
     }
     for (int i = 1; i < k_active; ++i) {
         const int32_t ki = s_idx[i];
@@ -2068,6 +2061,8 @@ bool CascadeEngine::forward_tokens_spanned(const int32_t* h_token_ids, int T,
                         }
                     }
                 }
+                const bool layer_k4 = ((opts_.k4_mask >> eslot) & 1u) != 0u;
+                const int k_track = layer_k4 ? 4 : K;
                 if (opts_.track_prefill_counts && T > 1) {
                     const int tail_start = std::max(0, T - 2048);
                     const int hot_start = std::max(0, T - 512);
@@ -2075,38 +2070,32 @@ bool CascadeEngine::forward_tokens_spanned(const int32_t* h_token_ids, int T,
                         const int t0 = std::max(0, tail_start - span_off);
                         for (int t = t0; t < span_T; ++t) {
                             const uint32_t w = ((span_off + t) >= hot_start) ? 4u : 1u;
-                            for (int k = 0; k < K; ++k) {
+                            for (int k = 0; k < k_track; ++k) {
                                 expert_cache_.record_prefill_use(eslot * E + h_span_topk_idx_[t * K + k], w);
                             }
                         }
                     }
                 }
 
-                const bool layer_k4 = ((opts_.tinker_k4_mask >> eslot) & 1u) != 0u;
                 int exp_cnt[128] = {};
                 int exp_off[128] = {};
                 int exp_cur[128] = {};
                 int total_pairs = 0;
-                auto token_k_keep = [&](int t, float& out_renorm) -> int {
+                auto token_k_keep = [&](int t) -> int {
                     int k_keep = layer_k4 ? 4 : K;
-                    float sum_all = 0.0f;
-                    for (int k = 0; k < K; ++k) sum_all += h_span_topk_w_[t * K + k];
-                    if (!layer_k4 && opts_.tinker_dynamic_tau > 0.0f && eslot > 0 && sum_all > 0.0f) {
-                        while (k_keep > 4 && (h_span_topk_w_[t * K + (k_keep - 1)] / sum_all) < opts_.tinker_dynamic_tau) {
-                            --k_keep;
+                    if (!layer_k4 && opts_.tinker_dynamic_tau > 0.0f && eslot > 0) {
+                        float sum_all = 0.0f;
+                        for (int k = 0; k < K; ++k) sum_all += h_span_topk_w_[t * K + k];
+                        if (sum_all > 0.0f) {
+                            while (k_keep > 4 && (h_span_topk_w_[t * K + (k_keep - 1)] / sum_all) < opts_.tinker_dynamic_tau) {
+                                --k_keep;
+                            }
                         }
-                    }
-                    out_renorm = 1.0f;
-                    if (k_keep < K && opts_.tinker_k4_renorm) {
-                        float sum_k = 0.0f;
-                        for (int k = 0; k < k_keep; ++k) sum_k += h_span_topk_w_[t * K + k];
-                        if (sum_k > 1e-12f) out_renorm = sum_all / sum_k;
                     }
                     return k_keep;
                 };
                 for (int t = 0; t < span_T; ++t) {
-                    float dummy_rn = 1.0f;
-                    const int k_keep = token_k_keep(t, dummy_rn);
+                    const int k_keep = token_k_keep(t);
                     for (int k = 0; k < k_keep; ++k) {
                         ++exp_cnt[h_span_topk_idx_[t * K + k]];
                     }
@@ -2117,13 +2106,12 @@ bool CascadeEngine::forward_tokens_spanned(const int32_t* h_token_ids, int T,
                     total_pairs += exp_cnt[e];
                 }
                 for (int t = 0; t < span_T; ++t) {
-                    float renorm_scale = 1.0f;
-                    const int k_keep = token_k_keep(t, renorm_scale);
+                    const int k_keep = token_k_keep(t);
                     for (int k = 0; k < k_keep; ++k) {
                         const int e = h_span_topk_idx_[t * K + k];
                         const int pos = exp_cur[e]++;
                         h_span_buck_tok_[pos] = t;
-                        h_span_buck_w_[pos] = h_span_topk_w_[t * K + k] * renorm_scale;
+                        h_span_buck_w_[pos] = h_span_topk_w_[t * K + k];
                     }
                 }
 

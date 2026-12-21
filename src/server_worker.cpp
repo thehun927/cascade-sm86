@@ -156,6 +156,7 @@ int run_generate_cli(int argc, char** argv) {
         else if (std::strcmp(argv[i], "--top-p") == 0 && i + 1 < argc) top_p = std::strtof(argv[++i], nullptr);
         else if (std::strcmp(argv[i], "--max-tokens") == 0 && i + 1 < argc) max_tokens_override = std::atoi(argv[++i]);
         else if (std::strcmp(argv[i], "--no-graphs") == 0) eopts.use_cuda_graphs = false;
+        else if (std::strcmp(argv[i], "--k4-midlate") == 0) eopts.k4_mask = kK4MidLateMask;
     }
 
     const auto doc = parse_json_file(prompts_json_path);
@@ -297,6 +298,7 @@ int run_serve_worker(int argc, char** argv) {
         else if (std::strcmp(argv[i], "--cpu-share") == 0 && i + 1 < argc) eopts.cpu_miss_share = std::strtof(argv[++i], nullptr);
         else if (std::strcmp(argv[i], "--cpu-threads") == 0 && i + 1 < argc) eopts.cpu_threads = std::atoi(argv[++i]);
         else if (std::strcmp(argv[i], "--no-graphs") == 0) eopts.use_cuda_graphs = false;
+        else if (std::strcmp(argv[i], "--k4-midlate") == 0) eopts.k4_mask = kK4MidLateMask;
     }
 
     const auto t_load0 = std::chrono::steady_clock::now();
@@ -319,19 +321,21 @@ int run_serve_worker(int argc, char** argv) {
     const double total_mib = static_cast<double>(total_b) / (1024.0 * 1024.0);
 
     std::fprintf(stderr,
-                 "[serve-worker] Ready in %.2fs | model=%s ctx=%d chunk=%d bg=%d cpu_share=%.2f(t=%d) graphs=%d | "
+                 "[serve-worker] Ready in %.2fs | model=%s ctx=%d chunk=%d bg=%d cpu_share=%.2f(t=%d) graphs=%d k4_midlate=%d | "
                  "cache=%d slots | VRAM free=%.1f/%.1f MiB\n",
                  load_s, model_path.c_str(), max_seq_len, max_chunk, eopts.max_bg_promos_per_tok,
                  eopts.cpu_miss_share, eopts.cpu_threads, eopts.use_cuda_graphs ? 1 : 0,
+                 eopts.k4_mask == kK4MidLateMask ? 1 : 0,
                  engine.expert_cache().num_slots(), free_mib, total_mib);
     std::fflush(stderr);
 
     std::fprintf(proto_fp,
                  "{\"event\":\"ready\",\"ctx\":%d,\"chunk\":%d,\"vocab_size\":%d,"
-                 "\"cache_slots\":%d,\"max_bg_promos\":%d,\"load_s\":%.4f,"
+                 "\"cache_slots\":%d,\"max_bg_promos\":%d,\"k4_midlate\":%s,\"load_s\":%.4f,"
                  "\"vram_free_mib\":%.1f,\"vram_total_mib\":%.1f}\n",
                  max_seq_len, max_chunk, cfg.vocab_size,
-                 engine.expert_cache().num_slots(), eopts.max_bg_promos_per_tok, load_s,
+                 engine.expert_cache().num_slots(), eopts.max_bg_promos_per_tok,
+                 eopts.k4_mask == kK4MidLateMask ? "true" : "false", load_s,
                  free_mib, total_mib);
     std::fflush(proto_fp);
 

@@ -145,6 +145,7 @@ __global__ void moe_combine_6_bf16_kernel(const bf16_t* __restrict__ slot_outs,
     #pragma unroll
     for (int k = 0; k < 6; ++k) {
         const float w = sorted_weights[k];
+        if (w == 0.0f) continue;
         const float val = __bfloat162float(slot_outs[static_cast<int64_t>(k) * hidden_size + d]);
         const float term = __bfloat162float(__float2bfloat16(w * val));
         acc = __bfloat162float(__float2bfloat16(acc + term));

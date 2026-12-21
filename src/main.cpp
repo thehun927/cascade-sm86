@@ -3806,12 +3806,17 @@ int run_test_fa2_prefill() {
 
 // Bench prompt location for the self-test helpers below (the prompt files are
 // produced by bench/prepare_bench_prompts.py): $SLUICE_BENCH_PROMPTS_DIR,
-// defaulting to the repo-relative work/phase3_bench_prompts (bench commands
+// else $SLUICE_WORK_DIR/phase3_bench_prompts, defaulting to the repo-relative
+// work/phase3_bench_prompts (bench commands
 // run from the repo root). read_raw_file throws with the full path when the
 // file is missing.
 static std::string bench_prompt_path(const char* file_name) {
     const char* dir = std::getenv("SLUICE_BENCH_PROMPTS_DIR");
-    const std::string base = (dir != nullptr && *dir != '\0') ? dir : "work/phase3_bench_prompts";
+    if (dir != nullptr && *dir != '\0') return std::string(dir) + "/" + file_name;
+    const char* work = std::getenv("SLUICE_WORK_DIR");
+    const std::string base = (work != nullptr && *work != '\0')
+        ? std::string(work) + "/phase3_bench_prompts"
+        : "work/phase3_bench_prompts";
     return base + "/" + file_name;
 }
 
@@ -3826,9 +3831,14 @@ int run_test_span_eq(const std::string& c3k_path) {
     lopts.pin_embeddings_host = true;
     weights.load_c3k(c3k_path, lopts, /*verify_core_checksums=*/false);
 
-    // Deterministic real prompt tokens from prompt_4k.bin (or synthetic fallback)
+    // Deterministic real prompt tokens from prompt_4k.bin
     const int T = 2500;
     std::vector<int32_t> tokens = cascade::read_raw_file<int32_t>(bench_prompt_path("prompt_4k.bin"));
+    if (tokens.size() < static_cast<size_t>(T)) {
+        throw std::runtime_error("prompt file " + bench_prompt_path("prompt_4k.bin") + " has " +
+                                 std::to_string(tokens.size()) + " tokens, fewer than the required " +
+                                 std::to_string(T));
+    }
     tokens.resize(T);
 
     cascade::EngineOptions eopts;
@@ -3926,6 +3936,11 @@ int run_test_mamba_scan_gate(const std::string& c3k_path) {
     const int H = cfg.hidden_size;
     const int T_total = 3349; // 3 x 1024 + 277 non-multiple-of-32 tail!
     std::vector<int32_t> tokens = cascade::read_raw_file<int32_t>(bench_prompt_path("prompt_4k.bin"));
+    if (tokens.size() < static_cast<size_t>(T_total)) {
+        throw std::runtime_error("prompt file " + bench_prompt_path("prompt_4k.bin") + " has " +
+                                 std::to_string(tokens.size()) + " tokens, fewer than the required " +
+                                 std::to_string(T_total));
+    }
     tokens.resize(T_total);
 
     // Capture real hidden inputs entering ALL 23 Mamba layers via ForwardHooks!

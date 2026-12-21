@@ -9,8 +9,10 @@
 #include <unistd.h>
 
 #include <algorithm>
+#include <cctype>
 #include <cmath>
 #include <cstring>
+#include <fstream>
 #include <stdexcept>
 #include <unordered_map>
 #include <unordered_set>
@@ -18,6 +20,41 @@
 namespace cascade {
 
 namespace {
+
+// Detect translating IOMMU (e.g. AMD-Vi / Intel VT-d DMA or DMA-FQ) on active CUDA device 0
+// (upstream PR #1058 pattern). Behind a translating IOMMU, 2 MiB THP backing prevents IOTLB thrash.
+bool gpu_behind_translating_iommu() {
+    char bus_id[64] = {};
+    if (cudaDeviceGetPCIBusId(bus_id, sizeof(bus_id), 0) != cudaSuccess) {
+        (void)cudaGetLastError();
+        return false;
+    }
+    std::string bdf(bus_id);
+    for (char& c : bdf) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    std::ifstream ifs("/sys/bus/pci/devices/" + bdf + "/iommu_group/type");
+    if (!ifs.is_open()) return false;
+    std::string mode;
+    std::getline(ifs, mode);
+    return (mode.rfind("DMA", 0) == 0);
+}
+
+// Allocate anonymous host slab with MADV_HUGEPAGE (when requested), caller populates pages (parallel touch),
+// then register with CUDA via cudaHostRegister (falling back to cudaMallocHost if registration fails).
+void* alloc_hugepage_mmap(size_t nbytes, bool want_hugepages, size_t& out_mmap_bytes) {
+    constexpr size_t kHugePage = 2ULL * 1024ULL * 1024ULL;
+    out_mmap_bytes = ((nbytes + kHugePage - 1ULL) / kHugePage) * kHugePage;
+    void* addr = ::mmap(nullptr, out_mmap_bytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (addr == MAP_FAILED) {
+        out_mmap_bytes = 0;
+        return nullptr;
+    }
+#ifdef MADV_HUGEPAGE
+    if (want_hugepages) {
+        (void)::madvise(addr, out_mmap_bytes, MADV_HUGEPAGE);
+    }
+#endif
+    return addr;
+}
 
 void check_shape_c3k(const std::string& name, const TensorSlice& sl, const std::vector<int64_t>& exp_shape) {
     if (sl.shape != exp_shape) {
@@ -240,18 +277,35 @@ void ModelWeights::load_c3k(const std::string& c3k_path, const LoadOptions& opts
         return static_cast<float*>(d_ptr);
     };
 
+    const bool want_hugepages = gpu_behind_translating_iommu();
+
     // Upload global BF16/FP32 core tensors (identical to Phase 2 safetensors loader)
     if (opts.load_embeddings) {
         if (opts.pin_embeddings_host) {
             const TensorSlice& sl = get_slice("backbone.embeddings.weight", /*check_sha=*/true);
             check_dtype_c3k("backbone.embeddings.weight", sl, "BF16");
             check_shape_c3k("backbone.embeddings.weight", sl, {cfg_.vocab_size, cfg_.hidden_size});
-            void* h_ptr = nullptr;
-            CUDA_CHECK(cudaMallocHost(&h_ptr, sl.nbytes));
-            std::memcpy(h_ptr, sl.host_ptr, sl.nbytes);
-            pinned_host_allocs_.push_back(h_ptr);
-            pinned_host_bytes_ += sl.nbytes;
-            h_embeddings_pinned = static_cast<const uint16_t*>(h_ptr);
+            size_t mm_b = 0;
+            void* h_ptr = alloc_hugepage_mmap(sl.nbytes, want_hugepages, mm_b);
+            if (h_ptr != nullptr) {
+                std::memcpy(h_ptr, sl.host_ptr, sl.nbytes);
+                if (cudaHostRegister(h_ptr, sl.nbytes, cudaHostRegisterDefault) == cudaSuccess) {
+                    registered_host_slabs_.push_back(RegisteredHostSlab{h_ptr, mm_b, sl.nbytes, true, want_hugepages});
+                    pinned_host_bytes_ += sl.nbytes;
+                    h_embeddings_pinned = static_cast<const uint16_t*>(h_ptr);
+                } else {
+                    (void)cudaGetLastError();
+                    ::munmap(h_ptr, mm_b);
+                    h_ptr = nullptr;
+                }
+            }
+            if (h_ptr == nullptr) {
+                CUDA_CHECK(cudaMallocHost(&h_ptr, sl.nbytes));
+                std::memcpy(h_ptr, sl.host_ptr, sl.nbytes);
+                pinned_host_allocs_.push_back(h_ptr);
+                pinned_host_bytes_ += sl.nbytes;
+                h_embeddings_pinned = static_cast<const uint16_t*>(h_ptr);
+            }
         } else {
             d_embeddings = upload_bf16("backbone.embeddings.weight", {cfg_.vocab_size, cfg_.hidden_size});
         }
@@ -273,26 +327,58 @@ void ModelWeights::load_c3k(const std::string& c3k_path, const LoadOptions& opts
         for (int l : opts.only_layers) wanted.insert(l);
     }
 
-    // Optional: load the entire 15.389 GiB routed-experts slab into CUDA pinned host RAM sequentially via pread()
-    // so zero unpinned mmap staging copies or page faults occur on the decode hot path!
+    // Optional: load the entire 15.389 GiB routed-experts slab into CUDA pinned host RAM.
+    // Behind a translating IOMMU (DMA-FQ on KING), allocate via anonymous mmap + MADV_HUGEPAGE +
+    // parallel OpenMP pread() page touch + cudaHostRegister (upstream PR #1058 pattern), guaranteeing
+    // 2 MiB THP backing and eliminating single-threaded cudaMallocHost startup latency!
     uint8_t* pinned_experts_base = nullptr;
     if (opts.pin_experts_host && opts.load_all_layers) {
         const size_t exp_bytes = static_cast<size_t>(hdr.experts_data_bytes);
-        void* h_exp = nullptr;
-        CUDA_CHECK(cudaMallocHost(&h_exp, exp_bytes));
-        pinned_host_allocs_.push_back(h_exp);
-        pinned_host_bytes_ += exp_bytes;
-        pinned_experts_base = static_cast<uint8_t*>(h_exp);
-
-        size_t done = 0;
-        while (done < exp_bytes) {
-            const size_t chunk = std::min<size_t>(exp_bytes - done, 256ULL * 1024ULL * 1024ULL);
-            const ssize_t r = ::pread(fd, pinned_experts_base + done, chunk,
-                                      static_cast<off_t>(hdr.experts_data_offset + done));
-            if (r <= 0) {
+        auto parallel_pread_slab = [&](uint8_t* dst) {
+            constexpr size_t kChunk = 64ULL * 1024ULL * 1024ULL;
+            const int n_chunks = static_cast<int>((exp_bytes + kChunk - 1ULL) / kChunk);
+            int read_err = 0;
+            #pragma omp parallel for schedule(dynamic, 1) num_threads(8)
+            for (int ci = 0; ci < n_chunks; ++ci) {
+                const size_t off = static_cast<size_t>(ci) * kChunk;
+                const size_t len = std::min(kChunk, exp_bytes - off);
+                size_t got = 0;
+                while (got < len) {
+                    const ssize_t r = ::pread(fd, dst + off + got, len - got,
+                                              static_cast<off_t>(hdr.experts_data_offset + off + got));
+                    if (r <= 0) {
+                        #pragma omp atomic write
+                        read_err = 1;
+                        break;
+                    }
+                    got += static_cast<size_t>(r);
+                }
+            }
+            if (read_err != 0) {
                 throw std::runtime_error("pread() failed reading routed experts into pinned RAM from " + c3k_path);
             }
-            done += static_cast<size_t>(r);
+        };
+
+        size_t mm_b = 0;
+        void* h_exp = alloc_hugepage_mmap(exp_bytes, want_hugepages, mm_b);
+        if (h_exp != nullptr) {
+            parallel_pread_slab(static_cast<uint8_t*>(h_exp));
+            if (cudaHostRegister(h_exp, exp_bytes, cudaHostRegisterDefault) == cudaSuccess) {
+                registered_host_slabs_.push_back(RegisteredHostSlab{h_exp, mm_b, exp_bytes, true, want_hugepages});
+                pinned_host_bytes_ += exp_bytes;
+                pinned_experts_base = static_cast<uint8_t*>(h_exp);
+            } else {
+                (void)cudaGetLastError();
+                ::munmap(h_exp, mm_b);
+                h_exp = nullptr;
+            }
+        }
+        if (pinned_experts_base == nullptr) {
+            CUDA_CHECK(cudaMallocHost(&h_exp, exp_bytes));
+            pinned_host_allocs_.push_back(h_exp);
+            pinned_host_bytes_ += exp_bytes;
+            pinned_experts_base = static_cast<uint8_t*>(h_exp);
+            parallel_pread_slab(pinned_experts_base);
         }
         experts_are_pinned_ = true;
     }

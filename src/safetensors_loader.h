@@ -17,6 +17,14 @@ struct MmapShard {
     size_t file_size = 0;
 };
 
+struct RegisteredHostSlab {
+    void* addr = nullptr;
+    size_t mmap_bytes = 0;
+    size_t reg_bytes = 0;
+    bool registered = false;
+    bool hugepages_requested = false;
+};
+
 struct TensorSlice {
     const void* host_ptr = nullptr;
     size_t nbytes = 0;
@@ -140,6 +148,7 @@ private:
     std::unordered_map<std::string, TensorSlice> index_;
     std::vector<void*> gpu_allocs_;
     std::vector<void*> pinned_host_allocs_;
+    std::vector<RegisteredHostSlab> registered_host_slabs_;
     size_t vram_bytes_ = 0;
     size_t pinned_host_bytes_ = 0;
     bool experts_are_iq4_ = false;

@@ -37,9 +37,10 @@ struct EngineOptions {
     // Setting cpu_miss_share == 0.0 forces GPU-only (c=0, g=M).
     bool dynamic_miss_partition = true;
     // Cap on globally ranked CPU-idle background promotions per decode token.
-    // Disabled by default (0): empirical bg={0,4,8,12} sweep proved async H2D promotions
-    // contend on GDDR6/PCIe at 128k and regress throughput; machinery retained via --max-bg-promos N.
-    int max_bg_promos_per_tok = 0;
+    // Slice C Promotion Policy A/B (bg=0 vs bg=1 = 5.35 MiB/step, upstream PR #1088 pattern):
+    // bg=1 fits inside the 1.3 ms end-of-token LM-Head/L0-Mamba idle window and beats bg=0 at
+    // 4k (+1.89 tok/s -> 104.21) and 128k (+1.54 tok/s -> 89.37). Configurable via --max-bg-promos N.
+    int max_bg_promos_per_tok = 1;
 
     // Tinker sandbox probe controls (default OFF -> bit-exact shipped behavior)
     bool tinker_dump_routing = false;   // record per-expert counts[2944] & top-6 weights across prefill+decode

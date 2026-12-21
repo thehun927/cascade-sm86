@@ -55,6 +55,15 @@ void ModelWeights::release() {
         }
     }
     pinned_host_allocs_.clear();
+    for (const auto& sl : registered_host_slabs_) {
+        if (sl.registered && sl.addr != nullptr) {
+            cudaHostUnregister(sl.addr);
+        }
+        if (sl.addr != nullptr && sl.addr != MAP_FAILED) {
+            munmap(sl.addr, sl.mmap_bytes);
+        }
+    }
+    registered_host_slabs_.clear();
     for (auto& sh : shards_) {
         if (sh.addr != nullptr && sh.addr != MAP_FAILED) {
             munmap(sh.addr, sh.file_size);

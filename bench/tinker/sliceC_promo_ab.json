@@ -1,0 +1,180 @@
+{
+  "gpu_start": "NVIDIA GeForce RTX 3070, 367 MiB, 8192 MiB, 0 %, 42.56",
+  "runs": {
+    "4k": {
+      "bg0": [
+        {
+          "rep": 0,
+          "load_s": 10.5384,
+          "prefill_tps": 2804.84,
+          "prefill_s": 1.36728,
+          "seed_s": 0.195161,
+          "decode_tps": 102.259,
+          "hit_rate_pct": 66.0045,
+          "evictions": 1955,
+          "bg_promotions": 0,
+          "pcie_mb_per_tok": 43.3641,
+          "cache_slots": 930
+        },
+        {
+          "rep": 1,
+          "load_s": 8.7141,
+          "prefill_tps": 2804.94,
+          "prefill_s": 1.36723,
+          "seed_s": 0.195151,
+          "decode_tps": 102.378,
+          "hit_rate_pct": 66.0045,
+          "evictions": 1955,
+          "bg_promotions": 0,
+          "pcie_mb_per_tok": 43.3641,
+          "cache_slots": 930
+        }
+      ],
+      "bg1": [
+        {
+          "rep": 0,
+          "load_s": 9.33358,
+          "prefill_tps": 2803.95,
+          "prefill_s": 1.36771,
+          "seed_s": 0.195156,
+          "decode_tps": 104.166,
+          "hit_rate_pct": 69.1532,
+          "evictions": 1900,
+          "bg_promotions": 255,
+          "pcie_mb_per_tok": 42.1368,
+          "cache_slots": 930
+        },
+        {
+          "rep": 1,
+          "load_s": 9.69941,
+          "prefill_tps": 2807.15,
+          "prefill_s": 1.36616,
+          "seed_s": 0.19515,
+          "decode_tps": 104.245,
+          "hit_rate_pct": 69.1532,
+          "evictions": 1900,
+          "bg_promotions": 255,
+          "pcie_mb_per_tok": 42.1368,
+          "cache_slots": 930
+        }
+      ]
+    },
+    "32k": {
+      "bg0": [
+        {
+          "rep": 0,
+          "load_s": 8.16687,
+          "prefill_tps": 3848.55,
+          "prefill_s": 8.38005,
+          "seed_s": 0.188644,
+          "decode_tps": 92.4457,
+          "hit_rate_pct": 59.0082,
+          "evictions": 2738,
+          "bg_promotions": 0,
+          "pcie_mb_per_tok": 60.6334,
+          "cache_slots": 899
+        },
+        {
+          "rep": 1,
+          "load_s": 8.43407,
+          "prefill_tps": 3843.87,
+          "prefill_s": 8.39023,
+          "seed_s": 0.188665,
+          "decode_tps": 92.4766,
+          "hit_rate_pct": 59.0082,
+          "evictions": 2738,
+          "bg_promotions": 0,
+          "pcie_mb_per_tok": 60.6334,
+          "cache_slots": 899
+        }
+      ],
+      "bg1": [
+        {
+          "rep": 0,
+          "load_s": 9.32148,
+          "prefill_tps": 3846.31,
+          "prefill_s": 8.38492,
+          "seed_s": 0.188659,
+          "decode_tps": 92.0536,
+          "hit_rate_pct": 59.5624,
+          "evictions": 2950,
+          "bg_promotions": 255,
+          "pcie_mb_per_tok": 65.3183,
+          "cache_slots": 899
+        },
+        {
+          "rep": 1,
+          "load_s": 9.01569,
+          "prefill_tps": 3839.63,
+          "prefill_s": 8.3995,
+          "seed_s": 0.188652,
+          "decode_tps": 92.1344,
+          "hit_rate_pct": 59.5624,
+          "evictions": 2950,
+          "bg_promotions": 255,
+          "pcie_mb_per_tok": 65.3183,
+          "cache_slots": 899
+        }
+      ]
+    },
+    "128k": {
+      "bg0": [
+        {
+          "rep": 0,
+          "load_s": 10.0494,
+          "prefill_tps": 2481.31,
+          "prefill_s": 52.6149,
+          "seed_s": 0.166027,
+          "decode_tps": 87.8077,
+          "hit_rate_pct": 69.5027,
+          "evictions": 1572,
+          "bg_promotions": 0,
+          "pcie_mb_per_tok": 34.9164,
+          "cache_slots": 791
+        },
+        {
+          "rep": 1,
+          "load_s": 8.72837,
+          "prefill_tps": 2474.2,
+          "prefill_s": 52.7662,
+          "seed_s": 0.166032,
+          "decode_tps": 87.8568,
+          "hit_rate_pct": 69.5027,
+          "evictions": 1572,
+          "bg_promotions": 0,
+          "pcie_mb_per_tok": 34.9164,
+          "cache_slots": 791
+        }
+      ],
+      "bg1": [
+        {
+          "rep": 0,
+          "load_s": 9.73201,
+          "prefill_tps": 2475.83,
+          "prefill_s": 52.7314,
+          "seed_s": 0.166027,
+          "decode_tps": 89.4075,
+          "hit_rate_pct": 73.4839,
+          "evictions": 1514,
+          "bg_promotions": 255,
+          "pcie_mb_per_tok": 33.6169,
+          "cache_slots": 791
+        },
+        {
+          "rep": 1,
+          "load_s": 9.33539,
+          "prefill_tps": 2474,
+          "prefill_s": 52.7705,
+          "seed_s": 0.166024,
+          "decode_tps": 89.3263,
+          "hit_rate_pct": 73.4839,
+          "evictions": 1514,
+          "bg_promotions": 255,
+          "pcie_mb_per_tok": 33.6169,
+          "cache_slots": 791
+        }
+      ]
+    }
+  },
+  "gpu_end": "NVIDIA GeForce RTX 3070, 367 MiB, 8192 MiB, 10 %, 69.28"
+}

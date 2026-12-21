@@ -9,6 +9,8 @@
 
 ## 1. Executive Summary of Carbon Condition Checks (Evidence Only)
 
+*Carbon is the independent review model whose Gate 2 conditions this report verifies (see `docs/DEVELOPMENT.md`).*
+
 | Check | Measured Result |
 |---|---|
 | **Direct trace 1(a): `chat_01_instruct_short` (TF steps `0..34`, `L=0..51` vs `PT-CUDA rpr=off`)** | First flip at `step=0, tok=22, L=10` (`our_gap |c6-c7| = 0.001346 < 2e-3`, `pre_rel = 4.03e-3`). At `step=34`: `L0 = 2.50e-3`, `L5 = 7.45e-3`, first flip at `L13` (`pt_gap = 0.000288`, `our_gap = 0.001446`, `pre_rel = 1.49e-2 -> 3.15e-2`), cascading through 11 MoE layers (`L51 = 9.96e-2`, `top5_cos = 0.999841`). Mamba SSM states stay bounded (`ssm_L0 = 4.91e-4..7.07e-4`, `ssm_max = 3.05e-2..5.46e-2`, `3.94e-2` at step 34) across all 35 steps. |

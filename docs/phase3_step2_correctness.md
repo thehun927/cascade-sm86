@@ -2,7 +2,7 @@
 
 **Evaluated:** 2026-12-19T16:06:55.858211+00:00
 **Container:** `models/cascade3_iq4nl_bf16core.c3k` (`19.496 GiB`, 32-wide `IQ4_NL_SOA32` routed experts + bit-exact BF16/F32 core)
-**Baseline (Carbon Camouflage Rule):** Direct comparison against frozen `tests/bf16_baseline/` (`manifest.json`, commit `a640d6a`, corpus BF16 PPL `35.070062`, `4,165` TF steps). **CPU oracle NOT used.**
+**Baseline (Carbon's camouflage rule — see `docs/DEVELOPMENT.md`):** Direct comparison against frozen `tests/bf16_baseline/` (`manifest.json`, commit `a640d6a`, corpus BF16 PPL `35.070062`, `4,165` TF steps). **CPU oracle NOT used.**
 **GPU Window (verified clean):** Start `NVIDIA GeForce RTX 3070, 8192 MiB, 244 MiB, 7611 MiB, 0 %` (['3326, /usr/bin/kwin_wayland, 36 MiB']) -> End `NVIDIA GeForce RTX 3070, 8192 MiB, 243 MiB, 7612 MiB, 0 %` (['3326, /usr/bin/kwin_wayland, 36 MiB']); `mabel-voice` and `ComfyUI` stopped.
 
 ## 1. Kernel Unit Test & Layer-Type Invariance (Pre-Flight)

@@ -1,6 +1,8 @@
 # Carbon Phase 0 review (Mabel, 2026-12-19)
 
-Source: OpenCode session "Phase 0 test plan execution" (Gemini 4 Carbon, Ultra bucket), KING ~/Projects/cascade-sm86. Runtime 1m 40s, ~21K context.
+*Carbon is an independent review model; Mabel is the coordinating/reviewing agent. See `docs/DEVELOPMENT.md` for who is who.*
+
+Source: OpenCode session "Phase 0 test plan execution" (Gemini 4 Carbon), KING ~/Projects/cascade-sm86. Runtime 1m 40s, ~21K context.
 
 ## Verdict
 Comprehension: PASS. Carbon restated the architecture, config deltas (EOS 11, routed_scaling_factor 2.5, 1M positions, no MTP in config), both hard gates, and the design centre accurately. Its Phase 0 plan is executable as written, with two amendments below.

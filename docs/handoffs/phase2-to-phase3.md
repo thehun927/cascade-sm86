@@ -1,5 +1,7 @@
 # Handoff — Phase 2 → Phase 3 (Cascade-Mabel)
 
+> **Historical document:** this is the session handoff that briefed the Phase 3 implementation session, preserved as written. The people/agents it names (Mabel — coordinating/reviewing agent; Carbon — independent review model; Neon — implementing coding model) are explained in `docs/DEVELOPMENT.md`.
+
 Written from verified Phase 2 closure artifacts, 2026-12-19. You are a FRESH rotated session with no memory of prior turns. Everything below is verified state on disk, not recollection. Read `AGENTS.md` and the Phase 3 section of `docs/TEST_PLAN.md` before proposing or running anything. **Do NOT begin Phase 3 execution until Attila's explicit go and Mabel's work order arrive.**
 
 ---

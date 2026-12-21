@@ -5,6 +5,8 @@
 **Upstream llama.cpp:** `https://github.com/ggml-org/llama.cpp` commit `b1c080690dc313ba9a326cb485c6cfde5f87acc4` (`tools/llama.cpp/`, gitignored)
 **Context targets (amended `docs/TEST_PLAN.md`):** 4k / 32k / **128k (headline)** / 256k
 
+> **Reader note:** This is a contemporaneous work log. Names in it (Mabel — coordinating/reviewing agent; Carbon — independent review model; the build seat — implementing coding agent) are explained in `docs/DEVELOPMENT.md`.
+
 ## Progress Log
 
 ### [2026-12-19T04:33:00-05:00] Step 0 & Step 1 — Housekeeping & GPU Window Pre-Check (COMPLETE)

@@ -5,6 +5,8 @@
 **Scope:** Standalone C++/CUDA (`-arch=sm_86`, CMake) BF16 correctness skeleton; bring-up order Attention + MoE first, Mamba-2 last; verified per layer type against `tests/golden_ref/micro_oracle.npz` before full 52-layer forward and Gate 2.
 **Gate 2 Criteria (hard):** Greedy token match >= 99% over 512-token generations on `tests/golden_prompts.json`; top-5 logit cosine >= 0.999 on short prompts; perplexity delta <= 1% vs reference. Zero performance/optimization work prior to Gate 2 pass.
 
+> **Reader note:** This is a contemporaneous work log. Names in it (Mabel — coordinating/reviewing agent; Carbon — independent review model; the build seat — implementing coding agent) are explained in `docs/DEVELOPMENT.md`.
+
 ## Progress Log
 
 ### [2026-12-19T05:52:24-05:00] Step 1 — Branch, Housekeeping & GPU Pre-Check (COMPLETE)

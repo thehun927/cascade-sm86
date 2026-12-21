@@ -164,6 +164,7 @@ reachable from elsewhere; Sluice itself ships no authentication.
 - `docs/tinker_sliceF_int8kv.md` — Slice F: `--kv-int8`
 - `docs/tinker_stacked_bench.md` — why E + F do not compose
 - `docs/tinker_server.md` — serving front-end
+- `docs/DEVELOPMENT.md` — how Sluice was built: who (and what) did the work, evidence labels, naming
 - `AGENTS.md` — working rules for contributors/agents in this repo
 
 ## Credits

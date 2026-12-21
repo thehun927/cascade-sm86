@@ -17,8 +17,8 @@
 
 **Date:** 2026-12-20 (CPU analysis + **Live GPU-Window Empirical Validation executed 2026-12-20 12:47–14:19 EST**)
 **Branch:** `tinker-sandbox` (cut from `45cce1c`, closed `phase3-king-engine` tip — shipped `phase3-king-engine`, `build/cascade_engine`, `tools/llama.cpp/`, and `models/*.c3k` containers strictly untouched)
-**Commissioned by:** Attila (via Mabel) · **Author:** Build seat (Antigravity CLI, Gemini Neon xhigh)
-**GPU Window Declaration:** Phase A (§1–§5) ran 100% CPU-only while `cascade-serve` was live. After Attila stood down `cascade-serve` (`NVIDIA GeForce RTX 3070, 8192 MiB, 431–432 MiB desktop only, 0% util`), Phase B (§8) executed all authorized `NEEDS GPU WINDOW` probes (P1–P5; ~81 min total wall time, P6 INT8 KV NOT run since KV remains unapproved). All correctness checks routed directly through frozen `tests/bf16_baseline/` (Carbon's Camouflage Rule).
+**Commissioned by:** Attila Gyurovszky (project owner), via Mabel (coordinating/reviewing agent) · **Author:** the build seat — the implementing coding agent (Gemini "Neon", via the Antigravity CLI). See `docs/DEVELOPMENT.md`.
+**GPU Window Declaration:** Phase A (§1–§5) ran 100% CPU-only while `cascade-serve` was live. After Attila stood down `cascade-serve` (`NVIDIA GeForce RTX 3070, 8192 MiB, 431–432 MiB desktop only, 0% util`), Phase B (§8) executed all authorized `NEEDS GPU WINDOW` probes (P1–P5; ~81 min total wall time, P6 INT8 KV NOT run since KV remains unapproved). All correctness checks routed directly through frozen `tests/bf16_baseline/` (Carbon's Camouflage Rule — direct comparison against the frozen baseline, imposed by the independent reviewer; see `docs/DEVELOPMENT.md`).
 
 **Evidence Tag Legend (strictly enforced throughout):**
 - **`[measured]`** — directly recorded on KING in a committed repo artifact or executed live on KING's GPU/CPU (artifact path cited).

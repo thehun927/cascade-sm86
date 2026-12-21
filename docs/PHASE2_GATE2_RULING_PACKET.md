@@ -1,7 +1,7 @@
 # Phase 2 — Gate 2 Ruling Packet
 
 **Date:** 2026-12-19
-**Prepared by:** Mabel (steering review), with an independent Carbon review (Section 4)
+**Prepared by:** Mabel (the coordinating/reviewing agent; steering review), with an independent review by Carbon (an independent review model; Section 4)
 **For:** Attila — gate owner. The ruling in Section 5 is a recommendation; the decision is yours.
 **Status of the line:** STOPPED. No criterion changes, no re-scoring, no optimization work has occurred. Gate 2 stands recorded as FAIL as scored (`docs/phase2_gate2.md`, commit `01c4a32`).
 
@@ -38,7 +38,7 @@ Two data points need explanation before a PASS, and my first framing of them was
 
 ## 4. Independent Carbon review
 
-Carbon (Gemini 4 Carbon, high) reviewed the full diagnostics independently. Verbatim verdict:
+Carbon (the independent review model) reviewed the full diagnostics independently. Verbatim verdict:
 
 > **VERDICT: CONDITIONAL (run direct layer-by-layer traces vs PT-CUDA rpr=off on chat_01 step 34 and code_04_think_algo prefill to prove MoE router-tie/FP32-Mamba attribution with zero non-routing layer jumps, then PASS under the tightened amended criteria).**
 

@@ -1,5 +1,7 @@
 # Phase 2 Audit — Mabel's Review
 
+*Mabel is the project's coordinating/reviewing agent (see `docs/DEVELOPMENT.md`).*
+
 **Date:** 2026-12-19
 **Reviewed:** `docs/phase2_audit.md` (commit `f0e034d`, branch `phase2-correctness-skeleton`)
 **Verdict: APPROVED. Proceed to Step 3 (scaffold) and Step 4 (bring-up).**

@@ -178,7 +178,7 @@ Added six production guardrails after live DSH stress runs surfaced two operatio
   - *Uncapped request (`max_tokens` omitted) + `/health` `current`:* **PASS** — `69` live `/health` samples tracked `completion_tokens_so_far`: `32 (0.98 s)` → `4,128 (35.01 s)` → `8,144 (69.04 s)` (`max_tokens: 8192`); stopped cleanly at **`8,192`** tokens (`finish_reason: "length"`, `119.08 tok/s`); returned to idle without `current`.
   - *Disconnect cancellation (in-flight non-streaming + queued client):* **PASS** — queued client dropped (`dropped_disconnected`, `requests_served` `3 -> 4`, never generated); killed in-flight client aborted at token `70/8192` (`cancelled_disconnected`) and freed the slot in **`0.101 s`**; follow-up chat request immediately returned `200 OK` (`"OK"`).
 
-### Post-Merge Rollout Command (for Mabel after fast-forward merge to `phase3-king-engine`)
+### Post-Merge Rollout Command (for the coordinating reviewer, after fast-forward merge to `phase3-king-engine`)
 
 ```bash
 bash tools/build_phase2.sh Release

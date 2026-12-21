@@ -47,7 +47,7 @@ The live counters expose a hard physical bandwidth floor created by keeping the 
 - **Compare Phase 1 `llama.cpp` (`Nemotron-Labs-Cascade-3-30B-A3B-IQ4_NL-ssmBF16.gguf`):**
   - Keeps **Mamba-2 strictly BF16** (Rule 3), while quantizing **non-Mamba** dense weights: `shared_experts -> IQ4_NL` (`-656 MB/tok`, `-1.77 ms`), `lm_head -> Q8_0` (`-331 MB/tok`, `-0.89 ms`), `attention -> IQ4_NL` (`-203 MB/tok`, `-0.55 ms`).
   - That removes **`1,190 MB/tok` (`-3.22 ms/tok`)** of dense VRAM reads AND frees **`+1.16 GiB` of VRAM (`+217` extra VRAM hot-expert cache slots at 128k, raising capacity from `~360` to `~580` slots)** — bringing the physical 128k roofline down to `~9.2 ms/tok` (`108+ tok/s`)!
-- Per steering-brief discipline, we did NOT alter the Step 1 `.c3k` container or quantize any core weights without Mabel/Attila's go-ahead — this finding is reported straight from our live counters for review.
+- Per steering-brief discipline, we did NOT alter the Step 1 `.c3k` container or quantize any core weights without reviewer/owner go-ahead — this finding is reported straight from our live counters for review.
 
 ## 5. Exact Commands & GPU Window Declarations
 

@@ -1,7 +1,7 @@
 # Phase 3 Step 6 — Kernel & Streaming Optimization Design + Gate 3 Run-Sheet
 
 **Date:** 2026-12-19
-**Author:** Design Review (Carbon, `sm_86` / KING Architecture Review)
+**Author:** Design Review (Carbon — an independent review model; `sm_86` / KING Architecture Review; see `docs/DEVELOPMENT.md`)
 **Branch:** `phase3-king-engine`
 **Scope:** Design-only specification for Step 6 optimization levers and the formal Gate 3 qualification protocol. No code or `.c3k` containers modified.
 **Target Hardware:** KING — RTX 3070 (`sm_86`, GA104, 46 SMs, 8 GiB GDDR6, `370–374 GB/s` measured sustained bandwidth), Ryzen 7 7800X3D (8c/16t Zen 4 AVX-512, `70.6–75 GB/s` measured sustained DDR5), 61 GiB RAM, PCIe Gen 4 x16 (`~24.5 GB/s` practical pinned H2D, full-duplex, 2 async copy engines).

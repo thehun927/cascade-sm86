@@ -4,6 +4,7 @@
 **Branch:** `phase3-king-engine` (frozen base: `ce794e4`, Step 6a + Step 6b; uncommitted Step 6c in working tree)
 **Target Hardware:** KING — RTX 3070 (`sm_86`, 8 GB VRAM, 370 GB/s GDDR6), Ryzen 7 7800X3D (8C/16T AVX-512, 96 MiB L3, dual-channel DDR5), PCIe Gen 4 x16 (~24.5 GB/s pinned H2D)
 **Scope:** Design-only root-cause post-mortem and replacement specification for Lever 3 (Step 6c). No code, builds, or `.c3k` containers modified in this commit.
+**Author:** Carbon (an independent review model); implementation counter-evidence by Neon (the implementing coding model). See `docs/DEVELOPMENT.md`.
 
 ---
 

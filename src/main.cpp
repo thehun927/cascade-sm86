@@ -3520,6 +3520,110 @@ int run_test_kv_integrity(int argc, char** argv) {
     return all_k1 ? 0 : 1;
 }
 
+int run_test_fa2_prefill() {
+    std::printf("[fa2-prefill] Verifying sm_86 TC FlashAttention-2 prefill vs scalar reference...\n");
+    cascade::kernels::init_attention_kernels();
+    const int n_q = 32, n_kv = 2, D = 128;
+    const float scale = 1.0f / std::sqrt(static_cast<float>(D));
+    const int max_seq = 65536 + 1024;
+    const int max_T = 1024;
+
+    std::vector<uint16_t> h_q(static_cast<size_t>(max_T) * n_q * D);
+    std::vector<uint16_t> h_k(static_cast<size_t>(n_kv) * max_seq * D);
+    std::vector<uint16_t> h_v(static_cast<size_t>(n_kv) * max_seq * D);
+    uint64_t rng = 0x123456789abcdef0ULL;
+    auto rand_f = [&]() -> float {
+        rng ^= rng >> 12; rng ^= rng << 25; rng ^= rng >> 27;
+        const uint32_t u = static_cast<uint32_t>((rng * 2685821657736338717ULL) >> 40);
+        return (static_cast<float>(u) / static_cast<float>(1 << 24) - 0.5f) * 1.4f;
+    };
+    auto f2b = [](float x) -> uint16_t {
+        uint32_t u;
+        std::memcpy(&u, &x, 4);
+        const uint32_t rb = (u >> 16) & 1u;
+        u += 0x7FFFu + rb;
+        return static_cast<uint16_t>(u >> 16);
+    };
+    auto b2f = [](uint16_t b) -> float {
+        uint32_t u = static_cast<uint32_t>(b) << 16;
+        float f;
+        std::memcpy(&f, &u, 4);
+        return f;
+    };
+    for (auto& x : h_q) x = f2b(rand_f());
+    for (auto& x : h_k) x = f2b(rand_f());
+    for (auto& x : h_v) x = f2b(rand_f());
+
+    cascade::bf16_t *d_q = nullptr, *d_k = nullptr, *d_v = nullptr, *d_out_tc = nullptr, *d_out_ref = nullptr;
+    CUDA_CHECK(cudaMalloc(&d_q, h_q.size() * 2));
+    CUDA_CHECK(cudaMalloc(&d_k, h_k.size() * 2));
+    CUDA_CHECK(cudaMalloc(&d_v, h_v.size() * 2));
+    CUDA_CHECK(cudaMalloc(&d_out_tc, h_q.size() * 2));
+    CUDA_CHECK(cudaMalloc(&d_out_ref, h_q.size() * 2));
+    CUDA_CHECK(cudaMemcpy(d_q, h_q.data(), h_q.size() * 2, cudaMemcpyHostToDevice));
+    CUDA_CHECK(cudaMemcpy(d_k, h_k.data(), h_k.size() * 2, cudaMemcpyHostToDevice));
+    CUDA_CHECK(cudaMemcpy(d_v, h_v.data(), h_v.size() * 2, cudaMemcpyHostToDevice));
+
+    struct Case { int T; int past_len; };
+    const Case cases[] = {
+        {1, 0}, {7, 0}, {8, 0}, {33, 17}, {127, 513}, {1024, 0}, {1024, 4096}, {1024, 65536}
+    };
+    int pass = 0, total = 0;
+    for (const auto& c : cases) {
+        ++total;
+        CUDA_CHECK(cudaMemset(d_out_tc, 0, static_cast<size_t>(c.T) * n_q * D * 2));
+        CUDA_CHECK(cudaMemset(d_out_ref, 0, static_cast<size_t>(c.T) * n_q * D * 2));
+        cudaEvent_t e0, e1, e2, e3;
+        CUDA_CHECK(cudaEventCreate(&e0)); CUDA_CHECK(cudaEventCreate(&e1));
+        CUDA_CHECK(cudaEventCreate(&e2)); CUDA_CHECK(cudaEventCreate(&e3));
+
+        CUDA_CHECK(cudaEventRecord(e0));
+        cascade::kernels::gqa_causal_attention_ref_bf16(d_q, d_k, d_v, d_out_ref, c.T, c.past_len, max_seq, n_q, n_kv, D, scale, nullptr);
+        CUDA_CHECK(cudaEventRecord(e1));
+
+        CUDA_CHECK(cudaEventRecord(e2));
+        cascade::kernels::gqa_causal_attention_bf16(d_q, d_k, d_v, d_out_tc, c.T, c.past_len, max_seq, n_q, n_kv, D, scale, nullptr);
+        CUDA_CHECK(cudaEventRecord(e3));
+        CUDA_CHECK(cudaDeviceSynchronize());
+
+        float ref_ms = 0.0f, tc_ms = 0.0f;
+        CUDA_CHECK(cudaEventElapsedTime(&ref_ms, e0, e1));
+        CUDA_CHECK(cudaEventElapsedTime(&tc_ms, e2, e3));
+        cudaEventDestroy(e0); cudaEventDestroy(e1); cudaEventDestroy(e2); cudaEventDestroy(e3);
+
+        const size_t n = static_cast<size_t>(c.T) * n_q * D;
+        std::vector<uint16_t> h_tc(n), h_ref(n);
+        CUDA_CHECK(cudaMemcpy(h_tc.data(), d_out_tc, n * 2, cudaMemcpyDeviceToHost));
+        CUDA_CHECK(cudaMemcpy(h_ref.data(), d_out_ref, n * 2, cudaMemcpyDeviceToHost));
+
+        double dot = 0.0, na = 0.0, nb = 0.0, diff2 = 0.0, max_abs = 0.0;
+        int nan_cnt = 0;
+        for (size_t i = 0; i < n; ++i) {
+            const float a = b2f(h_tc[i]);
+            const float b = b2f(h_ref[i]);
+            if (!std::isfinite(a)) ++nan_cnt;
+            const double d = static_cast<double>(a) - static_cast<double>(b);
+            dot += static_cast<double>(a) * b;
+            na += static_cast<double>(a) * a;
+            nb += static_cast<double>(b) * b;
+            diff2 += d * d;
+            if (std::abs(d) > max_abs) max_abs = std::abs(d);
+        }
+        const double cos = dot / (std::sqrt(na * nb) + 1e-30);
+        const double rel = std::sqrt(diff2 / (nb + 1e-30));
+        const double flops = 32.0 * static_cast<double>(c.T) * (c.past_len + (c.T + 1) * 0.5) * 128.0 * 4.0;
+        const double tflops = (tc_ms > 0.0f) ? (flops / (tc_ms * 1e9)) : 0.0;
+        const bool ok = (nan_cnt == 0 && cos >= 0.9999 && max_abs <= 0.02);
+        if (ok) ++pass;
+        std::printf("  [T=%4d past=%5d] cos=%.8f rel=%.2e max=%.4f | ref=%7.2f ms tc=%6.2f ms (%.2fx, %.1f TFLOPS) | %s\n",
+                    c.T, c.past_len, cos, rel, max_abs, ref_ms, tc_ms,
+                    (tc_ms > 0.0f ? ref_ms / tc_ms : 0.0f), tflops, ok ? "PASS" : "FAIL");
+    }
+    cudaFree(d_q); cudaFree(d_k); cudaFree(d_v); cudaFree(d_out_tc); cudaFree(d_out_ref);
+    std::printf("[fa2-prefill] Summary: %d/%d PASS\n", pass, total);
+    return (pass == total) ? 0 : 1;
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -3575,6 +3679,9 @@ int main(int argc, char** argv) {
         }
         if (argc >= 2 && std::strcmp(argv[1], "--test-bf16-gemv") == 0) {
             return run_test_bf16_gemv();
+        }
+        if (argc >= 2 && std::strcmp(argv[1], "--test-fa2-prefill") == 0) {
+            return run_test_fa2_prefill();
         }
         if (argc >= 3 && std::strcmp(argv[1], "--test-iq4-gemv") == 0) {
             return run_test_iq4_gemv(argv[2]);

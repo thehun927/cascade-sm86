@@ -5,6 +5,7 @@
 #include "kernels.h"
 #include "model_config.h"
 #include "safetensors_loader.h"
+#include "server_worker.h"
 
 #include <algorithm>
 #include <atomic>
@@ -4019,6 +4020,15 @@ int main(int argc, char** argv) {
         }
         if (argc >= 5 && std::strcmp(argv[1], "--trace-steps") == 0) {
             return run_trace_steps(argv[2], argv[3], argv[4]);
+        }
+        if (argc >= 5 && std::strcmp(argv[1], "--generate") == 0) {
+            return cascade::run_generate_cli(argc, argv);
+        }
+        if (argc >= 3 && std::strcmp(argv[1], "--serve-worker") == 0) {
+            return cascade::run_serve_worker(argc, argv);
+        }
+        if (argc >= 2 && std::strcmp(argv[1], "--serve") == 0) {
+            return cascade::run_serve_launcher(argc, argv);
         }
         std::printf("cascade_engine (Cascade-Mabel Phase 3 sm_86 engine)\n");
         std::printf("Usage:\n");

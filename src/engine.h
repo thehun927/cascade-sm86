@@ -10,6 +10,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <functional>
+#include <string>
 #include <vector>
 
 namespace cascade {
@@ -79,6 +80,29 @@ struct ForwardHooks {
     bool capture_moe_debug_for_layer[52] = {};
 };
 
+struct GenerateParams {
+    int max_tokens = 256;
+    float temperature = 0.0f;       // <= 0.0f -> greedy argmax (CUDA-graphed fast path)
+    float top_p = 1.0f;             // (0, 1.0] nucleus sampling when temperature > 0
+    uint64_t seed = 0;              // explicit RNG seed when has_seed == true
+    bool has_seed = false;
+    std::vector<int32_t> eos_token_ids = {11, 2};
+    bool clear_expert_cache = true; // per-request determinism & zero cross-request state leakage
+};
+
+struct GenerateResult {
+    std::vector<int32_t> generated_ids; // includes EOS token if hit
+    std::string stop_reason;            // "eos", "length", "stop", "ctx_limit"
+    int32_t eos_token_hit = -1;
+    int prompt_tokens = 0;
+    int completion_tokens = 0;
+    double prefill_s = 0.0;
+    double seed_s = 0.0;
+    double decode_s = 0.0;
+    double prefill_tps = 0.0;
+    double decode_tps = 0.0;
+};
+
 class CascadeEngine {
 public:
     CascadeEngine() = default;
@@ -110,6 +134,13 @@ public:
     // Fast single-token greedy decode step (zero per-token host allocations; returns greedy argmax token ID directly;
     // optionally copies FP32 logits if h_logits_out != nullptr).
     int32_t decode_step_greedy(int32_t token_id, std::vector<float>* h_logits_out = nullptr);
+
+    // High-level single-sequence generation (prefill + decode loop).
+    // Greedy (temperature <= 0) stays on the CUDA-graphed decode_step_greedy(..., nullptr) fast path.
+    // Optional on_token(token_id, step_idx) runs per non-EOS generated token; returning false stops early ("stop").
+    GenerateResult generate(const std::vector<int32_t>& prompt_ids,
+                            const GenerateParams& params,
+                            const std::function<bool(int32_t, int)>& on_token = nullptr);
 
     // Prefill-frequency cache seeding (populates VRAM SLRU cache from recency-weighted prefill routing counts)
     int seed_cache_from_prefill();

@@ -7,6 +7,7 @@
 #include <chrono>
 #include <cmath>
 #include <cstring>
+#include <random>
 #include <stdexcept>
 #include <utility>
 
@@ -2413,6 +2414,216 @@ void CascadeEngine::forward_tokens(const int32_t* h_token_ids, int T,
         expert_cache_.enabled() && opts_.auto_seed_cache && needs_seed_) {
         seed_cache_from_prefill();
     }
+}
+
+namespace {
+
+int32_t sample_next_token_f32(const std::vector<float>& logits, float temperature, float top_p, std::mt19937_64& rng) {
+    const int V = static_cast<int>(logits.size());
+    if (V <= 0) {
+        throw std::runtime_error("sample_next_token_f32: empty logits");
+    }
+
+    // Exact greedy argmax (lowest index wins ties, matching GPU argmax_f32 and eval CLI)
+    if (temperature <= 0.0f) {
+        float best_v = -3.402823466e+38f;
+        int32_t best_i = 0;
+        for (int v = 0; v < V; ++v) {
+            const float val = logits[v];
+            if (std::isfinite(val) && val > best_v) {
+                best_v = val;
+                best_i = v;
+            }
+        }
+        return best_i;
+    }
+
+    float max_l = -3.402823466e+38f;
+    int32_t argmax_i = 0;
+    for (int v = 0; v < V; ++v) {
+        const float val = logits[v];
+        if (std::isfinite(val) && val > max_l) {
+            max_l = val;
+            argmax_i = v;
+        }
+    }
+
+    const float inv_t = 1.0f / temperature;
+    const bool use_top_p = (top_p > 0.0f && top_p < 1.0f);
+
+    if (!use_top_p) {
+        double Z = 0.0;
+        std::vector<float> probs(static_cast<size_t>(V), 0.0f);
+        for (int v = 0; v < V; ++v) {
+            const float val = logits[v];
+            if (!std::isfinite(val)) continue;
+            const float scaled = (val - max_l) * inv_t;
+            if (scaled > -30.0f) {
+                const float p = std::exp(scaled);
+                probs[v] = p;
+                Z += static_cast<double>(p);
+            }
+        }
+        if (!(Z > 0.0) || !std::isfinite(Z)) return argmax_i;
+        std::uniform_real_distribution<double> dist(0.0, Z);
+        const double u = dist(rng);
+        double cdf = 0.0;
+        for (int v = 0; v < V; ++v) {
+            cdf += static_cast<double>(probs[v]);
+            if (cdf >= u) return v;
+        }
+        return argmax_i;
+    }
+
+    struct Cand {
+        float prob;
+        int32_t id;
+    };
+    std::vector<Cand> cands;
+    cands.reserve(512);
+    double Z = 0.0;
+    for (int v = 0; v < V; ++v) {
+        const float val = logits[v];
+        if (!std::isfinite(val)) continue;
+        const float scaled = (val - max_l) * inv_t;
+        if (scaled > -20.0f) {
+            const float p = std::exp(scaled);
+            Z += static_cast<double>(p);
+            cands.push_back({p, v});
+        }
+    }
+    if (cands.empty() || !(Z > 0.0) || !std::isfinite(Z)) return argmax_i;
+
+    std::sort(cands.begin(), cands.end(), [](const Cand& a, const Cand& b) {
+        if (a.prob != b.prob) return a.prob > b.prob;
+        return a.id < b.id;
+    });
+
+    const double cutoff = static_cast<double>(top_p) * Z;
+    double kept_sum = 0.0;
+    size_t kept_n = 0;
+    for (size_t i = 0; i < cands.size(); ++i) {
+        kept_sum += static_cast<double>(cands[i].prob);
+        kept_n = i + 1;
+        if (kept_sum >= cutoff) break;
+    }
+    if (!(kept_sum > 0.0) || !std::isfinite(kept_sum)) return cands[0].id;
+
+    std::uniform_real_distribution<double> dist(0.0, kept_sum);
+    const double u = dist(rng);
+    double cdf = 0.0;
+    for (size_t i = 0; i < kept_n; ++i) {
+        cdf += static_cast<double>(cands[i].prob);
+        if (cdf >= u) return cands[i].id;
+    }
+    return cands[kept_n - 1].id;
+}
+
+} // namespace
+
+GenerateResult CascadeEngine::generate(const std::vector<int32_t>& prompt_ids,
+                                       const GenerateParams& params,
+                                       const std::function<bool(int32_t, int)>& on_token) {
+    if (weights_ == nullptr) {
+        throw std::runtime_error("generate: engine not initialized");
+    }
+    if (prompt_ids.empty()) {
+        throw std::runtime_error("generate: prompt_ids must not be empty");
+    }
+    const auto& cfg = weights_->config();
+    const int V = cfg.vocab_size;
+    const int T = static_cast<int>(prompt_ids.size());
+    if (T > state_.max_seq_len()) {
+        throw std::runtime_error("generate: prompt_tokens (" + std::to_string(T) +
+                                 ") exceeds max_seq_len (" + std::to_string(state_.max_seq_len()) + ")");
+    }
+    for (int i = 0; i < T; ++i) {
+        if (prompt_ids[i] < 0 || prompt_ids[i] >= V) {
+            throw std::runtime_error("generate: prompt token ID out of range at index " +
+                                     std::to_string(i) + ": " + std::to_string(prompt_ids[i]));
+        }
+    }
+
+    auto is_eos = [&](int32_t tok) {
+        for (int32_t e : params.eos_token_ids) {
+            if (tok == e) return true;
+        }
+        return false;
+    };
+
+    GenerateResult res;
+    res.prompt_tokens = T;
+
+    const int avail_ctx = state_.max_seq_len() - T;
+    const int req_max = std::max(0, params.max_tokens);
+    const int eff_max = std::min(req_max, std::max(0, avail_ctx));
+    if (eff_max == 0) {
+        res.stop_reason = (avail_ctx <= 0 && req_max > 0) ? "ctx_limit" : "length";
+        return res;
+    }
+
+    reset_state(params.clear_expert_cache);
+    reset_decode_stats();
+
+    std::vector<float> logits;
+    const auto t_pf0 = std::chrono::steady_clock::now();
+    forward_tokens(prompt_ids.data(), T, logits, nullptr, nullptr);
+    const double pf_wall_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_pf0).count();
+    res.seed_s = last_seed_s();
+    res.prefill_s = std::max(1e-9, pf_wall_s - res.seed_s);
+    res.prefill_tps = static_cast<double>(T) / res.prefill_s;
+
+    const bool greedy = (params.temperature <= 0.0f);
+    std::mt19937_64 rng;
+    if (!greedy) {
+        const uint64_t seed_val = params.has_seed
+            ? params.seed
+            : (static_cast<uint64_t>(std::random_device{}()) ^
+               static_cast<uint64_t>(std::chrono::steady_clock::now().time_since_epoch().count()));
+        rng.seed(seed_val);
+    }
+
+    res.generated_ids.reserve(static_cast<size_t>(eff_max));
+    int32_t next_tok = sample_next_token_f32(logits, params.temperature, params.top_p, rng);
+    res.generated_ids.push_back(next_tok);
+
+    if (is_eos(next_tok)) {
+        res.stop_reason = "eos";
+        res.eos_token_hit = next_tok;
+    } else if (on_token && !on_token(next_tok, 0)) {
+        res.stop_reason = "stop";
+    } else {
+        int dec_steps = 0;
+        const auto t_dec0 = std::chrono::steady_clock::now();
+        for (int step = 1; step < eff_max; ++step) {
+            if (greedy) {
+                next_tok = decode_step_greedy(next_tok, nullptr);
+            } else {
+                decode_step_greedy(next_tok, &logits);
+                next_tok = sample_next_token_f32(logits, params.temperature, params.top_p, rng);
+            }
+            ++dec_steps;
+            res.generated_ids.push_back(next_tok);
+            if (is_eos(next_tok)) {
+                res.stop_reason = "eos";
+                res.eos_token_hit = next_tok;
+                break;
+            }
+            if (on_token && !on_token(next_tok, step)) {
+                res.stop_reason = "stop";
+                break;
+            }
+        }
+        res.decode_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_dec0).count();
+        res.decode_tps = (dec_steps > 0 && res.decode_s > 0.0)
+            ? (static_cast<double>(dec_steps) / res.decode_s) : 0.0;
+    }
+
+    if (res.stop_reason.empty()) {
+        res.stop_reason = (eff_max < req_max) ? "ctx_limit" : "length";
+    }
+    res.completion_tokens = static_cast<int>(res.generated_ids.size());
+    return res;
 }
 
 } // namespace cascade

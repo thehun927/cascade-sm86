@@ -1,0 +1,465 @@
+#include "server_worker.h"
+
+#include "common.h"
+#include "engine.h"
+#include "json_min.h"
+#include "model_config.h"
+#include "safetensors_loader.h"
+
+#include <chrono>
+#include <csignal>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <fstream>
+#include <iostream>
+#include <set>
+#include <sstream>
+#include <stdexcept>
+#include <string>
+#include <sys/prctl.h>
+#include <unistd.h>
+#include <vector>
+
+namespace cascade {
+
+namespace {
+
+bool is_c3k_file(const std::string& p) {
+    return p.size() >= 4 && p.compare(p.size() - 4, 4, ".c3k") == 0;
+}
+
+ModelConfig load_model_for_serving(const std::string& model_path,
+                                   ModelWeights& weights,
+                                   const LoadOptions& opts) {
+    if (is_c3k_file(model_path)) {
+        weights.load_c3k(model_path, opts, /*verify_core_checksums=*/false);
+        return weights.config();
+    }
+    const auto cfg = load_model_config(model_path);
+    weights.load_safetensors(model_path, cfg, opts);
+    return cfg;
+}
+
+std::string json_escape(const std::string& s) {
+    std::string out;
+    out.reserve(s.size() + 8);
+    for (unsigned char c : s) {
+        switch (c) {
+            case '"':  out += "\\\""; break;
+            case '\\': out += "\\\\"; break;
+            case '\b': out += "\\b"; break;
+            case '\f': out += "\\f"; break;
+            case '\n': out += "\\n"; break;
+            case '\r': out += "\\r"; break;
+            case '\t': out += "\\t"; break;
+            default:
+                if (c < 0x20) {
+                    char buf[8];
+                    std::snprintf(buf, sizeof(buf), "\\u%04x", static_cast<unsigned>(c));
+                    out += buf;
+                } else {
+                    out.push_back(static_cast<char>(c));
+                }
+                break;
+        }
+    }
+    return out;
+}
+
+std::string format_i32_array(const std::vector<int32_t>& a) {
+    std::string out;
+    out.reserve(a.size() * 7 + 2);
+    out.push_back('[');
+    for (size_t i = 0; i < a.size(); ++i) {
+        if (i) out.push_back(',');
+        out += std::to_string(a[i]);
+    }
+    out.push_back(']');
+    return out;
+}
+
+std::set<std::string> split_csv(const std::string& s) {
+    std::set<std::string> res;
+    std::stringstream ss(s);
+    std::string item;
+    while (std::getline(ss, item, ',')) {
+        if (!item.empty()) res.insert(item);
+    }
+    return res;
+}
+
+std::string get_self_exe_path(const char* argv0) {
+    char buf[4096];
+    const ssize_t n = readlink("/proc/self/exe", buf, sizeof(buf) - 1);
+    if (n > 0) {
+        buf[n] = '\0';
+        return std::string(buf);
+    }
+    return argv0 ? std::string(argv0) : std::string("cascade_engine");
+}
+
+std::string dirname_of(const std::string& p) {
+    const size_t pos = p.find_last_of('/');
+    return (pos == std::string::npos) ? std::string(".") : p.substr(0, pos);
+}
+
+bool file_exists(const std::string& p) {
+    return access(p.c_str(), R_OK) == 0;
+}
+
+} // namespace
+
+int run_generate_cli(int argc, char** argv) {
+    if (argc < 5) {
+        throw std::runtime_error(
+            "Usage: --generate <model.c3k> <prompts.json> <out.json> "
+            "[--ids id1,id2,...] [--ctx 262144] [--chunk 512] [--max-bg-promos 1] "
+            "[--cpu-share 1.0] [--cpu-threads 8] [--temperature 0.0] [--top-p 1.0] "
+            "[--max-tokens N] [--no-graphs]");
+    }
+    const std::string model_path = argv[2];
+    const std::string prompts_json_path = argv[3];
+    const std::string out_json_path = argv[4];
+
+    int max_seq_len = 262144;
+    int max_chunk = 512;
+    int max_tokens_override = -1;
+    float temperature = 0.0f;
+    float top_p = 1.0f;
+    std::set<std::string> filter_ids;
+
+    EngineOptions eopts;
+    eopts.moe_cache_mib = -1;
+    eopts.cpu_miss_share = 1.0f;
+    eopts.cpu_threads = 8;
+    eopts.dynamic_miss_partition = true;
+    eopts.track_prefill_counts = true;
+    eopts.auto_seed_cache = true;
+    eopts.use_cuda_graphs = true;
+    // max_bg_promos_per_tok defaults to 1 (Slice C promoted default)
+
+    for (int i = 5; i < argc; ++i) {
+        if (std::strcmp(argv[i], "--ids") == 0 && i + 1 < argc) filter_ids = split_csv(argv[++i]);
+        else if (std::strcmp(argv[i], "--ctx") == 0 && i + 1 < argc) max_seq_len = std::atoi(argv[++i]);
+        else if (std::strcmp(argv[i], "--chunk") == 0 && i + 1 < argc) max_chunk = std::atoi(argv[++i]);
+        else if (std::strcmp(argv[i], "--max-bg-promos") == 0 && i + 1 < argc) eopts.max_bg_promos_per_tok = std::atoi(argv[++i]);
+        else if (std::strcmp(argv[i], "--cpu-share") == 0 && i + 1 < argc) eopts.cpu_miss_share = std::strtof(argv[++i], nullptr);
+        else if (std::strcmp(argv[i], "--cpu-threads") == 0 && i + 1 < argc) eopts.cpu_threads = std::atoi(argv[++i]);
+        else if (std::strcmp(argv[i], "--temperature") == 0 && i + 1 < argc) temperature = std::strtof(argv[++i], nullptr);
+        else if (std::strcmp(argv[i], "--top-p") == 0 && i + 1 < argc) top_p = std::strtof(argv[++i], nullptr);
+        else if (std::strcmp(argv[i], "--max-tokens") == 0 && i + 1 < argc) max_tokens_override = std::atoi(argv[++i]);
+        else if (std::strcmp(argv[i], "--no-graphs") == 0) eopts.use_cuda_graphs = false;
+    }
+
+    const auto doc = parse_json_file(prompts_json_path);
+    std::vector<int32_t> default_eos = {11, 2};
+    if (doc.has("eos_token_ids") && doc.at("eos_token_ids").is_array()) {
+        default_eos.clear();
+        for (const auto& v : doc.at("eos_token_ids").arr_val) {
+            default_eos.push_back(static_cast<int32_t>(v.int_val));
+        }
+    }
+
+    const auto t_load0 = std::chrono::steady_clock::now();
+    LoadOptions lopts;
+    lopts.load_embeddings = true;
+    lopts.load_lm_head = true;
+    lopts.load_all_layers = true;
+    lopts.pin_experts_host = true;
+    lopts.pin_embeddings_host = true;
+
+    ModelWeights weights;
+    load_model_for_serving(model_path, weights, lopts);
+    CascadeEngine engine;
+    engine.init(weights, max_seq_len, max_chunk, eopts);
+    const double load_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_load0).count();
+
+    size_t free_b = 0, total_b = 0;
+    CUDA_CHECK(cudaMemGetInfo(&free_b, &total_b));
+    std::printf("[generate] Loaded in %.2fs | ctx=%d chunk=%d bg=%d cache=%d slots | VRAM free=%.1f/%.1f MiB\n",
+                load_s, max_seq_len, max_chunk, eopts.max_bg_promos_per_tok,
+                engine.expert_cache().num_slots(),
+                static_cast<double>(free_b) / (1024.0 * 1024.0),
+                static_cast<double>(total_b) / (1024.0 * 1024.0));
+    std::fflush(stdout);
+
+    struct OutRec {
+        std::string id;
+        int max_new_tokens;
+        GenerateResult res;
+    };
+    std::vector<OutRec> records;
+
+    const auto& prompts = doc.at("prompts").arr_val;
+    for (const auto& p : prompts) {
+        const std::string pid = p.at("id").str_val;
+        if (!filter_ids.empty() && filter_ids.find(pid) == filter_ids.end()) continue;
+
+        std::vector<int32_t> input_ids;
+        for (const auto& x : p.at("input_ids").arr_val) {
+            input_ids.push_back(static_cast<int32_t>(x.int_val));
+        }
+        int max_new = p.has("max_new_tokens") ? static_cast<int>(p.at("max_new_tokens").int_val) : 256;
+        if (max_tokens_override > 0) max_new = max_tokens_override;
+
+        GenerateParams gparams;
+        gparams.max_tokens = max_new;
+        gparams.temperature = temperature;
+        gparams.top_p = top_p;
+        gparams.eos_token_ids = default_eos;
+        gparams.clear_expert_cache = true;
+
+        const auto r = engine.generate(input_ids, gparams);
+        std::printf("[generate] %-26s prompt=%5d gen=%4d (%-6s eos=%2d) pf=%.2fs (%.1f t/s) dec=%.2fs (%.2f t/s)\n",
+                    pid.c_str(), r.prompt_tokens, r.completion_tokens, r.stop_reason.c_str(), r.eos_token_hit,
+                    r.prefill_s, r.prefill_tps, r.decode_s, r.decode_tps);
+        std::fflush(stdout);
+        records.push_back({pid, max_new, r});
+    }
+
+    std::ofstream ofs(out_json_path);
+    if (!ofs) throw std::runtime_error("Failed to open output file: " + out_json_path);
+    ofs << "{\n";
+    ofs << "  \"model\": \"" << json_escape(model_path) << "\",\n";
+    ofs << "  \"ctx\": " << max_seq_len << ",\n";
+    ofs << "  \"chunk\": " << max_chunk << ",\n";
+    ofs << "  \"max_bg_promos\": " << eopts.max_bg_promos_per_tok << ",\n";
+    ofs << "  \"cache_slots\": " << engine.expert_cache().num_slots() << ",\n";
+    ofs << "  \"load_s\": " << load_s << ",\n";
+    ofs << "  \"results\": [\n";
+    for (size_t i = 0; i < records.size(); ++i) {
+        const auto& rec = records[i];
+        const auto& r = rec.res;
+        ofs << "    {\n";
+        ofs << "      \"id\": \"" << json_escape(rec.id) << "\",\n";
+        ofs << "      \"prompt_tokens\": " << r.prompt_tokens << ",\n";
+        ofs << "      \"max_new_tokens\": " << rec.max_new_tokens << ",\n";
+        ofs << "      \"completion_tokens\": " << r.completion_tokens << ",\n";
+        ofs << "      \"stop_reason\": \"" << json_escape(r.stop_reason) << "\",\n";
+        ofs << "      \"eos_token_hit\": " << r.eos_token_hit << ",\n";
+        ofs << "      \"prefill_s\": " << r.prefill_s << ",\n";
+        ofs << "      \"seed_s\": " << r.seed_s << ",\n";
+        ofs << "      \"decode_s\": " << r.decode_s << ",\n";
+        ofs << "      \"prefill_tps\": " << r.prefill_tps << ",\n";
+        ofs << "      \"decode_tps\": " << r.decode_tps << ",\n";
+        ofs << "      \"generated_ids\": " << format_i32_array(r.generated_ids) << "\n";
+        ofs << "    }" << (i + 1 < records.size() ? "," : "") << "\n";
+    }
+    ofs << "  ]\n";
+    ofs << "}\n";
+    ofs.close();
+    return 0;
+}
+
+int run_serve_worker(int argc, char** argv) {
+    if (argc < 3) {
+        throw std::runtime_error(
+            "Usage: --serve-worker <model.c3k> [--ctx 262144] [--chunk 512] "
+            "[--max-bg-promos 1] [--cpu-share 1.0] [--cpu-threads 8] [--no-graphs]");
+    }
+
+    // Ensure worker terminates cleanly if parent HTTP server process exits unexpectedly (no leaked GPU VRAM).
+    prctl(PR_SET_PDEATHSIG, SIGTERM);
+    std::signal(SIGPIPE, SIG_IGN);
+
+    // Isolate JSON-lines protocol channel on dup'd original stdout; route any library/loader stdout to stderr.
+    const int proto_fd = dup(STDOUT_FILENO);
+    if (proto_fd < 0) throw std::runtime_error("dup(STDOUT_FILENO) failed");
+    if (dup2(STDERR_FILENO, STDOUT_FILENO) < 0) throw std::runtime_error("dup2(stderr, stdout) failed");
+    FILE* proto_fp = fdopen(proto_fd, "w");
+    if (!proto_fp) throw std::runtime_error("fdopen(proto_fd) failed");
+
+    const std::string model_path = argv[2];
+    int max_seq_len = 262144;
+    int max_chunk = 512;
+
+    EngineOptions eopts;
+    eopts.moe_cache_mib = -1;
+    eopts.cpu_miss_share = 1.0f;
+    eopts.cpu_threads = 8;
+    eopts.dynamic_miss_partition = true;
+    eopts.track_prefill_counts = true;
+    eopts.auto_seed_cache = true;
+    eopts.use_cuda_graphs = true;
+    // max_bg_promos_per_tok defaults to 1 (Slice C default)
+
+    for (int i = 3; i < argc; ++i) {
+        if (std::strcmp(argv[i], "--ctx") == 0 && i + 1 < argc) max_seq_len = std::atoi(argv[++i]);
+        else if (std::strcmp(argv[i], "--chunk") == 0 && i + 1 < argc) max_chunk = std::atoi(argv[++i]);
+        else if (std::strcmp(argv[i], "--max-bg-promos") == 0 && i + 1 < argc) eopts.max_bg_promos_per_tok = std::atoi(argv[++i]);
+        else if (std::strcmp(argv[i], "--cpu-share") == 0 && i + 1 < argc) eopts.cpu_miss_share = std::strtof(argv[++i], nullptr);
+        else if (std::strcmp(argv[i], "--cpu-threads") == 0 && i + 1 < argc) eopts.cpu_threads = std::atoi(argv[++i]);
+        else if (std::strcmp(argv[i], "--no-graphs") == 0) eopts.use_cuda_graphs = false;
+    }
+
+    const auto t_load0 = std::chrono::steady_clock::now();
+    LoadOptions lopts;
+    lopts.load_embeddings = true;
+    lopts.load_lm_head = true;
+    lopts.load_all_layers = true;
+    lopts.pin_experts_host = true;
+    lopts.pin_embeddings_host = true;
+
+    ModelWeights weights;
+    const auto cfg = load_model_for_serving(model_path, weights, lopts);
+    CascadeEngine engine;
+    engine.init(weights, max_seq_len, max_chunk, eopts);
+    const double load_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_load0).count();
+
+    size_t free_b = 0, total_b = 0;
+    CUDA_CHECK(cudaMemGetInfo(&free_b, &total_b));
+    const double free_mib = static_cast<double>(free_b) / (1024.0 * 1024.0);
+    const double total_mib = static_cast<double>(total_b) / (1024.0 * 1024.0);
+
+    std::fprintf(stderr,
+                 "[serve-worker] Ready in %.2fs | model=%s ctx=%d chunk=%d bg=%d cpu_share=%.2f(t=%d) graphs=%d | "
+                 "cache=%d slots | VRAM free=%.1f/%.1f MiB\n",
+                 load_s, model_path.c_str(), max_seq_len, max_chunk, eopts.max_bg_promos_per_tok,
+                 eopts.cpu_miss_share, eopts.cpu_threads, eopts.use_cuda_graphs ? 1 : 0,
+                 engine.expert_cache().num_slots(), free_mib, total_mib);
+    std::fflush(stderr);
+
+    std::fprintf(proto_fp,
+                 "{\"event\":\"ready\",\"ctx\":%d,\"chunk\":%d,\"vocab_size\":%d,"
+                 "\"cache_slots\":%d,\"max_bg_promos\":%d,\"load_s\":%.4f,"
+                 "\"vram_free_mib\":%.1f,\"vram_total_mib\":%.1f}\n",
+                 max_seq_len, max_chunk, cfg.vocab_size,
+                 engine.expert_cache().num_slots(), eopts.max_bg_promos_per_tok, load_s,
+                 free_mib, total_mib);
+    std::fflush(proto_fp);
+
+    std::string line;
+    while (std::getline(std::cin, line)) {
+        if (line.empty()) continue;
+        std::string req_id;
+        try {
+            const auto req = parse_json(line);
+            const std::string cmd = req.has("cmd") ? req.at("cmd").str_val : std::string("generate");
+            if (cmd == "shutdown") {
+                std::fprintf(stderr, "[serve-worker] Received shutdown command\n");
+                break;
+            }
+            if (cmd == "ping") {
+                std::fprintf(proto_fp, "{\"event\":\"pong\"}\n");
+                std::fflush(proto_fp);
+                continue;
+            }
+            req_id = req.has("id") ? req.at("id").str_val : std::string("");
+
+            std::vector<int32_t> input_ids;
+            const auto& arr = req.at("input_ids").arr_val;
+            input_ids.reserve(arr.size());
+            for (const auto& x : arr) {
+                input_ids.push_back(static_cast<int32_t>(x.int_val));
+            }
+
+            GenerateParams gparams;
+            if (req.has("max_tokens")) gparams.max_tokens = static_cast<int>(req.at("max_tokens").int_val);
+            if (req.has("temperature")) gparams.temperature = static_cast<float>(req.at("temperature").num_val);
+            if (req.has("top_p")) gparams.top_p = static_cast<float>(req.at("top_p").num_val);
+            if (req.has("has_seed") && req.at("has_seed").bool_val && req.has("seed")) {
+                gparams.has_seed = true;
+                gparams.seed = static_cast<uint64_t>(req.at("seed").int_val);
+            }
+            if (req.has("eos_ids") && req.at("eos_ids").is_array()) {
+                gparams.eos_token_ids.clear();
+                for (const auto& e : req.at("eos_ids").arr_val) {
+                    gparams.eos_token_ids.push_back(static_cast<int32_t>(e.int_val));
+                }
+            }
+            if (req.has("clear_expert_cache")) {
+                gparams.clear_expert_cache = req.at("clear_expert_cache").bool_val;
+            }
+            const bool stream = req.has("stream") && req.at("stream").bool_val;
+
+            const std::string esc_id = json_escape(req_id);
+            std::function<bool(int32_t, int)> on_tok = nullptr;
+            if (stream) {
+                on_tok = [&](int32_t tok, int step) -> bool {
+                    if (std::fprintf(proto_fp, "{\"event\":\"tok\",\"id\":\"%s\",\"tok\":%d,\"step\":%d}\n",
+                                     esc_id.c_str(), tok, step) < 0) {
+                        return false;
+                    }
+                    return std::fflush(proto_fp) == 0;
+                };
+            }
+
+            const auto res = engine.generate(input_ids, gparams, on_tok);
+            const std::string ids_str = format_i32_array(res.generated_ids);
+            std::fprintf(proto_fp,
+                         "{\"event\":\"done\",\"id\":\"%s\",\"generated_ids\":%s,"
+                         "\"stop_reason\":\"%s\",\"eos_token_hit\":%d,"
+                         "\"prompt_tokens\":%d,\"completion_tokens\":%d,"
+                         "\"prefill_s\":%.6f,\"seed_s\":%.6f,\"decode_s\":%.6f,"
+                         "\"prefill_tps\":%.3f,\"decode_tps\":%.3f}\n",
+                         esc_id.c_str(), ids_str.c_str(),
+                         json_escape(res.stop_reason).c_str(), res.eos_token_hit,
+                         res.prompt_tokens, res.completion_tokens,
+                         res.prefill_s, res.seed_s, res.decode_s,
+                         res.prefill_tps, res.decode_tps);
+            std::fflush(proto_fp);
+
+            std::fprintf(stderr,
+                         "[serve-worker] id=%s prompt=%d gen=%d (%s) temp=%.2f pf=%.2fs (%.1f t/s) dec=%.2fs (%.2f t/s)\n",
+                         req_id.c_str(), res.prompt_tokens, res.completion_tokens, res.stop_reason.c_str(),
+                         gparams.temperature, res.prefill_s, res.prefill_tps, res.decode_s, res.decode_tps);
+            std::fflush(stderr);
+        } catch (const std::exception& e) {
+            std::fprintf(proto_fp, "{\"event\":\"error\",\"id\":\"%s\",\"message\":\"%s\"}\n",
+                         json_escape(req_id).c_str(), json_escape(e.what()).c_str());
+            std::fflush(proto_fp);
+            std::fprintf(stderr, "[serve-worker] ERROR id=%s: %s\n", req_id.c_str(), e.what());
+            std::fflush(stderr);
+        }
+    }
+
+    std::fclose(proto_fp);
+    return 0;
+}
+
+int run_serve_launcher(int argc, char** argv) {
+    const std::string self_exe = get_self_exe_path(argc > 0 ? argv[0] : nullptr);
+    // Locate repo root relative to build/cascade_engine (or CWD fallback)
+    std::string root = dirname_of(dirname_of(self_exe));
+    std::string py_bin = root + "/.venv/bin/python3";
+    std::string srv_py = root + "/tools/cascade_server.py";
+    if (!file_exists(srv_py)) {
+        root = ".";
+        py_bin = ".venv/bin/python3";
+        srv_py = "tools/cascade_server.py";
+    }
+    if (!file_exists(py_bin)) {
+        throw std::runtime_error("Cannot find .venv/bin/python3 (checked " + py_bin + ")");
+    }
+    if (!file_exists(srv_py)) {
+        throw std::runtime_error("Cannot find tools/cascade_server.py (checked " + srv_py + ")");
+    }
+
+    std::vector<std::string> args_storage;
+    args_storage.push_back(py_bin);
+    args_storage.push_back(srv_py);
+    args_storage.push_back("--engine");
+    args_storage.push_back(self_exe);
+
+    // Optional positional model path right after --serve (if argv[2] doesn't start with '-')
+    int idx = 2;
+    if (idx < argc && argv[idx][0] != '-') {
+        args_storage.push_back("--model");
+        args_storage.push_back(argv[idx]);
+        ++idx;
+    }
+    for (; idx < argc; ++idx) {
+        args_storage.push_back(argv[idx]);
+    }
+
+    std::vector<char*> c_argv;
+    c_argv.reserve(args_storage.size() + 1);
+    for (auto& s : args_storage) c_argv.push_back(s.data());
+    c_argv.push_back(nullptr);
+
+    execv(py_bin.c_str(), c_argv.data());
+    throw std::runtime_error("execv failed for " + py_bin);
+}
+
+} // namespace cascade

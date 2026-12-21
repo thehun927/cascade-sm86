@@ -1,0 +1,19 @@
+{
+  "evaluated_at": "2026-12-21T05:58:55.641519+00:00",
+  "binary": "/home/user/Projects/cascade-sm86/build/cascade_engine",
+  "container": "/home/user/Projects/cascade-sm86/models/cascade3_iq4nl_qcore_mambaq8.c3k",
+  "cmd": "/home/user/Projects/cascade-sm86/build/cascade_engine --eval-teacher-forced /home/user/Projects/cascade-sm86/models/cascade3_iq4nl_qcore_mambaq8.c3k /tmp/opencode/server_tf_check/tasks.json /tmp/opencode/server_tf_check/raw --pin-experts --pin-emb --moe-cache-mib -1 --cpu-share 1.0 --cpu-threads 8",
+  "wall_s": 61.92,
+  "total_tf_steps": 4165,
+  "tf_matches": 3976,
+  "tf_match_pct": 95.4622,
+  "total_non_finite_logits": 0,
+  "tf_4165_top5_cos_mean": 0.99923354,
+  "tf_4165_top5_cos_p01": 0.99474228,
+  "step0_top5_cos_mean": 0.99954956,
+  "step0_top64_cos_mean": 0.99863614,
+  "corpus_bf16_ppl": 35.070062,
+  "corpus_cand_ppl": 35.306334,
+  "corpus_ppl_delta_signed_pct": 0.6737,
+  "exact_repro_sliceC": true
+}

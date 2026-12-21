@@ -72,6 +72,7 @@ target_link_libraries(cascade_core PUBLIC
 
 add_executable(cascade_engine
     src/main.cpp
+    src/server_worker.cpp
 )
 
 target_link_libraries(cascade_engine PRIVATE

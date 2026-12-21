@@ -13,7 +13,7 @@ Attempting to run both flags together on the merged `83e188f` binary fails immed
 
 ```text
 Command: ./build/cascade_engine --bench models/cascade3_iq4nl_qcore_mambaq8.c3k \
-  /tmp/opencode/phase3_bench_prompts/prompt_4k.bin --ctx 8192 --gen 256 \
+  $SLUICE_BENCH_PROMPTS_DIR/prompt_4k.bin --ctx 8192 --gen 256 \
   --chunk 512 --max-bg-promos 1 --spec-ngram --kv-int8
 Output:  FATAL: CascadeEngine::init: --kv-int8 cannot currently be combined with --spec-ngram
 ```
@@ -29,7 +29,7 @@ Run solo in a clean GPU window matching the exact shape of `bench/tinker/sliceF_
 
 ```text
 ./build/cascade_engine --bench models/cascade3_iq4nl_qcore_mambaq8.c3k \
-  /tmp/opencode/phase3_bench_prompts/prompt_256k.bin \
+  $SLUICE_BENCH_PROMPTS_DIR/prompt_256k.bin \
   --ctx 262144 --gen 128 --chunk 512 --max-bg-promos 1 --spec-ngram \
   --out bench/tinker/stacked_e_only_256k.json
 ```

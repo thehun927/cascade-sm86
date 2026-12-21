@@ -3,7 +3,7 @@
 **Date:** 2026-12-21 ~06:35 EST  
 **Reviewer:** Carbon (advisory escalation seat under Attila's standing ladder; Mabel rules within the approved envelope; frozen-gate waivers belong solely to Attila)  
 **Branch / Commit Reviewed:** `tinker-bdef` @ `3b90ef9` (`sliceB(k4): implement --k4-midlate (0x7ef202, no renorm); STOP LINE on Step-0 §4.2 cosine fail`)  
-**Primary Artifacts Audited:** `bench/tinker/sliceB_correctness.json`, `bench/tinker/run_sliceB_val.py`, `docs/tinker_sliceB_k4.md`, `bench/tinker/gpu_lever1_2_routing_topk.json`, `bench/tinker/gpu_lever1c_shadow.json`, `bench/tinker/gpu_lever3_mamba_q8.json`, `bench/tinker/gpu_lever4_spec.json`, `bench/tinker/run_gpu_engine_probes.py`, `bench/tinker/sliceC_correctness.json`, `bench/tinker/sliceC_bench.json`, `docs/TINKER_FINDINGS.md`, and `/tmp/opencode/sliceB_val/tf_raw_{flag_off,k4_midlate}/`.
+**Primary Artifacts Audited:** `bench/tinker/sliceB_correctness.json`, `bench/tinker/run_sliceB_val.py`, `docs/tinker_sliceB_k4.md`, `bench/tinker/gpu_lever1_2_routing_topk.json`, `bench/tinker/gpu_lever1c_shadow.json`, `bench/tinker/gpu_lever3_mamba_q8.json`, `bench/tinker/gpu_lever4_spec.json`, `bench/tinker/run_gpu_engine_probes.py`, `bench/tinker/sliceC_correctness.json`, `bench/tinker/sliceC_bench.json`, `docs/TINKER_FINDINGS.md`, and `$SLUICE_WORK_DIR/sliceB_val/tf_raw_{flag_off,k4_midlate}/`.
 
 ---
 
@@ -26,7 +26,7 @@ Mabel's core summary of the numbers and governance is accurate. Three points in 
    - The prompt notes that `C2′′` had a `>= 0.999` Step-0 cosine bar that `0.999228` would clear. In `docs/TEST_PLAN.md` (§5 Phase 2) and `tests/bf16_baseline/manifest.json` (`verified_gate2_amended_metrics`), `C2′′` gated **per-prompt Step-0 top-5 cosine `min >= 0.999`** (our BF16 engine scored `min = 0.999331`, `mean = 0.999898`) **plus** `4,165`-step TF `p01 >= 0.995`.
    - Under `--k4-midlate`, `step0_top5_cos_min` drops to **`0.996768`** (`chat_04_json_structured`, `-0.002976` vs `flag_off`), **7 of 20 prompts fall below `0.9990`** (vs `2/20` on `flag_off`), and `tf_4165_top5_cos_p01` is `0.994149 < 0.9950`.
 2. **The Step-0 failure is not just fifth-decimal threshold friction — `--k4-midlate` broke a structural `<tool_call>` first token:**
-   - Comparing `/tmp/opencode/sliceB_val/tf_raw_flag_off/` vs `tf_raw_k4_midlate/` at `s = 0` across all 20 golden prompts: `flag_off` (like Slice C, Slice A, and Gate 3) matches **`20 / 20` (`100%`) Step-0 argmaxes** against `tests/bf16_baseline/`.
+   - Comparing `$SLUICE_WORK_DIR/sliceB_val/tf_raw_flag_off/` vs `tf_raw_k4_midlate/` at `s = 0` across all 20 golden prompts: `flag_off` (like Slice C, Slice A, and Gate 3) matches **`20 / 20` (`100%`) Step-0 argmaxes** against `tests/bf16_baseline/`.
    - `--k4-midlate` drops to **`19 / 20`**, flipping **`chat_05_tool_call`** (`381` prompt tokens) at `s = 0` from token **`14` (`<tool_call>`)** to token **`1010` (`\n`)**:
      - `bf16_baseline` Step-0 top-2: `14 (<tool_call>) = 25.472` vs `1010 (\n) = 23.464` (**`+2.008` logit margin**)
      - `flag_off` Step-0 top-2: `14 (<tool_call>) = 25.062` vs `1010 (\n) = 23.771` (**`+1.291` logit margin**, ~10 BF16 ULPs)

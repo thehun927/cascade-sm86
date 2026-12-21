@@ -27,7 +27,7 @@
 
 Artifact: [bench/tinker/sliceB_correctness.json](../bench/tinker/sliceB_correctness.json)  
 Runner: [bench/tinker/run_sliceB_val.py](../bench/tinker/run_sliceB_val.py)  
-Command (Flag ON): `build/cascade_engine --eval-teacher-forced models/cascade3_iq4nl_qcore_mambaq8.c3k /tmp/opencode/sliceB_val/tasks_vs_bf16_baseline.json /tmp/opencode/sliceB_val/tf_raw_k4_midlate --pin-experts --pin-emb --moe-cache-mib -1 --cpu-share 1.0 --cpu-threads 8 --k4-midlate`
+Command (Flag ON): `build/cascade_engine --eval-teacher-forced models/cascade3_iq4nl_qcore_mambaq8.c3k $SLUICE_WORK_DIR/sliceB_val/tasks_vs_bf16_baseline.json $SLUICE_WORK_DIR/sliceB_val/tf_raw_k4_midlate --pin-experts --pin-emb --moe-cache-mib -1 --cpu-share 1.0 --cpu-threads 8 --k4-midlate`
 
 | Gate 3 §4.2 Metric | Frozen Bar | Slice C Baseline (`[measured]`) | Slice B Flag OFF (`[measured]`) | **Slice B `--k4-midlate` ON (`[measured]`)** | Verdict (Flag ON) |
 |---|---|---:|---:|---:|---|

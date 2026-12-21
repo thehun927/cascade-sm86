@@ -23,7 +23,7 @@ LD_LIBRARY_PATH=/opt/cuda/targets/x86_64-linux/lib:/opt/cuda/lib64 \
 LD_PRELOAD=/tmp/libcupti_prof.so \
 CUPTI_PROF_OUT=bench/tinker/sliceC_audit_128k_cupti.json \
 ./build_tinker/cascade_engine --bench models/cascade3_iq4nl_qcore_mambaq8.c3k \
-  /tmp/opencode/phase3_bench_prompts/prompt_128k.bin --ctx 131072 --gen 1 --chunk 1024 --no-seed-cache
+  $SLUICE_BENCH_PROMPTS_DIR/prompt_128k.bin --ctx 131072 --gen 1 --chunk 1024 --no-seed-cache
 ```
 
 **Result (`[measured]`):** `475.38 s` prefill (`274.6 tok/s`, matching the non-CUPTI Slice A `128k` median `274.01 tok/s` within `0.2%`, confirming zero profiler distortion; K2 `127,930`-token passkeys ran in `~450 s` / `~284 tok/s`).

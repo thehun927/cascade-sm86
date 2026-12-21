@@ -135,7 +135,7 @@ Single authorized clean-window interleaved A/B (`2` reps/arm, `--gen 256`, `f16`
 Exact command family (`--gen 256`, default `bg=1`, `cpu_share=1.0`, `t=8`, `graphs=1`, `pin_emb=1`, `seed=1`):
 ```bash
 ./build_tinker/cascade_engine --bench models/cascade3_iq4nl_qcore_mambaq8.c3k \
-  /tmp/opencode/phase3_bench_prompts/prompt_<tier>.bin --ctx <ctx> --gen 256 --chunk <chunk>
+  $SLUICE_BENCH_PROMPTS_DIR/prompt_<tier>.bin --ctx <ctx> --gen 256 --chunk <chunk>
 ```
 
 | Tier | Prefill Med (`tok/s` / `s`) | Decode Med `[min..max]` (`tok/s`) | GPU-Only Decode | Slots | Hit Rate | PCIe/tok | Profile `mamba / attn / lm` (`ms`) | Peak VRAM / RSS |

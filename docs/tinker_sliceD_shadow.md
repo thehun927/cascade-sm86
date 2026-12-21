@@ -27,8 +27,8 @@ Per the ruling, **Slice D is parked immediately**, the temporary VNNI probe code
 ## 2. Measured §4.2 Quality Pre-Check Table (`[measured]`)
 
 Commands run on `models/cascade3_iq4nl_qcore_mambaq8.c3k` (`__AVX512VNNI__ = 1`):
-- `SLICE_D_VNNI_PROTO=1 ./build/cascade_engine --eval-teacher-forced models/cascade3_iq4nl_qcore_mambaq8.c3k /tmp/opencode/sliceB_val/tasks_vs_bf16_baseline.json /tmp/opencode/sliceD_vnni_auto --pin-experts --pin-emb --moe-cache-mib -1 --cpu-share 1.0 --cpu-threads 8 --tinker-cpu-shadow-bits 3`
-- `SLICE_D_VNNI_PROTO=1 ./build/cascade_engine --eval-teacher-forced models/cascade3_iq4nl_qcore_mambaq8.c3k /tmp/opencode/sliceB_val/tasks_vs_bf16_baseline.json /tmp/opencode/sliceD_vnni_4230 --pin-experts --pin-emb --moe-cache-mib 4230 --cpu-share 1.0 --cpu-threads 8 --tinker-cpu-shadow-bits 3`
+- `SLICE_D_VNNI_PROTO=1 ./build/cascade_engine --eval-teacher-forced models/cascade3_iq4nl_qcore_mambaq8.c3k $SLUICE_WORK_DIR/sliceB_val/tasks_vs_bf16_baseline.json $SLUICE_WORK_DIR/sliceD_vnni_auto --pin-experts --pin-emb --moe-cache-mib -1 --cpu-share 1.0 --cpu-threads 8 --tinker-cpu-shadow-bits 3`
+- `SLICE_D_VNNI_PROTO=1 ./build/cascade_engine --eval-teacher-forced models/cascade3_iq4nl_qcore_mambaq8.c3k $SLUICE_WORK_DIR/sliceB_val/tasks_vs_bf16_baseline.json $SLUICE_WORK_DIR/sliceD_vnni_4230 --pin-experts --pin-emb --moe-cache-mib 4230 --cpu-share 1.0 --cpu-threads 8 --tinker-cpu-shadow-bits 3`
 - Scored with `python3 bench/tinker/score_tf_vs_bf16.py` against frozen `tests/bf16_baseline/`.
 
 | Config | Container | Cache Slots | Artifact | TF Match (`>=95.0%`) | Non-Finite | TF Top-5 Cos Mean (`>=0.9990`) | **TF Top-5 Cos p01 (`>=0.9940`)** | Step-0 Top-5 / Top-64 (`>=0.9995 / 0.9985`) | Corpus PPL (`|Δ| <= 1.0%`) | Verdict |

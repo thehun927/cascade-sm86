@@ -80,8 +80,8 @@ Command: `./build/cascade_engine --test-spec-verify models/cascade3_iq4nl_qcore_
 
 ### 3.2 Gate 3 §4.2 Correctness vs Frozen `tests/bf16_baseline/` (`bench/tinker/sliceE_tf_off_scored.json`)
 Commands:
-- `./build/cascade_engine --eval-teacher-forced models/cascade3_iq4nl_qcore_mambaq8.c3k /tmp/opencode/sliceB_val/tasks_vs_bf16_baseline.json /tmp/opencode/sliceE_tf_off --pin-experts --pin-emb --moe-cache-mib -1 --cpu-share 1.0 --cpu-threads 8`
-- `./build/cascade_engine --eval-teacher-forced models/cascade3_iq4nl_qcore_mambaq8.c3k /tmp/opencode/sliceB_val/tasks_vs_bf16_baseline.json /tmp/opencode/sliceE_tf_gpu0 --pin-experts --pin-emb --moe-cache-mib -1 --cpu-share 0.0 --cpu-threads 8`
+- `./build/cascade_engine --eval-teacher-forced models/cascade3_iq4nl_qcore_mambaq8.c3k $SLUICE_WORK_DIR/sliceB_val/tasks_vs_bf16_baseline.json $SLUICE_WORK_DIR/sliceE_tf_off --pin-experts --pin-emb --moe-cache-mib -1 --cpu-share 1.0 --cpu-threads 8`
+- `./build/cascade_engine --eval-teacher-forced models/cascade3_iq4nl_qcore_mambaq8.c3k $SLUICE_WORK_DIR/sliceB_val/tasks_vs_bf16_baseline.json $SLUICE_WORK_DIR/sliceE_tf_gpu0 --pin-experts --pin-emb --moe-cache-mib -1 --cpu-share 0.0 --cpu-threads 8`
 
 | Metric | Gate 3 Bar | Slice C (`bba6eac`, legacy CPU) | Slice E Flag-OFF (`--cpu-share 1.0`) | Slice E Flag-OFF (`--cpu-share 0.0`) | Verdict |
 |---|---|---:|---:|---:|---|
@@ -93,7 +93,7 @@ Commands:
 | CPU+GPU vs 100%-GPU Diff | — | `1.68e-6` / step-5 router flip | **`0.000000e+00` (`4,165/4,165` exact)** | reference | **0-ULP** |
 
 ### 3.3 Measured `T_verify(5) / T_verify(1)` on Sluice (`[measured]`, `30` iters each)
-Commands: `./build/cascade_engine --test-spec-verify models/cascade3_iq4nl_qcore_mambaq8.c3k --prompt /tmp/opencode/phase3_bench_prompts/prompt_{4k,32k,128k}.bin --ctx {8192,36864,131072} --iters 30`
+Commands: `./build/cascade_engine --test-spec-verify models/cascade3_iq4nl_qcore_mambaq8.c3k --prompt $SLUICE_BENCH_PROMPTS_DIR/prompt_{4k,32k,128k}.bin --ctx {8192,36864,131072} --iters 30`
 
 | Context Tier (`--ctx`) | Prompt Tokens | Cache Slots (ON) | `T_verify(1)` | `T_verify(5)` | ReplaySSM Commit (`a=3`) | Total `B=5` Round | **`T_verify(5)/T_verify(1)`** | Break-Even `E[tok]` |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|

@@ -74,7 +74,7 @@ Command: `./build/cascade_engine --test-kv-int8`
 ## 4. Full Qualification Gates vs Frozen `tests/bf16_baseline/` (`[measured]`)
 
 ### 4.1 Gate 3 §4.2 Correctness (`bench/tinker/sliceF_q8_tf_scored.json`)
-Command: `./build/cascade_engine --eval-teacher-forced models/cascade3_iq4nl_qcore_mambaq8.c3k /tmp/opencode/sliceB_val/tasks_vs_bf16_baseline.json /tmp/opencode/sliceF_q8_tf --pin-experts --pin-emb --moe-cache-mib -1 --cpu-share 1.0 --cpu-threads 8 --kv-int8`
+Command: `./build/cascade_engine --eval-teacher-forced models/cascade3_iq4nl_qcore_mambaq8.c3k $SLUICE_WORK_DIR/sliceB_val/tasks_vs_bf16_baseline.json $SLUICE_WORK_DIR/sliceF_q8_tf --pin-experts --pin-emb --moe-cache-mib -1 --cpu-share 1.0 --cpu-threads 8 --kv-int8`
 
 | Metric | Gate 3 Bar | `f16` KV Default (`733fc3a`) | **`--kv-int8` (Real Isolated Path)** | Verdict |
 |---|---|---:|---:|---|
@@ -89,7 +89,7 @@ Command: `./build/cascade_engine --eval-teacher-forced models/cascade3_iq4nl_qco
 *Transparency note:* Corpus PPL delta (`+0.9989%`) and Step-0 Top-5 (`0.999511`) clear all Gate 3 bars, though with narrow margin (`0.0011%` on PPL, `+0.000011` on Step-0 Top-5) relative to `f16` default (`+0.6737%`, `0.999550`). This reinforces keeping `f16` as the default path and `--kv-int8` strictly opt-in for 256k-class throughput / VRAM headroom.
 
 ### 4.2 K1 KV Integrity & K2 Passkey Retrieval (`bench/tinker/sliceF_q8_kv_integrity.json`)
-Command: `./build/cascade_engine --test-kv-integrity models/cascade3_iq4nl_qcore_mambaq8.c3k /tmp/opencode/phase3_bench_prompts/prompt_128k.bin /tmp/opencode/phase3_bench_prompts/prompt_256k.bin /tmp/opencode/phase3_gate3/needle_spec.json --kv-int8 --out bench/tinker/sliceF_q8_kv_integrity.json`
+Command: `./build/cascade_engine --test-kv-integrity models/cascade3_iq4nl_qcore_mambaq8.c3k $SLUICE_BENCH_PROMPTS_DIR/prompt_128k.bin $SLUICE_BENCH_PROMPTS_DIR/prompt_256k.bin $SLUICE_WORK_DIR/phase3_gate3/needle_spec.json --kv-int8 --out bench/tinker/sliceF_q8_kv_integrity.json`
 
 | Check | Tier / Depth | Measured Outcome | Verdict |
 |---|---|---|---:|
@@ -102,7 +102,7 @@ Command: `./build/cascade_engine --test-kv-integrity models/cascade3_iq4nl_qcore
 *(K1 for `--kv-int8` uses `-128` (`0x80`) tail canary on `int8_t` payloads — unreachable by clamped `[-127, 127]` quantizer — plus `0x7BFF` canary on FP16 scales, and verifies `0` recompute mismatches on both `int8_t` bytes and FP16 scale bits.)*
 
 ### 4.3 M2a 128k SSM Drift Spot-Check (`bench/tinker/sliceF_q8_ssm_drift.json`)
-Command: `./build/cascade_engine --test-ssm-drift models/cascade3_iq4nl_qcore_mambaq8.c3k /tmp/opencode/phase3_bench_prompts/prompt_128k.bin /tmp/opencode/phase3_bench_prompts/prompt_256k.bin --skip-m1 --skip-256k --kv-int8 --out bench/tinker/sliceF_q8_ssm_drift.json`
+Command: `./build/cascade_engine --test-ssm-drift models/cascade3_iq4nl_qcore_mambaq8.c3k $SLUICE_BENCH_PROMPTS_DIR/prompt_128k.bin $SLUICE_BENCH_PROMPTS_DIR/prompt_256k.bin --skip-m1 --skip-256k --kv-int8 --out bench/tinker/sliceF_q8_ssm_drift.json`
 
 | Checkpoint | Position | Max L2 (23L) | Max Abs (23L) | Non-Finite | Verdict |
 |---|---:|---:|---:|---:|---|
@@ -115,7 +115,7 @@ Command: `./build/cascade_engine --test-ssm-drift models/cascade3_iq4nl_qcore_ma
 ## 5. Clean-Window Benchmarks: `--kv-int8` OFF vs ON (`[measured]`)
 
 Commands (`nvidia-smi` verified `367 MiB / 8,192 MiB, 0%` before start):
-- `./build/cascade_engine --bench models/cascade3_iq4nl_qcore_mambaq8.c3k /tmp/opencode/phase3_bench_prompts/prompt_{128k,256k}.bin --ctx {131072,262144} --gen {256,128} --chunk 512 --max-bg-promos 1 [--kv-int8] --out bench/tinker/sliceF_bench_{128k,256k}_{off,on}.json`
+- `./build/cascade_engine --bench models/cascade3_iq4nl_qcore_mambaq8.c3k $SLUICE_BENCH_PROMPTS_DIR/prompt_{128k,256k}.bin --ctx {131072,262144} --gen {256,128} --chunk 512 --max-bg-promos 1 [--kv-int8] --out bench/tinker/sliceF_bench_{128k,256k}_{off,on}.json`
 
 | Tier (`--ctx`, `prompt`, `gen`) | Config | State VRAM | Cache Slots (MiB) | Prefill tok/s | Cache Hit% | PCIe MB/tok | Decode tok/s (`ms/tok`) | Delta vs OFF |
 |---|---|---:|---:|---:|---:|---:|---:|---:|

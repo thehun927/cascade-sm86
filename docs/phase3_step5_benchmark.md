@@ -60,49 +60,49 @@
 
 - **`4k_gpu_only`** (`wall=33.77s`, GPU before `346/8192 MiB` apps `[{'pid': 3326, 'process': '/usr/bin/kwin_wayland', 'vram_mib': 47}]` -> after `346/8192 MiB`):
   ```bash
-  ./build/cascade_engine --bench models/cascade3_iq4nl_qcore.c3k /tmp/opencode/phase3_bench_prompts/prompt_4k.bin --ctx 4096 --gen 256 --chunk 1024 --cpu-share 0.00 --out /tmp/opencode/phase3_step5_raw/4k_gpu_only.json
+  ./build/cascade_engine --bench models/cascade3_iq4nl_qcore.c3k $SLUICE_BENCH_PROMPTS_DIR/prompt_4k.bin --ctx 4096 --gen 256 --chunk 1024 --cpu-share 0.00 --out $SLUICE_WORK_DIR/phase3_step5_raw/4k_gpu_only.json
   ```
 - **`4k_cpu75`** (`wall=31.97s`, GPU before `346/8192 MiB` apps `[{'pid': 3326, 'process': '/usr/bin/kwin_wayland', 'vram_mib': 47}]` -> after `346/8192 MiB`):
   ```bash
-  ./build/cascade_engine --bench models/cascade3_iq4nl_qcore.c3k /tmp/opencode/phase3_bench_prompts/prompt_4k.bin --ctx 4096 --gen 256 --chunk 1024 --cpu-share 0.75 --out /tmp/opencode/phase3_step5_raw/4k_cpu75.json
+  ./build/cascade_engine --bench models/cascade3_iq4nl_qcore.c3k $SLUICE_BENCH_PROMPTS_DIR/prompt_4k.bin --ctx 4096 --gen 256 --chunk 1024 --cpu-share 0.75 --out $SLUICE_WORK_DIR/phase3_step5_raw/4k_cpu75.json
   ```
 - **`4k_cpu85`** (`wall=31.6s`, GPU before `346/8192 MiB` apps `[{'pid': 3326, 'process': '/usr/bin/kwin_wayland', 'vram_mib': 47}]` -> after `346/8192 MiB`):
   ```bash
-  ./build/cascade_engine --bench models/cascade3_iq4nl_qcore.c3k /tmp/opencode/phase3_bench_prompts/prompt_4k.bin --ctx 4096 --gen 256 --chunk 1024 --cpu-share 0.85 --out /tmp/opencode/phase3_step5_raw/4k_cpu85.json
+  ./build/cascade_engine --bench models/cascade3_iq4nl_qcore.c3k $SLUICE_BENCH_PROMPTS_DIR/prompt_4k.bin --ctx 4096 --gen 256 --chunk 1024 --cpu-share 0.85 --out $SLUICE_WORK_DIR/phase3_step5_raw/4k_cpu85.json
   ```
 - **`4k_cpu85_profile`** (`wall=31.94s`, GPU before `346/8192 MiB` apps `[{'pid': 3326, 'process': '/usr/bin/kwin_wayland', 'vram_mib': 47}]` -> after `346/8192 MiB`):
   ```bash
-  ./build/cascade_engine --bench models/cascade3_iq4nl_qcore.c3k /tmp/opencode/phase3_bench_prompts/prompt_4k.bin --ctx 4096 --gen 256 --chunk 1024 --cpu-share 0.85 --profile --out /tmp/opencode/phase3_step5_raw/4k_cpu85_profile.json
+  ./build/cascade_engine --bench models/cascade3_iq4nl_qcore.c3k $SLUICE_BENCH_PROMPTS_DIR/prompt_4k.bin --ctx 4096 --gen 256 --chunk 1024 --cpu-share 0.85 --profile --out $SLUICE_WORK_DIR/phase3_step5_raw/4k_cpu85_profile.json
   ```
 - **`32k_gpu_only`** (`wall=89.44s`, GPU before `346/8192 MiB` apps `[{'pid': 3326, 'process': '/usr/bin/kwin_wayland', 'vram_mib': 47}]` -> after `346/8192 MiB`):
   ```bash
-  ./build/cascade_engine --bench models/cascade3_iq4nl_qcore.c3k /tmp/opencode/phase3_bench_prompts/prompt_32k.bin --ctx 32768 --gen 256 --chunk 1024 --cpu-share 0.00 --out /tmp/opencode/phase3_step5_raw/32k_gpu_only.json
+  ./build/cascade_engine --bench models/cascade3_iq4nl_qcore.c3k $SLUICE_BENCH_PROMPTS_DIR/prompt_32k.bin --ctx 32768 --gen 256 --chunk 1024 --cpu-share 0.00 --out $SLUICE_WORK_DIR/phase3_step5_raw/32k_gpu_only.json
   ```
 - **`32k_cpu75`** (`wall=87.29s`, GPU before `346/8192 MiB` apps `[{'pid': 3326, 'process': '/usr/bin/kwin_wayland', 'vram_mib': 47}]` -> after `346/8192 MiB`):
   ```bash
-  ./build/cascade_engine --bench models/cascade3_iq4nl_qcore.c3k /tmp/opencode/phase3_bench_prompts/prompt_32k.bin --ctx 32768 --gen 256 --chunk 1024 --cpu-share 0.75 --out /tmp/opencode/phase3_step5_raw/32k_cpu75.json
+  ./build/cascade_engine --bench models/cascade3_iq4nl_qcore.c3k $SLUICE_BENCH_PROMPTS_DIR/prompt_32k.bin --ctx 32768 --gen 256 --chunk 1024 --cpu-share 0.75 --out $SLUICE_WORK_DIR/phase3_step5_raw/32k_cpu75.json
   ```
 - **`32k_cpu85`** (`wall=87.65s`, GPU before `346/8192 MiB` apps `[{'pid': 3326, 'process': '/usr/bin/kwin_wayland', 'vram_mib': 47}]` -> after `347/8192 MiB`):
   ```bash
-  ./build/cascade_engine --bench models/cascade3_iq4nl_qcore.c3k /tmp/opencode/phase3_bench_prompts/prompt_32k.bin --ctx 32768 --gen 256 --chunk 1024 --cpu-share 0.85 --out /tmp/opencode/phase3_step5_raw/32k_cpu85.json
+  ./build/cascade_engine --bench models/cascade3_iq4nl_qcore.c3k $SLUICE_BENCH_PROMPTS_DIR/prompt_32k.bin --ctx 32768 --gen 256 --chunk 1024 --cpu-share 0.85 --out $SLUICE_WORK_DIR/phase3_step5_raw/32k_cpu85.json
   ```
 - **`32k_cpu85_profile`** (`wall=87.53s`, GPU before `347/8192 MiB` apps `[{'pid': 3326, 'process': '/usr/bin/kwin_wayland', 'vram_mib': 48}]` -> after `347/8192 MiB`):
   ```bash
-  ./build/cascade_engine --bench models/cascade3_iq4nl_qcore.c3k /tmp/opencode/phase3_bench_prompts/prompt_32k.bin --ctx 32768 --gen 256 --chunk 1024 --cpu-share 0.85 --profile --out /tmp/opencode/phase3_step5_raw/32k_cpu85_profile.json
+  ./build/cascade_engine --bench models/cascade3_iq4nl_qcore.c3k $SLUICE_BENCH_PROMPTS_DIR/prompt_32k.bin --ctx 32768 --gen 256 --chunk 1024 --cpu-share 0.85 --profile --out $SLUICE_WORK_DIR/phase3_step5_raw/32k_cpu85_profile.json
   ```
 - **`128k_gpu_only`** (`wall=501.82s`, GPU before `347/8192 MiB` apps `[{'pid': 3326, 'process': '/usr/bin/kwin_wayland', 'vram_mib': 48}]` -> after `343/8192 MiB`):
   ```bash
-  ./build/cascade_engine --bench models/cascade3_iq4nl_qcore.c3k /tmp/opencode/phase3_bench_prompts/prompt_128k.bin --ctx 131072 --gen 256 --chunk 1024 --cpu-share 0.00 --out /tmp/opencode/phase3_step5_raw/128k_gpu_only.json
+  ./build/cascade_engine --bench models/cascade3_iq4nl_qcore.c3k $SLUICE_BENCH_PROMPTS_DIR/prompt_128k.bin --ctx 131072 --gen 256 --chunk 1024 --cpu-share 0.00 --out $SLUICE_WORK_DIR/phase3_step5_raw/128k_gpu_only.json
   ```
 - **`128k_cpu75`** (`wall=499.13s`, GPU before `343/8192 MiB` apps `[{'pid': 3326, 'process': '/usr/bin/kwin_wayland', 'vram_mib': 46}]` -> after `343/8192 MiB`):
   ```bash
-  ./build/cascade_engine --bench models/cascade3_iq4nl_qcore.c3k /tmp/opencode/phase3_bench_prompts/prompt_128k.bin --ctx 131072 --gen 256 --chunk 1024 --cpu-share 0.75 --out /tmp/opencode/phase3_step5_raw/128k_cpu75.json
+  ./build/cascade_engine --bench models/cascade3_iq4nl_qcore.c3k $SLUICE_BENCH_PROMPTS_DIR/prompt_128k.bin --ctx 131072 --gen 256 --chunk 1024 --cpu-share 0.75 --out $SLUICE_WORK_DIR/phase3_step5_raw/128k_cpu75.json
   ```
 - **`128k_cpu85`** (`wall=499.97s`, GPU before `343/8192 MiB` apps `[{'pid': 3326, 'process': '/usr/bin/kwin_wayland', 'vram_mib': 46}]` -> after `343/8192 MiB`):
   ```bash
-  ./build/cascade_engine --bench models/cascade3_iq4nl_qcore.c3k /tmp/opencode/phase3_bench_prompts/prompt_128k.bin --ctx 131072 --gen 256 --chunk 1024 --cpu-share 0.85 --out /tmp/opencode/phase3_step5_raw/128k_cpu85.json
+  ./build/cascade_engine --bench models/cascade3_iq4nl_qcore.c3k $SLUICE_BENCH_PROMPTS_DIR/prompt_128k.bin --ctx 131072 --gen 256 --chunk 1024 --cpu-share 0.85 --out $SLUICE_WORK_DIR/phase3_step5_raw/128k_cpu85.json
   ```
 - **`128k_cpu85_profile`** (`wall=500.12s`, GPU before `343/8192 MiB` apps `[{'pid': 3326, 'process': '/usr/bin/kwin_wayland', 'vram_mib': 46}]` -> after `343/8192 MiB`):
   ```bash
-  ./build/cascade_engine --bench models/cascade3_iq4nl_qcore.c3k /tmp/opencode/phase3_bench_prompts/prompt_128k.bin --ctx 131072 --gen 256 --chunk 1024 --cpu-share 0.85 --profile --out /tmp/opencode/phase3_step5_raw/128k_cpu85_profile.json
+  ./build/cascade_engine --bench models/cascade3_iq4nl_qcore.c3k $SLUICE_BENCH_PROMPTS_DIR/prompt_128k.bin --ctx 131072 --gen 256 --chunk 1024 --cpu-share 0.85 --profile --out $SLUICE_WORK_DIR/phase3_step5_raw/128k_cpu85_profile.json
   ```

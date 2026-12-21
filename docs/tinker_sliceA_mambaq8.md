@@ -60,7 +60,7 @@
 ## 3. Formal Multi-Tier Throughput & Counter Matrix (`4k / 32k / 128k / 256k`, `[measured]`)
 
 **Artifact:** [bench/tinker/sliceA_bench.json](../bench/tinker/sliceA_bench.json)
-**Command shape:** `LD_LIBRARY_PATH=/opt/cuda/lib64 build_tinker/cascade_engine --bench models/cascade3_iq4nl_qcore_mambaq8.c3k /tmp/opencode/phase3_bench_prompts/prompt_<tier>.bin --ctx <ctx> --gen 256 --chunk <1024|512> [--cpu-share 0.0|--profile] --out ...`
+**Command shape:** `LD_LIBRARY_PATH=/opt/cuda/lib64 build_tinker/cascade_engine --bench models/cascade3_iq4nl_qcore_mambaq8.c3k $SLUICE_BENCH_PROMPTS_DIR/prompt_<tier>.bin --ctx <ctx> --gen 256 --chunk <1024|512> [--cpu-share 0.0|--profile] --out ...`
 **Window:** `369–377 MiB` desktop (`kwin_wayland` 101–109 MiB only), `0%` idle GPU util, CPU idle, `f16` KV untouched, `bg=0` default.
 
 | Context Tier (prompt tok) | Phase 1 `llama.cpp` (`f16` KV) | Gate 3 Shipped (`BF16` Mamba, `433 MiB`) | Gate 3 `344 MiB` Win | **Slice A (`Mamba Q8+dt`, 3-rep med `[min..max]`)** | Slice A vs Gate 3 (`433 MiB`) | Slice A vs Phase 1 Stock (Tuned) | Slots (`Δ` vs G3) | Hit% | PCIe MB/tok | Peak VRAM (tot/proc) | Peak RSS |
@@ -108,7 +108,7 @@
 ## 5. Long-Horizon FP32 SSM Drift (`128k` & `256k`) & KV Integrity (`10/10` Passkeys) (§4.5, `[measured]`)
 
 ### 5.1 Mamba-2 FP32 SSM Drift ([bench/tinker/sliceA_ssm_drift.json](../bench/tinker/sliceA_ssm_drift.json))
-**Command:** `build_tinker/cascade_engine --test-ssm-drift models/cascade3_iq4nl_qcore_mambaq8.c3k /tmp/opencode/phase3_bench_prompts/prompt_128k.bin /tmp/opencode/phase3_bench_prompts/prompt_256k.bin --out bench/tinker/sliceA_ssm_drift.json` (`wall = 2,349.0 s`)
+**Command:** `build_tinker/cascade_engine --test-ssm-drift models/cascade3_iq4nl_qcore_mambaq8.c3k $SLUICE_BENCH_PROMPTS_DIR/prompt_128k.bin $SLUICE_BENCH_PROMPTS_DIR/prompt_256k.bin --out bench/tinker/sliceA_ssm_drift.json` (`wall = 2,349.0 s`)
 
 - **M1 (`4,096` tok: `4×1024` prefill vs `3072 + 1024` graphed decode):**
   - Non-finite: **`0`**.
@@ -122,7 +122,7 @@
   - Steady-state 23L norm ratio `||S_{256k+1024}||_2 / ||S_{256k}||_2`: **`[0.8481, 1.1098]`** (vs Gate 3 BF16 `[0.8113, 1.0570]`, strictly inside `[0.50, 2.00]` PASS).
 
 ### 5.2 `f16` KV Integrity K1 & `10/10` K2 Passkey Retrieval ([bench/tinker/sliceA_kv_integrity.json](../bench/tinker/sliceA_kv_integrity.json))
-**Command:** `build_tinker/cascade_engine --test-kv-integrity models/cascade3_iq4nl_qcore_mambaq8.c3k /tmp/opencode/phase3_bench_prompts/prompt_128k.bin /tmp/opencode/phase3_bench_prompts/prompt_256k.bin /tmp/opencode/phase3_gate3/needle_spec.json --out bench/tinker/sliceA_kv_integrity.json` (`wall = 7,653.1 s`)
+**Command:** `build_tinker/cascade_engine --test-kv-integrity models/cascade3_iq4nl_qcore_mambaq8.c3k $SLUICE_BENCH_PROMPTS_DIR/prompt_128k.bin $SLUICE_BENCH_PROMPTS_DIR/prompt_256k.bin $SLUICE_WORK_DIR/phase3_gate3/needle_spec.json --out bench/tinker/sliceA_kv_integrity.json` (`wall = 7,653.1 s`)
 
 - **K1 (`128k` & `256k` canary `0x7BFF` + bit-exact readback after `512` graphed decode steps):**
   - `128k`: `valid_non_finite = 0`, `canary_corrupted = 0` (`6` slots), `boundary_mismatches = 0`, `recompute_mismatches = 0` (`0.00e+00`) → **PASS**.
@@ -147,7 +147,7 @@
 ## 6. Single-Process 30-Minute Continuous `128k` Soak (§4.4, `[measured]`) — PASS
 
 **Artifact:** [bench/tinker/sliceA_soak.json](../bench/tinker/sliceA_soak.json)
-**Command:** `build_tinker/cascade_engine --soak models/cascade3_iq4nl_qcore_mambaq8.c3k /tmp/opencode/phase3_gate3/soak_manifest.json --ctx 131072 --chunk 1024 --duration-sec 1800 --out bench/tinker/sliceA_soak.json`
+**Command:** `build_tinker/cascade_engine --soak models/cascade3_iq4nl_qcore_mambaq8.c3k $SLUICE_WORK_DIR/phase3_gate3/soak_manifest.json --ctx 131072 --chunk 1024 --duration-sec 1800 --out bench/tinker/sliceA_soak.json`
 **Window:** `375 MiB` desktop only (`kwin_wayland` 108 MiB + `Xwayland` 3 MiB), `0%` GPU util, `790` cache slots (`+154` vs Gate 3's `636`), `15` continuous episodes (`532,330` prefill tok, **`53,233`** decode tok, `368` telemetry samples at `5.0 s` cadence).
 
 | Soak Criterion (§4.4) | Hard Bar | Gate 3 Shipped (`BF16` Mamba) | **Slice A (`Mamba Q8+dt`)** | Verdict |

@@ -150,7 +150,7 @@ Anchored directly on our measured quantization deltas vs `tests/bf16_baseline/` 
 
 ### 2.2 Evidence: Per-Layer Router Sharpness & Direct BF16 Block Perturbation (`[measured]`, [bench/tinker/lever2_router_entropy.json](../bench/tinker/lever2_router_entropy.json))
 
-We reconstructed exact FP32 router logits and normalized sigmoid top-6 weights across all 23 MoE layers on the 7 real BF16 hidden states saved in `/tmp/opencode/phase2_all52/` (`raw_01_micro` `T=6` prefill + `T=1` decode1), verified bit-close against the saved GPU `router_logits.bin` (`max_abs_err = 1.24e-05` `[measured]`):
+We reconstructed exact FP32 router logits and normalized sigmoid top-6 weights across all 23 MoE layers on the 7 real BF16 hidden states saved in `$SLUICE_WORK_DIR/phase2_all52/` (`raw_01_micro` `T=6` prefill + `T=1` decode1), verified bit-close against the saved GPU `router_logits.bin` (`max_abs_err = 1.24e-05` `[measured]`):
 
 1. **Ranks 5 + 6 are NEVER negligible under Cascade-3's sigmoid router:** Across all 23 MoE layers, ranks 5 + 6 still carry **`16.45%` to `25.69%`** of the top-6 weight mass `[measured]`:
    - **Sharpest 8 layers (top-4 share / rank 5+6 share / top-1 share):** `L06` (`83.55% / 16.45% / w1=48.23%`), `L20` (`83.13% / 16.87% / 39.46%`), `L22` (`81.72% / 18.28% / 34.29%`), `L13` (`81.03% / 18.97% / 39.33%`), `L24` (`80.49% / 19.51% / 36.88%`), `L17` (`80.10% / 19.90% / 38.71%`), `L15` (`79.95% / 20.05% / 33.76%`), `L27` (`79.80% / 20.20% / 31.16%`).

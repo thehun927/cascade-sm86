@@ -16,6 +16,7 @@ import concurrent.futures
 import json
 import os
 import signal
+import socket
 import subprocess
 import sys
 import time
@@ -223,7 +224,88 @@ def main() -> int:
             and h_after["busy"] is False
             and "current" not in h_after
         )
-        ok = lp_ok and pen_ok and cap_ok
+
+        # 4. Live GPU disconnect cancellation test:
+        #    Start long non-streaming request, queue a 2nd request behind it, disconnect the queued client
+        #    while waiting, then kill the in-flight client mid-generation. Verify slot frees within a few
+        #    seconds, /health returns to idle, queued request NEVER generates, and a follow-up request works.
+        def open_raw_chat(body: dict[str, Any]) -> socket.socket:
+            raw = json.dumps(body).encode("utf-8")
+            hdr = (
+                f"POST /v1/chat/completions HTTP/1.1\r\n"
+                f"Host: 127.0.0.1:{args.port}\r\n"
+                f"Content-Type: application/json\r\n"
+                f"Content-Length: {len(raw)}\r\n"
+                f"Connection: close\r\n\r\n"
+            ).encode("utf-8")
+            s = socket.create_connection(("127.0.0.1", args.port), timeout=5.0)
+            s.sendall(hdr + raw)
+            return s
+
+        _, h_pre_dc = get_json(base, "/health", timeout=2.0)
+        served_pre_dc = int(h_pre_dc["requests_served"])
+
+        s_inflight = open_raw_chat(uncapped_body)
+        inflight_seen = None
+        for _ in range(60):
+            _, h_now = get_json(base, "/health", timeout=2.0)
+            if h_now.get("busy") and h_now.get("current", {}).get("completion_tokens_so_far", 0) >= 16:
+                inflight_seen = h_now["current"]
+                break
+            time.sleep(0.1)
+
+        s_queued = open_raw_chat(uncapped_body)
+        queued_seen = False
+        for _ in range(30):
+            _, h_now = get_json(base, "/health", timeout=2.0)
+            if h_now.get("queue_depth", 0) >= 1:
+                queued_seen = True
+                break
+            time.sleep(0.05)
+
+        # Disconnect queued client first, then kill in-flight client mid-generation
+        s_queued.close()
+        time.sleep(0.3)
+        t_dc0 = time.monotonic()
+        s_inflight.close()
+        freed_s = -1.0
+        h_post_dc: dict[str, Any] = {}
+        for _ in range(100):
+            _, h_post_dc = get_json(base, "/health", timeout=2.0)
+            if not h_post_dc.get("busy") and h_post_dc.get("queue_depth", 0) == 0 and "current" not in h_post_dc:
+                freed_s = time.monotonic() - t_dc0
+                break
+            time.sleep(0.1)
+
+        served_post_dc = int(h_post_dc.get("requests_served", -1))
+        # Verify clean follow-up request succeeds after abort
+        fu_code, fu_resp = post_json(
+            base,
+            "/v1/chat/completions",
+            {
+                "model": "cascade-3",
+                "messages": [{"role": "user", "content": "Reply with OK."}],
+                "max_tokens": 16,
+                "temperature": 0.0,
+                "chat_template_kwargs": {"enable_thinking": False},
+            },
+            timeout=30.0,
+        )
+        dc_ok = (
+            inflight_seen is not None
+            and queued_seen
+            and 0.0 <= freed_s <= 5.0
+            and served_post_dc == served_pre_dc + 1
+            and fu_code == 200
+        )
+        print(
+            f"[guardrails-smoke] Disconnect cancel: inflight={inflight_seen} queued={queued_seen} "
+            f"freed_in={freed_s:.2f}s served={served_pre_dc}->{served_post_dc} followup={fu_code} | "
+            f"{'PASS' if dc_ok else 'FAIL'}",
+            flush=True,
+        )
+
+        ok = lp_ok and pen_ok and cap_ok and dc_ok
 
         out = {
             "evaluated_at": datetime.now(timezone.utc).isoformat(),
@@ -258,6 +340,17 @@ def main() -> int:
                 "health_busy_mid": samples[len(samples) // 2] if samples else None,
                 "health_busy_last": samples[-1] if samples else None,
                 "health_idle_after": h_after,
+            },
+            "disconnect_cancellation": {
+                "pass": dc_ok,
+                "inflight_current_before_kill": inflight_seen,
+                "queued_observed": queued_seen,
+                "slot_freed_s": round(freed_s, 3),
+                "requests_served_before": served_pre_dc,
+                "requests_served_after": served_post_dc,
+                "queued_never_generated": (served_post_dc == served_pre_dc + 1),
+                "followup_http_code": fu_code,
+                "followup_content": fu_resp["choices"][0]["message"]["content"],
             },
             "all_pass": ok,
         }

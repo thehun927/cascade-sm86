@@ -6,19 +6,25 @@
 #include "model_config.h"
 #include "safetensors_loader.h"
 
+#include <atomic>
 #include <chrono>
+#include <condition_variable>
 #include <csignal>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <deque>
 #include <fstream>
 #include <iostream>
+#include <mutex>
 #include <set>
 #include <sstream>
 #include <stdexcept>
 #include <string>
 #include <sys/prctl.h>
+#include <thread>
 #include <unistd.h>
+#include <unordered_set>
 #include <vector>
 
 namespace cascade {
@@ -329,8 +335,70 @@ int run_serve_worker(int argc, char** argv) {
                  free_mib, total_mib);
     std::fflush(proto_fp);
 
-    std::string line;
-    while (std::getline(std::cin, line)) {
+    // Background stdin reader so {"cmd":"cancel","id":"..."} interrupts an in-flight generation promptly (~1 token).
+    std::mutex q_mtx;
+    std::condition_variable q_cv;
+    std::deque<std::string> pending_lines;
+    std::unordered_set<std::string> cancelled_ids;
+    std::string active_req_id;
+    std::atomic<bool> cancel_active{false};
+    bool stdin_eof = false;
+
+    std::thread reader_thread([&]() {
+        std::string rline;
+        while (std::getline(std::cin, rline)) {
+            if (rline.empty()) continue;
+            if (rline.size() < 512) {
+                try {
+                    const auto msg = parse_json(rline);
+                    const std::string cmd = msg.has("cmd") ? msg.at("cmd").str_val : std::string("generate");
+                    if (cmd == "cancel") {
+                        const std::string cid = msg.has("id") ? msg.at("id").str_val : std::string("");
+                        std::lock_guard<std::mutex> lk(q_mtx);
+                        if (cid.empty() || active_req_id == cid) {
+                            cancel_active.store(true, std::memory_order_release);
+                        } else {
+                            if (cancelled_ids.size() > 1024) cancelled_ids.clear();
+                            cancelled_ids.insert(cid);
+                        }
+                        continue;
+                    }
+                    if (cmd == "shutdown") {
+                        {
+                            std::lock_guard<std::mutex> lk(q_mtx);
+                            cancel_active.store(true, std::memory_order_release);
+                            pending_lines.push_back(std::move(rline));
+                        }
+                        q_cv.notify_one();
+                        break;
+                    }
+                } catch (...) {
+                    // Let main thread report structured JSON parse error
+                }
+            }
+            {
+                std::lock_guard<std::mutex> lk(q_mtx);
+                pending_lines.push_back(std::move(rline));
+            }
+            q_cv.notify_one();
+        }
+        {
+            std::lock_guard<std::mutex> lk(q_mtx);
+            stdin_eof = true;
+            cancel_active.store(true, std::memory_order_release);
+        }
+        q_cv.notify_one();
+    });
+
+    while (true) {
+        std::string line;
+        {
+            std::unique_lock<std::mutex> lk(q_mtx);
+            q_cv.wait(lk, [&]() { return !pending_lines.empty() || stdin_eof; });
+            if (pending_lines.empty()) break;
+            line = std::move(pending_lines.front());
+            pending_lines.pop_front();
+        }
         if (line.empty()) continue;
         std::string req_id;
         try {
@@ -377,11 +445,38 @@ int run_serve_worker(int argc, char** argv) {
                 gparams.clear_expert_cache = req.at("clear_expert_cache").bool_val;
             }
             const bool stream = req.has("stream") && req.at("stream").bool_val;
-
             const std::string esc_id = json_escape(req_id);
+
+            bool already_cancelled = false;
+            {
+                std::lock_guard<std::mutex> lk(q_mtx);
+                if (!req_id.empty() && cancelled_ids.erase(req_id) > 0) {
+                    already_cancelled = true;
+                } else {
+                    active_req_id = req_id;
+                    cancel_active.store(false, std::memory_order_release);
+                }
+            }
+            if (already_cancelled) {
+                std::fprintf(proto_fp,
+                             "{\"event\":\"done\",\"id\":\"%s\",\"generated_ids\":[],"
+                             "\"stop_reason\":\"cancelled\",\"eos_token_hit\":-1,"
+                             "\"cancelled\":true,\"repeat_breaker\":false,\"repeat_period\":0,\"repeat_window\":0,\"repeat_count\":0,"
+                             "\"prompt_tokens\":%zu,\"completion_tokens\":0,"
+                             "\"prefill_s\":0.0,\"seed_s\":0.0,\"decode_s\":0.0,"
+                             "\"prefill_tps\":0.0,\"decode_tps\":0.0}\n",
+                             esc_id.c_str(), input_ids.size());
+                std::fflush(proto_fp);
+                std::fprintf(stderr, "[serve-worker] dropped_disconnected: id=%s prompt=%zu\n",
+                             req_id.c_str(), input_ids.size());
+                std::fflush(stderr);
+                continue;
+            }
+
             std::function<bool(int32_t, int)> on_tok = nullptr;
             if (stream) {
                 on_tok = [&](int32_t tok, int step) -> bool {
+                    if (cancel_active.load(std::memory_order_acquire)) return false;
                     if (std::fprintf(proto_fp, "{\"event\":\"tok\",\"id\":\"%s\",\"tok\":%d,\"step\":%d}\n",
                                      esc_id.c_str(), tok, step) < 0) {
                         return false;
@@ -390,6 +485,7 @@ int run_serve_worker(int argc, char** argv) {
                 };
             } else {
                 on_tok = [&](int32_t /*tok*/, int step) -> bool {
+                    if (cancel_active.load(std::memory_order_acquire)) return false;
                     const int done_n = step + 1;
                     if (step == 0 || (done_n & 15) == 0) {
                         std::fprintf(proto_fp, "{\"event\":\"progress\",\"id\":\"%s\",\"completion_tokens\":%d}\n",
@@ -401,16 +497,26 @@ int run_serve_worker(int argc, char** argv) {
             }
 
             const auto res = engine.generate(input_ids, gparams, on_tok);
+            const bool was_cancelled = cancel_active.load(std::memory_order_acquire);
+            {
+                std::lock_guard<std::mutex> lk(q_mtx);
+                active_req_id.clear();
+                cancel_active.store(false, std::memory_order_release);
+            }
+            const std::string stop_reason_out =
+                (was_cancelled && res.stop_reason == "stop") ? std::string("cancelled") : res.stop_reason;
             const std::string ids_str = format_i32_array(res.generated_ids);
             std::fprintf(proto_fp,
                          "{\"event\":\"done\",\"id\":\"%s\",\"generated_ids\":%s,"
                          "\"stop_reason\":\"%s\",\"eos_token_hit\":%d,"
+                         "\"cancelled\":%s,"
                          "\"repeat_breaker\":%s,\"repeat_period\":%d,\"repeat_window\":%d,\"repeat_count\":%d,"
                          "\"prompt_tokens\":%d,\"completion_tokens\":%d,"
                          "\"prefill_s\":%.6f,\"seed_s\":%.6f,\"decode_s\":%.6f,"
                          "\"prefill_tps\":%.3f,\"decode_tps\":%.3f}\n",
                          esc_id.c_str(), ids_str.c_str(),
-                         json_escape(res.stop_reason).c_str(), res.eos_token_hit,
+                         json_escape(stop_reason_out).c_str(), res.eos_token_hit,
+                         (stop_reason_out == "cancelled") ? "true" : "false",
                          res.repeat_breaker_fired ? "true" : "false",
                          res.repeat_period, res.repeat_window, res.repeat_count,
                          res.prompt_tokens, res.completion_tokens,
@@ -418,7 +524,12 @@ int run_serve_worker(int argc, char** argv) {
                          res.prefill_tps, res.decode_tps);
             std::fflush(proto_fp);
 
-            if (res.repeat_breaker_fired) {
+            if (stop_reason_out == "cancelled") {
+                std::fprintf(stderr,
+                             "[serve-worker] cancelled_disconnected: id=%s prompt=%d gen=%d/%d pf=%.2fs dec=%.2fs\n",
+                             req_id.c_str(), res.prompt_tokens, res.completion_tokens, gparams.max_tokens,
+                             res.prefill_s, res.decode_s);
+            } else if (res.repeat_breaker_fired) {
                 std::fprintf(stderr,
                              "[serve-worker] repeat_breaker fired: id=%s period=%d window=%d repeats=%d completion_tokens=%d\n",
                              req_id.c_str(), res.repeat_period, res.repeat_window, res.repeat_count,
@@ -427,11 +538,16 @@ int run_serve_worker(int argc, char** argv) {
             std::fprintf(stderr,
                          "[serve-worker] id=%s prompt=%d gen=%d/%d (%s) temp=%.2f fp=%.2f pp=%.2f pf=%.2fs (%.1f t/s) dec=%.2fs (%.2f t/s)\n",
                          req_id.c_str(), res.prompt_tokens, res.completion_tokens, gparams.max_tokens,
-                         res.stop_reason.c_str(),
+                         stop_reason_out.c_str(),
                          gparams.temperature, gparams.frequency_penalty, gparams.presence_penalty,
                          res.prefill_s, res.prefill_tps, res.decode_s, res.decode_tps);
             std::fflush(stderr);
         } catch (const std::exception& e) {
+            {
+                std::lock_guard<std::mutex> lk(q_mtx);
+                active_req_id.clear();
+                cancel_active.store(false, std::memory_order_release);
+            }
             std::fprintf(proto_fp, "{\"event\":\"error\",\"id\":\"%s\",\"message\":\"%s\"}\n",
                          json_escape(req_id).c_str(), json_escape(e.what()).c_str());
             std::fflush(proto_fp);
@@ -440,6 +556,7 @@ int run_serve_worker(int argc, char** argv) {
         }
     }
 
+    if (reader_thread.joinable()) reader_thread.join();
     std::fclose(proto_fp);
     return 0;
 }

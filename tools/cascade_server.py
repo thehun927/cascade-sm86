@@ -18,7 +18,9 @@ import json
 import os
 import queue
 import re
+import select
 import signal
+import socket
 import subprocess
 import sys
 import threading
@@ -228,13 +230,49 @@ def parse_stop_param(stop_val: Any) -> list[str]:
     return []
 
 
+def is_socket_disconnected(sock: socket.socket | None) -> bool:
+    """Non-blocking Linux check for whether the peer closed/reset this TCP socket."""
+    if sock is None:
+        return False
+    try:
+        fd = sock.fileno()
+        if fd < 0:
+            return True
+        poller = select.poll()
+        rdhup = getattr(select, "POLLRDHUP", 0)
+        poller.register(fd, select.POLLIN | select.POLLERR | select.POLLHUP | rdhup)
+        events = poller.poll(0)
+        if not events:
+            return False
+        ev = events[0][1]
+        if ev & (select.POLLERR | select.POLLHUP | rdhup):
+            return True
+        if ev & select.POLLIN:
+            try:
+                peeked = sock.recv(1, socket.MSG_PEEK | socket.MSG_DONTWAIT)
+                return len(peeked) == 0
+            except BlockingIOError:
+                return False
+            except OSError:
+                return True
+        return False
+    except OSError:
+        return True
+
+
 @dataclass
 class WorkItem:
     req_id: str
     payload: dict[str, Any]
     stream: bool
+    endpoint: str = ""
+    conn: socket.socket | None = None
+    enqueued_at: float = field(default_factory=time.monotonic)
     tok_queue: queue.Queue[int | None] = field(default_factory=queue.Queue)
     done_event: threading.Event = field(default_factory=threading.Event)
+    cancel_event: threading.Event = field(default_factory=threading.Event)
+    dequeued: bool = False
+    cancelled_while_queued: bool = False
     result: dict[str, Any] | None = None
     error: str | None = None
 
@@ -245,6 +283,7 @@ class EngineWorkerManager:
     def __init__(self, args: argparse.Namespace) -> None:
         self.args = args
         self._lock = threading.Lock()
+        self._stdin_lock = threading.Lock()
         self._queue: queue.Queue[WorkItem | None] = queue.Queue()
         self._proc: subprocess.Popen[str] | None = None
         self._dispatch_thread: threading.Thread | None = None
@@ -256,6 +295,7 @@ class EngineWorkerManager:
         self.ready_info: dict[str, Any] = {}
         self.startup_error: str | None = None
         self._current: dict[str, Any] | None = None
+        self._active_req_id: str | None = None
 
     def start(self) -> None:
         env = os.environ.copy()
@@ -324,8 +364,15 @@ class EngineWorkerManager:
                 "current": cur,
             }
 
-    def submit(self, req_id: str, payload: dict[str, Any], stream: bool) -> WorkItem:
-        item = WorkItem(req_id=req_id, payload=payload, stream=stream)
+    def submit(
+        self,
+        req_id: str,
+        payload: dict[str, Any],
+        stream: bool,
+        conn: socket.socket | None = None,
+        endpoint: str = "",
+    ) -> WorkItem:
+        item = WorkItem(req_id=req_id, payload=payload, stream=stream, endpoint=endpoint, conn=conn)
         with self._lock:
             if self._shutdown or self._proc is None or self._proc.poll() is not None:
                 raise RuntimeError("Engine worker is not running")
@@ -333,25 +380,68 @@ class EngineWorkerManager:
         self._queue.put(item)
         return item
 
+    def _write_worker_cmd(self, obj: dict[str, Any]) -> None:
+        if self._proc is None or self._proc.stdin is None or self._proc.poll() is not None:
+            return
+        line = json.dumps(obj, separators=(",", ":")) + "\n"
+        with self._stdin_lock:
+            if self._proc is not None and self._proc.stdin is not None and self._proc.poll() is None:
+                self._proc.stdin.write(line)
+                self._proc.stdin.flush()
+
+    def request_cancel(self, item: WorkItem) -> None:
+        """Mark request cancelled; drop immediately if queued or send cancel command if in-flight."""
+        item.cancel_event.set()
+        send_worker_cancel = False
+        with self._lock:
+            if not item.dequeued and not item.cancelled_while_queued:
+                item.cancelled_while_queued = True
+                self.queued_count = max(0, self.queued_count - 1)
+            elif self._active_req_id == item.req_id:
+                send_worker_cancel = True
+        if send_worker_cancel:
+            try:
+                self._write_worker_cmd({"cmd": "cancel", "id": item.req_id})
+            except OSError:
+                pass
+
     def _dispatch_loop(self) -> None:
         assert self._proc is not None and self._proc.stdin is not None and self._proc.stdout is not None
         while True:
             item = self._queue.get()
             if item is None:
                 return
+            dropped = False
             with self._lock:
-                self.queued_count = max(0, self.queued_count - 1)
-                self.busy = True
-                self._current = {
-                    "prompt_tokens": len(item.payload.get("input_ids", [])),
-                    "completion_tokens_so_far": 0,
-                    "started_monotonic": time.monotonic(),
-                    "max_tokens": int(item.payload.get("max_tokens", 0)),
-                }
+                item.dequeued = True
+                if not item.cancelled_while_queued:
+                    self.queued_count = max(0, self.queued_count - 1)
+                if item.cancel_event.is_set() or is_socket_disconnected(item.conn):
+                    item.cancel_event.set()
+                    dropped = True
+                else:
+                    self.busy = True
+                    self._active_req_id = item.req_id
+                    self._current = {
+                        "prompt_tokens": len(item.payload.get("input_ids", [])),
+                        "completion_tokens_so_far": 0,
+                        "started_monotonic": time.monotonic(),
+                        "max_tokens": int(item.payload.get("max_tokens", 0)),
+                    }
+            if dropped:
+                queued_s = time.monotonic() - item.enqueued_at
+                print(
+                    f"[sluice-req] dropped_disconnected: id={item.req_id} endpoint={item.endpoint} "
+                    f"prompt_tokens={len(item.payload.get('input_ids', []))} queued_s={queued_s:.2f}",
+                    file=sys.stderr,
+                    flush=True,
+                )
+                item.error = "Client disconnected while queued"
+                item.tok_queue.put(None)
+                item.done_event.set()
+                continue
             try:
-                line = json.dumps(item.payload, separators=(",", ":")) + "\n"
-                self._proc.stdin.write(line)
-                self._proc.stdin.flush()
+                self._write_worker_cmd(item.payload)
 
                 while True:
                     resp_line = self._proc.stdout.readline()
@@ -375,6 +465,13 @@ class EngineWorkerManager:
                                 self._current["completion_tokens_so_far"] = done_n
                     elif ev == "done":
                         item.result = msg
+                        if msg.get("cancelled") or msg.get("stop_reason") == "cancelled":
+                            print(
+                                f"[sluice-req] cancelled_disconnected: id={item.req_id} endpoint={item.endpoint} "
+                                f"completion_tokens={msg.get('completion_tokens', 0)}",
+                                file=sys.stderr,
+                                flush=True,
+                            )
                         break
                     elif ev == "error":
                         item.error = str(msg.get("message", "Unknown engine error"))
@@ -386,6 +483,7 @@ class EngineWorkerManager:
                 item.done_event.set()
                 with self._lock:
                     self.busy = False
+                    self._active_req_id = None
                     self._current = None
                     self.requests_served += 1
 
@@ -396,9 +494,8 @@ class EngineWorkerManager:
         self._queue.put(None)
         if self._proc is not None and self._proc.poll() is None:
             try:
+                self._write_worker_cmd({"cmd": "shutdown"})
                 if self._proc.stdin:
-                    self._proc.stdin.write('{"cmd":"shutdown"}\n')
-                    self._proc.stdin.flush()
                     self._proc.stdin.close()
                 self._proc.wait(timeout=5.0)
             except Exception:
@@ -490,13 +587,16 @@ class CascadeRequestHandler(BaseHTTPRequestHandler):
 
     def _send_json(self, status_code: int, payload: Any) -> None:
         raw = json.dumps(payload, ensure_ascii=False).encode("utf-8")
-        self.send_response(status_code)
-        self.send_header("Content-Type", "application/json; charset=utf-8")
-        self.send_header("Content-Length", str(len(raw)))
-        self.send_header("Access-Control-Allow-Origin", "*")
-        self.send_header("Connection", "close")
-        self.end_headers()
-        self.wfile.write(raw)
+        try:
+            self.send_response(status_code)
+            self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.send_header("Content-Length", str(len(raw)))
+            self.send_header("Access-Control-Allow-Origin", "*")
+            self.send_header("Connection", "close")
+            self.end_headers()
+            self.wfile.write(raw)
+        except (BrokenPipeError, ConnectionResetError, OSError):
+            pass
 
     def _send_error_json(self, status_code: int, message: str, err_type: str = "invalid_request_error") -> None:
         self._send_json(
@@ -736,7 +836,9 @@ class CascadeRequestHandler(BaseHTTPRequestHandler):
         }
 
         try:
-            item = ctx.worker.submit(req_id, worker_req, stream=stream)
+            item = ctx.worker.submit(
+                req_id, worker_req, stream=stream, conn=self.connection, endpoint="/v1/chat/completions"
+            )
         except Exception as exc:
             self._send_error_json(503, str(exc), "server_error")
             return
@@ -747,7 +849,12 @@ class CascadeRequestHandler(BaseHTTPRequestHandler):
             )
             return
 
-        item.done_event.wait()
+        while not item.done_event.wait(timeout=0.15):
+            if is_socket_disconnected(self.connection):
+                ctx.worker.request_cancel(item)
+                return
+        if item.cancel_event.is_set():
+            return
         if item.error or item.result is None:
             self._send_error_json(500, item.error or "Generation failed", "server_error")
             return
@@ -876,6 +983,7 @@ class CascadeRequestHandler(BaseHTTPRequestHandler):
             return c
 
         if not self._write_sse(make_chunk({"role": "assistant", "content": ""})):
+            ctx.worker.request_cancel(item)
             return
 
         so_far: list[int] = []
@@ -887,7 +995,13 @@ class CascadeRequestHandler(BaseHTTPRequestHandler):
         max_stop_len = max((len(s) for s in stop_seqs), default=0)
 
         while True:
-            tok = item.tok_queue.get()
+            try:
+                tok = item.tok_queue.get(timeout=0.15)
+            except queue.Empty:
+                if is_socket_disconnected(self.connection):
+                    ctx.worker.request_cancel(item)
+                    return
+                continue
             if tok is None:
                 break
             so_far.append(tok)
@@ -916,28 +1030,36 @@ class CascadeRequestHandler(BaseHTTPRequestHandler):
             if in_think:
                 if "</think>" in delta_text:
                     r_part, rest = delta_text.split("</think>", 1)
-                    if r_part:
-                        self._write_sse(make_chunk({"reasoning_content": r_part}))
+                    if r_part and not self._write_sse(make_chunk({"reasoning_content": r_part})):
+                        ctx.worker.request_cancel(item)
+                        return
                     in_think = False
                     delta_text = rest.lstrip("\n")
                     if not delta_text:
                         continue
                 else:
-                    self._write_sse(make_chunk({"reasoning_content": delta_text}))
+                    if not self._write_sse(make_chunk({"reasoning_content": delta_text})):
+                        ctx.worker.request_cancel(item)
+                        return
                     continue
 
             if not in_tool and "<tool_call>" in delta_text:
                 before, after = delta_text.split("<tool_call>", 1)
-                if before:
-                    self._write_sse(make_chunk({"content": before}))
+                if before and not self._write_sse(make_chunk({"content": before})):
+                    ctx.worker.request_cancel(item)
+                    return
                 in_tool = True
                 tool_buf = "<tool_call>" + after
             elif in_tool:
                 tool_buf += delta_text
             else:
-                self._write_sse(make_chunk({"content": delta_text}))
+                if not self._write_sse(make_chunk({"content": delta_text})):
+                    ctx.worker.request_cancel(item)
+                    return
 
         item.done_event.wait()
+        if item.cancel_event.is_set():
+            return
         # Flush any trailing buffered characters (from stop-string lookahead or incomplete UTF-8)
         if not stop_triggered and so_far:
             decoded = ctx.tokenizer.decode(so_far, skip_special_tokens=True)
@@ -1060,7 +1182,9 @@ class CascadeRequestHandler(BaseHTTPRequestHandler):
         }
 
         try:
-            item = ctx.worker.submit(req_id, worker_req, stream=stream)
+            item = ctx.worker.submit(
+                req_id, worker_req, stream=stream, conn=self.connection, endpoint="/v1/completions"
+            )
         except Exception as exc:
             self._send_error_json(503, str(exc), "server_error")
             return
@@ -1069,7 +1193,12 @@ class CascadeRequestHandler(BaseHTTPRequestHandler):
             self._stream_completion_response(item, req_id, created, stop_seqs)
             return
 
-        item.done_event.wait()
+        while not item.done_event.wait(timeout=0.15):
+            if is_socket_disconnected(self.connection):
+                ctx.worker.request_cancel(item)
+                return
+        if item.cancel_event.is_set():
+            return
         if item.error or item.result is None:
             self._send_error_json(500, item.error or "Generation failed", "server_error")
             return
@@ -1156,7 +1285,13 @@ class CascadeRequestHandler(BaseHTTPRequestHandler):
         max_stop_len = max((len(s) for s in stop_seqs), default=0)
 
         while True:
-            tok = item.tok_queue.get()
+            try:
+                tok = item.tok_queue.get(timeout=0.15)
+            except queue.Empty:
+                if is_socket_disconnected(self.connection):
+                    ctx.worker.request_cancel(item)
+                    return
+                continue
             if tok is None:
                 break
             so_far.append(tok)
@@ -1178,9 +1313,13 @@ class CascadeRequestHandler(BaseHTTPRequestHandler):
             delta = decoded[emitted_len:safe_end]
             if delta:
                 emitted_len = safe_end
-                self._write_sse(make_chunk(delta))
+                if not self._write_sse(make_chunk(delta)):
+                    ctx.worker.request_cancel(item)
+                    return
 
         item.done_event.wait()
+        if item.cancel_event.is_set():
+            return
         if not stop_triggered and so_far:
             decoded = ctx.tokenizer.decode(so_far, skip_special_tokens=True)
             decoded, hit = apply_stop_strings(decoded, stop_seqs)

@@ -33,9 +33,8 @@ SERVER_PY = ROOT / "tools/cascade_server.py"
 PY_BIN = ROOT / ".venv/bin/python3"
 
 MOCK_WORKER_CODE = r"""#!/usr/bin/env python3
-import json, sys, time
+import collections, json, sys, threading, time
 
-# Emit ready event matching cascade_engine --serve-worker
 sys.stdout.write(json.dumps({
     "event": "ready",
     "ctx": 262144,
@@ -49,31 +48,76 @@ sys.stdout.write(json.dumps({
 }) + "\n")
 sys.stdout.flush()
 
-for line in sys.stdin:
-    line = line.strip()
-    if not line:
-        continue
-    req = json.loads(line)
+mtx = threading.Lock()
+cv = threading.Condition(mtx)
+pending = collections.deque()
+active_id = ""
+cancel_active = False
+eof = False
+
+def reader():
+    global cancel_active, eof
+    for raw in sys.stdin:
+        s = raw.strip()
+        if not s:
+            continue
+        msg = json.loads(s)
+        cmd = msg.get("cmd", "generate")
+        if cmd == "cancel":
+            cid = msg.get("id", "")
+            with cv:
+                if not cid or active_id == cid:
+                    cancel_active = True
+            continue
+        if cmd == "shutdown":
+            with cv:
+                cancel_active = True
+                pending.append(msg)
+                cv.notify()
+            return
+        with cv:
+            pending.append(msg)
+            cv.notify()
+    with cv:
+        eof = True
+        cancel_active = True
+        cv.notify()
+
+threading.Thread(target=reader, daemon=True).start()
+
+while True:
+    with cv:
+        while not pending and not eof:
+            cv.wait()
+        if not pending:
+            break
+        req = pending.popleft()
     if req.get("cmd") == "shutdown":
         break
     req_id = req.get("id", "")
+    with cv:
+        active_id = req_id
+        cancel_active = False
     input_ids = req["input_ids"]
     max_tokens = int(req.get("max_tokens", 8192))
     stream = bool(req.get("stream", False))
 
-    # For small slow test (seed=777), sleep slightly so /health observes mid-flight progress
     slow = (req.get("has_seed") and int(req.get("seed", 0)) == 777)
-    # For synthetic repeat_breaker mock test (seed=888), emit repeat_breaker done event at 192 tokens
     mock_loop = (req.get("has_seed") and int(req.get("seed", 0)) == 888)
     fp = float(req.get("frequency_penalty", 0.0))
     pp = float(req.get("presence_penalty", 0.0))
-    tok_id = 1049  # "1"
+    tok_id = 1049
     if fp > 0.0 or pp > 0.0:
-        tok_id = 1050  # "2" to prove penalties reached worker cleanly
+        tok_id = 1050
     gen_ids = []
     t0 = time.monotonic()
     limit = 192 if mock_loop else max_tokens
+    cancelled = False
     for step in range(limit):
+        with cv:
+            if cancel_active:
+                cancelled = True
+                break
         gen_ids.append(tok_id)
         if slow:
             time.sleep(0.015)
@@ -85,17 +129,24 @@ for line in sys.stdin:
             if step == 0 or (done_n & 15) == 0:
                 sys.stdout.write(json.dumps({"event": "progress", "id": req_id, "completion_tokens": done_n}) + "\n")
                 sys.stdout.flush()
+    with cv:
+        active_id = ""
+        if cancel_active:
+            cancelled = True
+        cancel_active = False
     dec_s = max(1e-6, time.monotonic() - t0)
+    stop_reason = "cancelled" if cancelled else ("repeat_breaker" if mock_loop else "length")
     sys.stdout.write(json.dumps({
         "event": "done",
         "id": req_id,
         "generated_ids": gen_ids,
-        "stop_reason": "repeat_breaker" if mock_loop else "length",
+        "stop_reason": stop_reason,
         "eos_token_hit": -1,
-        "repeat_breaker": mock_loop,
-        "repeat_period": 64 if mock_loop else 0,
-        "repeat_window": 64 if mock_loop else 0,
-        "repeat_count": 3 if mock_loop else 0,
+        "cancelled": cancelled,
+        "repeat_breaker": mock_loop and not cancelled,
+        "repeat_period": 64 if (mock_loop and not cancelled) else 0,
+        "repeat_window": 64 if (mock_loop and not cancelled) else 0,
+        "repeat_count": 3 if (mock_loop and not cancelled) else 0,
         "prompt_tokens": len(input_ids),
         "completion_tokens": len(gen_ids),
         "prefill_s": 0.001,
@@ -340,10 +391,117 @@ def main() -> int:
                     assert he.code == 400
                 print("[unit] 7. frequency_penalty/presence_penalty forwarding & 400 validation: PASS")
 
-                # 8. Returned to idle (no current)
+                # 8. Disconnect cancellation: in-flight non-streaming + queued client disconnect
+                def open_raw_post(body: dict) -> socket.socket:
+                    raw = json.dumps(body).encode("utf-8")
+                    hdr = (
+                        f"POST /v1/chat/completions HTTP/1.1\r\n"
+                        f"Host: 127.0.0.1:{port}\r\n"
+                        f"Content-Type: application/json\r\n"
+                        f"Content-Length: {len(raw)}\r\n"
+                        f"Connection: close\r\n\r\n"
+                    ).encode("utf-8")
+                    s = socket.create_connection(("127.0.0.1", port), timeout=5.0)
+                    s.sendall(hdr + raw)
+                    return s
+
+                served_before = get_json(base, "/health")["requests_served"]
+                # Start a very long slow non-streaming request (2000 tokens * 15ms = 30s if not cancelled!)
+                s1 = open_raw_post({
+                    "model": "cascade-3",
+                    "messages": [{"role": "user", "content": "Long cancel test req 1"}],
+                    "max_tokens": 2000,
+                    "temperature": 0.0,
+                    "seed": 777,
+                    "chat_template_kwargs": {"enable_thinking": False},
+                })
+                # Wait for s1 to be in-flight
+                for _ in range(30):
+                    h_b = get_json(base, "/health")
+                    if h_b.get("busy"):
+                        break
+                    time.sleep(0.05)
+                assert get_json(base, "/health")["busy"] is True
+
+                # Queue s2 behind s1
+                s2 = open_raw_post({
+                    "model": "cascade-3",
+                    "messages": [{"role": "user", "content": "Queued cancel test req 2"}],
+                    "max_tokens": 2000,
+                    "temperature": 0.0,
+                    "seed": 777,
+                    "chat_template_kwargs": {"enable_thinking": False},
+                })
+                for _ in range(30):
+                    h_q = get_json(base, "/health")
+                    if h_q.get("queue_depth", 0) >= 1:
+                        break
+                    time.sleep(0.05)
+                assert get_json(base, "/health")["queue_depth"] == 1
+
+                # Disconnect queued s2 while waiting, then disconnect in-flight s1
+                s2.close()
+                for _ in range(20):
+                    if get_json(base, "/health")["queue_depth"] == 0:
+                        break
+                    time.sleep(0.05)
+                assert get_json(base, "/health")["queue_depth"] == 0
+
+                t_c0 = time.monotonic()
+                s1.close()
+                freed = False
+                for _ in range(40):
+                    h_after = get_json(base, "/health")
+                    if not h_after["busy"] and h_after["queue_depth"] == 0 and "current" not in h_after:
+                        freed = True
+                        break
+                    time.sleep(0.05)
+                cancel_s = time.monotonic() - t_c0
+                assert freed and cancel_s < 2.0, f"Slot did not free promptly: freed={freed} dt={cancel_s:.2f}s"
+                served_after = get_json(base, "/health")["requests_served"]
+                assert served_after == served_before + 1, (
+                    f"Queued disconnected request must NOT generate! before={served_before} after={served_after}"
+                )
+                print(f"[unit] 8. disconnect cancel (in-flight freed in {cancel_s:.2f}s, queued dropped): PASS")
+
+                # 9. Disconnect cancellation on streaming request + healthy follow-up request
+                s3 = open_raw_post({
+                    "model": "cascade-3",
+                    "messages": [{"role": "user", "content": "Streaming cancel test"}],
+                    "max_tokens": 2000,
+                    "temperature": 0.0,
+                    "seed": 777,
+                    "stream": True,
+                    "chat_template_kwargs": {"enable_thinking": False},
+                })
+                _ = s3.recv(512)  # receive initial SSE chunk(s)
+                t_sc0 = time.monotonic()
+                s3.close()
+                freed_s = False
+                for _ in range(40):
+                    if not get_json(base, "/health")["busy"]:
+                        freed_s = True
+                        break
+                    time.sleep(0.05)
+                assert freed_s and (time.monotonic() - t_sc0) < 2.0
+                r_ok = post_json(
+                    base,
+                    "/v1/chat/completions",
+                    {
+                        "model": "cascade-3",
+                        "messages": [{"role": "user", "content": "Post-cancel sanity"}],
+                        "max_tokens": 8,
+                        "temperature": 0.0,
+                        "chat_template_kwargs": {"enable_thinking": False},
+                    },
+                )
+                assert r_ok["usage"]["completion_tokens"] == 8
+                print("[unit] 9. streaming disconnect cancel + post-cancel healthy request: PASS")
+
+                # 10. Returned to idle (no current)
                 h_end = get_json(base, "/health")
                 assert h_end["busy"] is False and "current" not in h_end
-                print("[unit] 8. post-request idle /health clean: PASS")
+                print("[unit] 10. post-request idle /health clean: PASS")
             finally:
                 proc.send_signal(signal.SIGTERM)
                 proc.wait(timeout=5)
@@ -353,7 +511,9 @@ def main() -> int:
         assert "max_tokens=12000 (explicit)" in logs, f"Missing explicit cap log line:\n{logs}"
         assert "repeat_breaker fired:" in logs, f"Missing repeat_breaker log line:\n{logs}"
         assert "fp=0.40 pp=0.20" in logs, f"Missing penalty log fields:\n{logs}"
-        print("[unit] 9. applied cap, penalties & repeat_breaker logged in [sluice-req] lines: PASS")
+        assert "dropped_disconnected:" in logs, f"Missing dropped_disconnected log line:\n{logs}"
+        assert "cancelled_disconnected:" in logs, f"Missing cancelled_disconnected log line:\n{logs}"
+        print("[unit] 11. cap, penalties, repeat_breaker, dropped_disconnected & cancelled_disconnected logged: PASS")
         print("[unit] ALL GUARDRAIL UNIT TESTS PASS")
     return 0
 

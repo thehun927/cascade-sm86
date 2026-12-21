@@ -1,0 +1,268 @@
+{
+  "k1_canary_and_readback": [
+    {
+      "tier": "128k",
+      "max_seq_len": 131072,
+      "past_len_pf": 130554,
+      "decode_steps": 512,
+      "canary_slots": 6,
+      "valid_non_finite": 0,
+      "canary_corrupted": 0,
+      "boundary_mismatches": 0,
+      "recompute_mismatches": 0,
+      "checked_positions": [
+        0,
+        1023,
+        32767,
+        130553,
+        130554,
+        131065
+      ],
+      "pass": true
+    },
+    {
+      "tier": "256k",
+      "max_seq_len": 262144,
+      "past_len_pf": 261627,
+      "decode_steps": 512,
+      "canary_slots": 5,
+      "valid_non_finite": 0,
+      "canary_corrupted": 0,
+      "boundary_mismatches": 0,
+      "recompute_mismatches": 0,
+      "checked_positions": [
+        0,
+        1023,
+        32767,
+        131071,
+        261626,
+        261627,
+        262138
+      ],
+      "pass": true
+    }
+  ],
+  "k2_passkey_retrieval": [
+    {
+      "id": "k2_32k_10",
+      "tier": "32k",
+      "depth_pct": 10.09,
+      "prompt_tokens": 31970,
+      "needle_token_pos": 3225,
+      "passkey": "K7M9Q2",
+      "exact_token_seq_match": true,
+      "prefill_s": 8.53168,
+      "decode_s": 0.0698907,
+      "gen_ids": [
+        1075,
+        1055,
+        1077,
+        1057,
+        1081,
+        1050,
+        11
+      ]
+    },
+    {
+      "id": "k2_32k_50",
+      "tier": "32k",
+      "depth_pct": 49.31,
+      "prompt_tokens": 31947,
+      "needle_token_pos": 15753,
+      "passkey": "R4X8T5",
+      "exact_token_seq_match": true,
+      "prefill_s": 8.52824,
+      "decode_s": 0.0703001,
+      "gen_ids": [
+        1082,
+        1052,
+        1088,
+        1056,
+        1084,
+        1053,
+        11
+      ]
+    },
+    {
+      "id": "k2_32k_90",
+      "tier": "32k",
+      "depth_pct": 89.94,
+      "prompt_tokens": 31961,
+      "needle_token_pos": 28745,
+      "passkey": "V2N6W9",
+      "exact_token_seq_match": true,
+      "prefill_s": 8.52732,
+      "decode_s": 0.0698613,
+      "gen_ids": [
+        1086,
+        1050,
+        1078,
+        1054,
+        1087,
+        1057,
+        11
+      ]
+    },
+    {
+      "id": "k2_32k_99",
+      "tier": "32k",
+      "depth_pct": 98.65,
+      "prompt_tokens": 31962,
+      "needle_token_pos": 31529,
+      "passkey": "P8D3J7",
+      "exact_token_seq_match": true,
+      "prefill_s": 8.52748,
+      "decode_s": 0.0648673,
+      "gen_ids": [
+        1080,
+        1056,
+        1068,
+        1051,
+        1074,
+        1055,
+        11
+      ]
+    },
+    {
+      "id": "k2_128k_10",
+      "tier": "128k",
+      "depth_pct": 10.14,
+      "prompt_tokens": 127930,
+      "needle_token_pos": 12969,
+      "passkey": "H5B9C4",
+      "exact_token_seq_match": true,
+      "prefill_s": 51.4238,
+      "decode_s": 0.0813988,
+      "gen_ids": [
+        1072,
+        1053,
+        1066,
+        1057,
+        1067,
+        1052,
+        11
+      ]
+    },
+    {
+      "id": "k2_128k_50",
+      "tier": "128k",
+      "depth_pct": 49.29,
+      "prompt_tokens": 127980,
+      "needle_token_pos": 63081,
+      "passkey": "Z3L7F2",
+      "exact_token_seq_match": true,
+      "prefill_s": 51.4477,
+      "decode_s": 0.0797621,
+      "gen_ids": [
+        1090,
+        1051,
+        1076,
+        1055,
+        1070,
+        1050,
+        11
+      ]
+    },
+    {
+      "id": "k2_128k_90",
+      "tier": "128k",
+      "depth_pct": 89.91,
+      "prompt_tokens": 127961,
+      "needle_token_pos": 115049,
+      "passkey": "M6G4Y8",
+      "exact_token_seq_match": true,
+      "prefill_s": 51.4257,
+      "decode_s": 0.0797795,
+      "gen_ids": [
+        1077,
+        1054,
+        1071,
+        1052,
+        1089,
+        1056,
+        11
+      ]
+    },
+    {
+      "id": "k2_128k_99",
+      "tier": "128k",
+      "depth_pct": 98.6,
+      "prompt_tokens": 127973,
+      "needle_token_pos": 126185,
+      "passkey": "T9W2K5",
+      "exact_token_seq_match": true,
+      "prefill_s": 51.4309,
+      "decode_s": 0.078196,
+      "gen_ids": [
+        1084,
+        1057,
+        1087,
+        1050,
+        1075,
+        1053,
+        11
+      ]
+    },
+    {
+      "id": "k2_256k_25",
+      "tier": "256k",
+      "depth_pct": 24.64,
+      "prompt_tokens": 255968,
+      "needle_token_pos": 63064,
+      "passkey": "N4Q8R6",
+      "exact_token_seq_match": true,
+      "prefill_s": 156.889,
+      "decode_s": 0.0948221,
+      "gen_ids": [
+        1078,
+        1052,
+        1081,
+        1056,
+        1082,
+        1054,
+        11
+      ]
+    },
+    {
+      "id": "k2_256k_75",
+      "tier": "256k",
+      "depth_pct": 75.37,
+      "prompt_tokens": 255994,
+      "needle_token_pos": 192949,
+      "passkey": "D7J3X9",
+      "exact_token_seq_match": true,
+      "prefill_s": 156.984,
+      "decode_s": 0.0938711,
+      "gen_ids": [
+        1068,
+        1055,
+        1074,
+        1051,
+        1088,
+        1057,
+        11
+      ]
+    }
+  ],
+  "meta": {
+    "evaluated_at": "2026-12-21T05:21:53.393134+00:00",
+    "wall_s": 786.67,
+    "cmd": "/home/user/Projects/cascade-sm86/build_tinker/cascade_engine --test-kv-integrity /home/user/Projects/cascade-sm86/models/cascade3_iq4nl_qcore_mambaq8.c3k /tmp/opencode/phase3_bench_prompts/prompt_128k.bin /tmp/opencode/phase3_bench_prompts/prompt_256k.bin /tmp/opencode/phase3_gate3/needle_spec.json --out /home/user/Projects/cascade-sm86/bench/tinker/sliceC_kv_integrity.json",
+    "gpu_start": {
+      "gpu": "NVIDIA GeForce RTX 3070, 8192 MiB, 367 MiB, 7473 MiB, 100 %, 70.19, 219.95 W, 1890 MHz, 6801 MHz",
+      "compute_apps": [
+        "2720, /usr/bin/kwin_wayland, 101 MiB"
+      ]
+    },
+    "gpu_end": {
+      "gpu": "NVIDIA GeForce RTX 3070, 8192 MiB, 367 MiB, 7473 MiB, 92 %, 76.00, 198.93 W, 1890 MHz, 6801 MHz",
+      "compute_apps": [
+        "2720, /usr/bin/kwin_wayland, 101 MiB"
+      ]
+    },
+    "k1_all_pass": true,
+    "k2_exact_matches": 10,
+    "k2_total": 10,
+    "all_pass": true
+  }
+}

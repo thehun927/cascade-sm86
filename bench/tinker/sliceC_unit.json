@@ -1,0 +1,84 @@
+{
+  "evaluated_at": "2026-12-21T05:05:45.934320+00:00",
+  "wall_s": 36.34,
+  "gpu_start": {
+    "gpu": "NVIDIA GeForce RTX 3070, 8192 MiB, 367 MiB, 7473 MiB, 0 %, 42.97, 22.37 W, 210 MHz, 405 MHz",
+    "compute_apps": [
+      "2720, /usr/bin/kwin_wayland, 101 MiB"
+    ]
+  },
+  "gpu_end": {
+    "gpu": "NVIDIA GeForce RTX 3070, 8192 MiB, 367 MiB, 7473 MiB, 100 %, 51.78, 113.25 W, 1935 MHz, 6801 MHz",
+    "compute_apps": [
+      "2720, /usr/bin/kwin_wayland, 101 MiB"
+    ]
+  },
+  "all_pass": true,
+  "checks": {
+    "iq4_gemv": {
+      "cmd": "/home/user/Projects/cascade-sm86/build_tinker/cascade_engine --test-iq4-gemv /home/user/Projects/cascade-sm86/models/cascade3_iq4nl_qcore_mambaq8.c3k",
+      "rc": 0,
+      "pass": true,
+      "tail": [
+        "  [L51 E042 down_M1] vs_CPU64: cos=1.00000000 rel_l2=2.45e-06 exact=2686/2688 | vs_deqSGEMM: cos=1.00000000 rel_l2=2.45e-06 exact=2686/2688 | PASS",
+        "  [L51 E127 up_M1  ] vs_CPU64: cos=1.00000000 rel_l2=0.00e+00 exact=1856/1856 | vs_deqSGEMM: cos=1.00000000 rel_l2=0.00e+00 exact=1856/1856 | PASS",
+        "  [L51 E127 down_M1] vs_CPU64: cos=1.00000000 rel_l2=0.00e+00 exact=2688/2688 | vs_deqSGEMM: cos=1.00000000 rel_l2=0.00e+00 exact=2688/2688 | PASS",
+        "[iq4-bench] up_proj    [1, 2688] x [1856, 2688]: 7.88 us/call (357.4 GB/s effective VRAM/L2)",
+        "[iq4-bench] down_proj  [1, 1856] x [2688, 1856]: 7.34 us/call (383.7 GB/s effective VRAM/L2)",
+        "[iq4-gemv] Summary: 20/20 unit checks PASS"
+      ]
+    },
+    "qcore_gemv": {
+      "cmd": "/home/user/Projects/cascade-sm86/build_tinker/cascade_engine --test-qcore-gemv /home/user/Projects/cascade-sm86/models/cascade3_iq4nl_qcore_mambaq8.c3k",
+      "rc": 0,
+      "pass": true,
+      "tail": [
+        "  [qcore L05_attn_o_res] [  2688,4096] IQ4_NL cos=1.00000000 rel=0.00e+00 exact=2688/2688 |  17.94 us (345.2 GB/s) | PASS",
+        "  [qcore L42_attn_o_res] [  2688,4096] IQ4_NL cos=1.00000000 rel=0.00e+00 exact=2688/2688 |  17.93 us (345.3 GB/s) | PASS",
+        "  [qcore L05_attn_qkv  ] [  4608,2688] IQ4_NL exact=4608/4608 |  20.99 us (331.9 GB/s) | PASS",
+        "  [qcore L00_mamba_in  ] [ 10304,2688] Q8+DT  cos=0.99999999 rel=1.19e-04 dt_ex=64/64 |  84.13 us (351.7 GB/s) | PASS",
+        "  [qcore L00_mamba_out ] [  2688,4096] Q8_res cos=1.00000000 rel=0.00e+00 exact=2688/2688 |  36.46 us (320.9 GB/s) | PASS",
+        "[qcore-gemv] Summary: 13/13 unit checks PASS"
+      ]
+    },
+    "fa2_prefill": {
+      "cmd": "/home/user/Projects/cascade-sm86/build_tinker/cascade_engine --test-fa2-prefill",
+      "rc": 0,
+      "pass": true,
+      "tail": [
+        "  [T=  33 past=   17] cos=0.99999718 rel=2.37e-03 max=0.0020 | ref=   0.02 ms tc=  0.01 ms (1.31x, 1.4 TFLOPS) | PASS",
+        "  [T= 127 past=  513] cos=0.99999673 rel=2.56e-03 max=0.0002 | ref=   0.47 ms tc=  0.07 ms (6.55x, 16.7 TFLOPS) | PASS",
+        "  [T=1024 past=    0] cos=0.99999759 rel=2.19e-03 max=0.0039 | ref=   2.99 ms tc=  0.27 ms (11.17x, 32.2 TFLOPS) | PASS",
+        "  [T=1024 past= 4096] cos=0.99999633 rel=2.71e-03 max=0.0001 | ref=  26.21 ms tc=  2.27 ms (11.55x, 34.1 TFLOPS) | PASS",
+        "  [T=1024 past=65536] cos=0.99999676 rel=2.55e-03 max=0.0000 | ref= 383.17 ms tc= 32.47 ms (11.80x, 34.1 TFLOPS) | PASS",
+        "[fa2-prefill] Summary: 8/8 PASS"
+      ]
+    },
+    "mamba_scan_gate": {
+      "cmd": "/home/user/Projects/cascade-sm86/build_tinker/cascade_engine --test-mamba-scan-gate /home/user/Projects/cascade-sm86/models/cascade3_iq4nl_qcore_mambaq8.c3k",
+      "rc": 0,
+      "pass": true,
+      "tail": [
+        "  [L41 T=3349] y: cos=1.000000000 rel=1.06e-06 max=1.12e-05 | carry: cos=1.000000000 rel=9.67e-07 max=2.00e-05 | seq=4.27ms tc=1.49ms (2.86x) | PASS",
+        "  [L44 T=3349] y: cos=1.000000000 rel=1.88e-06 max=5.91e-05 | carry: cos=1.000000000 rel=8.37e-07 max=2.67e-05 | seq=4.35ms tc=1.50ms (2.90x) | PASS",
+        "  [L46 T=3349] y: cos=1.000000000 rel=8.57e-07 max=7.82e-06 | carry: cos=1.000000000 rel=9.21e-07 max=1.34e-05 | seq=4.29ms tc=1.47ms (2.93x) | PASS",
+        "  [L48 T=3349] y: cos=1.000000000 rel=7.45e-06 max=3.28e-04 | carry: cos=1.000000000 rel=2.68e-07 max=6.29e-05 | seq=4.30ms tc=1.51ms (2.84x) | PASS",
+        "  [L50 T=3349] y: cos=1.000000000 rel=6.05e-07 max=6.91e-06 | carry: cos=1.000000000 rel=8.42e-07 max=6.20e-06 | seq=4.29ms tc=1.51ms (2.85x) | PASS",
+        "[mamba-scan-gate] Summary: 23/23 layers PASS | avg speedup=2.87x"
+      ]
+    },
+    "span_eq": {
+      "cmd": "/home/user/Projects/cascade-sm86/build_tinker/cascade_engine --test-span-eq /home/user/Projects/cascade-sm86/models/cascade3_iq4nl_qcore_mambaq8.c3k",
+      "rc": 0,
+      "pass": true,
+      "tail": [
+        "  VMM backed=1 | cache_slots=930 (4978.0 MiB)",
+        "  1-chunk: 4.10s | spanned(2048+452): 4.04s",
+        "  logits:  cos=0.99908487 max=1.07080 argmax=(6752 vs 6752) decode1=(42611 vs 42611)",
+        "  NLL:     ref=2.417829 span=2.425645 |dNLL|=7.82e-03",
+        "  SSM L0:  cos=1.00000000 max=0.00000 | SSM L50: cos=0.99995976 max=0.02906",
+        "[span-eq] PASS"
+      ]
+    }
+  }
+}

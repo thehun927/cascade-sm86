@@ -54,7 +54,7 @@ public:
     // prefill-only FP32 scratch buffers alias onto the tail of d_pool_).
     void evict_tail_slots(int n_tail);
 
-    // Elastic fixed-VA borrow for multi-chunk span prefill (upstream 71648837c / d85e63059 pattern):
+    // Elastic fixed-VA borrow for multi-chunk span prefill (upstream 71648837c / d85e63059 pattern, schlambos/ninfer-nemochonk-3090 / iamwavecut/ninfer-all):
     // drains LRFU mappings while preserving the fixed VA and backing handles; returns arena for decode.
     uint8_t* drain_for_prefill(size_t* out_backed_bytes = nullptr);
     void return_from_prefill();

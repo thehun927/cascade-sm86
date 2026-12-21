@@ -22,7 +22,7 @@ namespace cascade {
 namespace {
 
 // Detect translating IOMMU (e.g. AMD-Vi / Intel VT-d DMA or DMA-FQ) on active CUDA device 0
-// (upstream PR #1058 pattern). Behind a translating IOMMU, 2 MiB THP backing prevents IOTLB thrash.
+// (upstream PR #1058 pattern, schlambos/ninfer-nemochonk-3090 / iamwavecut/ninfer-all). Behind a translating IOMMU, 2 MiB THP backing prevents IOTLB thrash.
 bool gpu_behind_translating_iommu() {
     char bus_id[64] = {};
     if (cudaDeviceGetPCIBusId(bus_id, sizeof(bus_id), 0) != cudaSuccess) {
@@ -329,7 +329,7 @@ void ModelWeights::load_c3k(const std::string& c3k_path, const LoadOptions& opts
 
     // Optional: load the entire 15.389 GiB routed-experts slab into CUDA pinned host RAM.
     // Behind a translating IOMMU (DMA-FQ on KING), allocate via anonymous mmap + MADV_HUGEPAGE +
-    // parallel OpenMP pread() page touch + cudaHostRegister (upstream PR #1058 pattern), guaranteeing
+    // parallel OpenMP pread() page touch + cudaHostRegister (upstream PR #1058 pattern, schlambos/ninfer-nemochonk-3090 / iamwavecut/ninfer-all), guaranteeing
     // 2 MiB THP backing and eliminating single-threaded cudaMallocHost startup latency!
     uint8_t* pinned_experts_base = nullptr;
     if (opts.pin_experts_host && opts.load_all_layers) {

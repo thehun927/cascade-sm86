@@ -1103,7 +1103,7 @@ void CascadeEngine::forward_moe_layer(int layer_idx, const bf16_t* d_x_in, int T
         d_router_logits_, lw.d_e_score_correction_bias, d_topk_indices_, d_topk_weights_,
         T, E, K, cfg.routed_scaling_factor, compute_stream_);
 
-    // 1. Launch pinned async router D2H + host doorbell BEFORE shared expert projections (upstream 5360eb660 pattern)
+    // 1. Launch pinned async router D2H + host doorbell BEFORE shared expert projections (upstream 5360eb660 pattern, schlambos/ninfer-nemochonk-3090 / iamwavecut/ninfer-all)
     const size_t tk_elems = static_cast<size_t>(T) * K;
     CUDA_CHECK(cudaEventRecord(ev_router_done_, compute_stream_));
     CUDA_CHECK(cudaStreamWaitEvent(d2h_stream_, ev_router_done_, 0));
@@ -2533,7 +2533,7 @@ bool CascadeEngine::forward_tokens_spanned(const int32_t* h_token_ids, int T,
     constexpr int kDefaultMaxSpan = 32768;
     const int span_cap = (opts_.force_span_tokens > 0) ? opts_.force_span_tokens : kDefaultMaxSpan;
 
-    // Single-charge borrow-refusal gate (upstream d85e63059):
+    // Single-charge borrow-refusal gate (upstream d85e63059, schlambos/ninfer-nemochonk-3090 / iamwavecut/ninfer-all):
     // Charge ONLY the prefill borrow against (backed_cache - locked - reserved_f32_tail).
     // Never double-charge RuntimeState KV/SSM which was already allocated before cache sizing!
     const size_t reserved_tail = f32_scratch_aliased_
@@ -2549,7 +2549,7 @@ bool CascadeEngine::forward_tokens_spanned(const int32_t* h_token_ids, int T,
     const size_t exp_mid_bytes = align256(static_cast<size_t>(kExpTileM) * I_exp * sizeof(bf16_t));
     const size_t exp_out_bytes = align256(static_cast<size_t>(kExpTileM) * H * sizeof(bf16_t));
 
-    // Optional words-tail (upstream 88dbb98c6): caches dequantized BF16 dense weights across all chunks of a span.
+    // Optional words-tail (upstream 88dbb98c6, schlambos/ninfer-nemochonk-3090 / iamwavecut/ninfer-all): caches dequantized BF16 dense weights across all chunks of a span.
     const size_t words_in_bytes = align256(static_cast<size_t>(cfg.mamba_in_proj_dim) * H * sizeof(bf16_t));
     const size_t words_out_bytes = align256(static_cast<size_t>(H) * cfg.mamba_d_inner * sizeof(bf16_t));
     const size_t words_total_bytes = words_in_bytes + words_out_bytes; // ~73.8 MiB (also fits Attn Q+K+V+O = 44.6 MiB)
@@ -2578,7 +2578,7 @@ bool CascadeEngine::forward_tokens_spanned(const int32_t* h_token_ids, int T,
         return false;
     }
 
-    // Streams-tail without words-tail fallback (upstream 88dbb98c6)
+    // Streams-tail without words-tail fallback (upstream 88dbb98c6, schlambos/ninfer-nemochonk-3090 / iamwavecut/ninfer-all)
     const bool use_words_cache = (mandatory_borrow_bytes(chosen_span) + words_total_bytes <= avail_borrow);
 
     // Drain elastic cache behind its fixed VA (decode CUDA Graphs never reference d_pool_!)

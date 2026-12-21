@@ -2632,7 +2632,7 @@ bool CascadeEngine::forward_tokens_spanned(const int32_t* h_token_ids, int T,
         }
     }
 
-    // Double-buffered layer-ahead bank prefetch state (survives short tail spans & span boundaries, #1146 / 34f5fc3bd)
+    // Double-buffered layer-ahead bank prefetch state (survives short tail spans & span boundaries, #1146 / 34f5fc3bd, schlambos/ninfer-nemochonk-3090 / iamwavecut/ninfer-all)
     int bank_eslot[2] = {-1, -1};
     bool bank_needs_done_wait[2] = {false, false};
     constexpr int kBatchExperts = 128 / kSpanBankBatches; // 8 experts/batch (42.8 MiB)

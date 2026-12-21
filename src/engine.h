@@ -328,7 +328,7 @@ private:
     cudaGraphExec_t tail_argmax_exec_ = nullptr;
     cudaGraphExec_t tail_logits_exec_ = nullptr;
 
-    // Slice E: Lazy B=5 speculative verify & ReplaySSM Mamba commit graphs (ONLY when opts_.spec_ngram == true!)
+    // Slice E: Lazy B=5 speculative verify & ReplaySSM (iamwavecut/ninfer-all) Mamba commit graphs (ONLY when opts_.spec_ngram == true!)
     static constexpr int kSpecMaxB = 5;
     static constexpr int kSpecAttnFlashSplits = 69; // Exact match to kAttnFlashSplits for 0-ULP T=1 FlashDecoding parity!
     bool spec_scratch_allocated_ = false;

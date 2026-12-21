@@ -69,7 +69,7 @@
   - **Precision safeguard against Matt Gibbons' gotcha (`b68f55006` in `schlambos/ninfer-nemochonk-3090`):** Evaluate `BF16` vs `TF32` (`mma.m16n8k8.f32.tf32`) for the decay-scaled contractions (`G @ X`, `X^T @ B_decayed`, `C @ H_start^T`) against sequential decode.
 - **HARD GATE (before ANY corpus run):** Run `--test-mamba-scan-gate` comparing chunkwise scan outputs AND final FP32 `ssm_state` directly against sequential `T=1` decode on real captured Cascade-3 layers (`L0, L2, L24, L50`) over `4,096` tokens (including nonzero initial carry state across multiple chunks). Gate fails -> STOP, revert/keep gated off, document, report.
 
-### Commit C5 — Host Huge Pages (`MADV_HUGEPAGE`, `schlambos/ninfer-nemochonk-3090` `#1058`) + Single Promotion Policy A/B (`#1088`)
+### Commit C5 — Host Huge Pages (`MADV_HUGEPAGE`, `iamwavecut/ninfer-all` `#1058` via `schlambos/ninfer-nemochonk-3090`) + Single Promotion Policy A/B (`#1088`)
 - **Targets audited items:** `3.65 s` single-threaded `cudaMallocHost` startup stall + guaranteed 2 MiB THP backing behind KING's `DMA-FQ` IOMMU; authorized `bg=0` vs `bg=1` (`~5.35 MiB`/step) post-decode promotion A/B.
 - **Files:** `src/c3k_loader.cpp`, `src/safetensors_loader.h`, `src/safetensors_loader.cpp`, `src/engine.h`.
 - **Implementation:**

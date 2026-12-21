@@ -41,7 +41,7 @@ Expanded Slice C attacked all four measured prefill pillars identified in [docs/
 | `c291ccf` | **C2** `sm_86` TC FA2 Prefill | New prefill-only `gqa_flash_prefill_tc_bf16_kernel` (`8` warps = `8 tok × 16 Q heads`, `Bc = 32` double-buffered `cp.async.cg`, `mma.m16n8k16`, `REG:128, STACK:32, LOCAL:0`, `34.1 TFLOPS`, `11.8×` speedup). `gqa_flash_decode_bf16` decode kernel untouched. |
 | `0431493` | **C3** VMM Borrow + Spans + Layer-Ahead | Fixed-VA `VmmPool` (`cuMemAddressReserve/Create/Map`) backing `ExpertCache`, single-charge borrow gate (`d85e63059`), graceful step-down to widest fitting span up to `32,768` tok, streams-without-words fallback (`88dbb98c6`) — all upstream `schlambos/ninfer-nemochonk-3090` / `iamwavecut/ninfer-all` patterns, two `685.1 MiB` full-layer banks prefetched in `16×8` batches via CUDA 13.5 `cudaMemcpyBatchAsync` surviving short tail spans (`#1146`/`34f5fc3bd`). |
 | `7114bfa` | **C4** TC Mamba-2 Prefill Scan | `mamba2_ssm_scan_tc_f32_d128_kernel` (`Q = 32`, `sm_86` `mma.m16n8k16` BF16 `CB` + `2x-TF32` `mma.m16n8k8` `Y_off`/`Y_diag`/`dH`, FP64 log-decay prefix sum, zero-initialized `dh[4]` + IEEE-754 `RN` `fmaf` carry update avoiding Ampere `mma` `RZ` truncation on persistent `h_reg`). Passed `23/23` real-layer HARD GATE before shipping. |
-| `36a3ac5` | **C5** Huge Pages + Promo A/B | `mmap` + `MADV_HUGEPAGE` (on `DMA`/`DMA-FQ` IOMMU) + OpenMP parallel `pread()` + `cudaHostRegister` (`schlambos/ninfer-nemochonk-3090` `#1058`); clean A/B (`bg=0` vs `bg=1` = `5.35 MiB`/step, `#1088`), keeping winning `bg=1` default. |
+| `36a3ac5` | **C5** Huge Pages + Promo A/B | `mmap` + `MADV_HUGEPAGE` (on `DMA`/`DMA-FQ` IOMMU) + OpenMP parallel `pread()` + `cudaHostRegister` (`iamwavecut/ninfer-all` `#1058` via `schlambos/ninfer-nemochonk-3090`); clean A/B (`bg=0` vs `bg=1` = `5.35 MiB`/step, `#1088`), keeping winning `bg=1` default. |
 
 ### Notable Technical Catch During Implementation (Ampere `mma` `RZ` Carry Truncation)
 During the C4 hard-gate validation on all `23` real Mamba-2 layers, initial chunkwise TC scans showed a systematic `-1.0e-4` carry-norm shrinkage specifically on slow-decay pre-attention layers (`L11, L18, L25, L32`, `ratio = 0.99990`), even after widening `s_cs` to FP64 and contractions to 2-term TF32. Comparing against an exact FP64 CPU recurrence isolated the exact hardware cause: Ampere `mma.sync.aligned` truncates (`RZ`) its FP32 `C` accumulator, so accumulating `dH` directly into persistent `h_reg` across `105` chunks caused `~7e-7/chunk` round-toward-zero shrinkage. Accumulating `dH` into a zero-initialized local `dh[4]` and updating persistent state via IEEE-754 round-to-nearest-even `fmaf(h_reg, chunk_decay, dh)` dropped error **`30–69×`** across all `23/23` layers (`y rel <= 7.86e-6`, `carry rel <= 2.73e-6`, `cos = 1.000000000`).
@@ -76,7 +76,7 @@ At `1,586.1 TFLOPs` `[derived]` total `128k` compute (`748.3` GEMM + `837.8` Att
 
 Single authorized clean-window interleaved A/B (`2` reps/arm, `--gen 256`, `f16` KV, `cpu_share=1.0`, `t=8`):
 - **Arm A (`bg=0`):** `--max-bg-promos 0` (Slice A default).
-- **Arm B (`bg=1`):** `--max-bg-promos 1` (at most `1` expert = `5.35 MiB`/step in the `1.3 ms` end-of-token LM-Head/L0-Mamba idle window; closest Cascade-3 equivalent to upstream `schlambos/ninfer-nemochonk-3090` `#1088`'s `4 MiB`/step cap).
+- **Arm B (`bg=1`):** `--max-bg-promos 1` (at most `1` expert = `5.35 MiB`/step in the `1.3 ms` end-of-token LM-Head/L0-Mamba idle window; closest Cascade-3 equivalent to upstream `iamwavecut/ninfer-all` `#1088`'s `4 MiB`/step cap (studied via `schlambos/ninfer-nemochonk-3090`)).
 
 | Tier | `bg=0` Decode (`[measured]`) | `bg=0` Hit Rate | `bg=1` Decode (`[measured]`) | `bg=1` Hit Rate | `bg=1` PCIe/tok | Winner |
 |---|---:|---:|---:|---:|---:|---|
@@ -151,5 +151,5 @@ Exact command family (`--gen 256`, default `bg=1`, `cpu_share=1.0`, `t=8`, `grap
 
 - `f16` KV decode kernel (`gqa_flash_decode_bf16`) and KV layout `[kv_h, max_seq_len, 128]`: **untouched** (`attn` decode profile `0.441 / 0.868 / 2.322 / 4.262 ms` at `4k/32k/128k/256k` vs Slice A `0.442 / 0.873 / 2.272 / 4.260 ms`).
 - FP32 SSM/conv states & BF16 `dt[64]` slice: **untouched** (`dt_ex = 64/64`, `M2a global_max_abs = 5,805.44`).
-- Shipped `.c3k` containers, `phase3-king-engine`, `build/cascade_engine`, and read-only `/home/user/Projects/cascade-mabel-3070`: **untouched**.
+- Shipped `.c3k` containers, `phase3-king-engine`, `build/cascade_engine`, and the read-only sibling `cascade-mabel-3070` checkout: **untouched**.
 - Local commits only on `tinker-sandbox`; no pushes, no downloads, no spend.

@@ -448,7 +448,7 @@ mamba2_ssm_scan_tc_f32_d128_kernel(const float* __restrict__ xbc,
 
 // Causal depthwise conv1d (kernel=4, groups=6144) + bias + SiLU + 4-slot conv_state update.
 // One thread per channel c in [0..conv_dim-1]; handles arbitrary T >= 1 sequentially.
-// Template WRITE_STATE=false supports read-only speculative verify (Slice E, 0-ULP ReplaySSM).
+// Template WRITE_STATE=false supports read-only speculative verify (Slice E, 0-ULP ReplaySSM, iamwavecut/ninfer-all).
 template <bool WRITE_STATE = true, bool WRITE_Y = true>
 __global__ void mamba2_conv1d_silu_k4_kernel(const bf16_t* __restrict__ in_proj,
                                              const float* __restrict__ conv_w,

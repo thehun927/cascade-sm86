@@ -19,9 +19,13 @@ for the original designs belongs to their authors:
    https://github.com/schlambos/ninfer-nemochonk-3090
    Patterns mined and adapted include: VMM fixed-VA workspace borrow,
    the single-charge borrow gate, streams-without-words fallback,
-   MADV_HUGEPAGE IOMMU pinning (PR #1058), cudaMemcpyBatchAsync expert
+   MADV_HUGEPAGE IOMMU pinning, cudaMemcpyBatchAsync expert
    transfers, route()-before-shared-expert launch ordering, and the
-   post-decode promotion round cap (PR #1088).
+   post-decode promotion round cap. These patterns were studied via
+   Matt's fork; where the docs cite PR numbers for them (#1033, #1058,
+   #1088, #1146), those are iamwavecut/ninfer-all PR numbers (item 2
+   below), inherited in the fork's history - not PR numbers on
+   schlambos/ninfer-nemochonk-3090 itself.
 
 2. iamwavecut — iamwavecut/ninfer-all
    https://github.com/iamwavecut/ninfer-all

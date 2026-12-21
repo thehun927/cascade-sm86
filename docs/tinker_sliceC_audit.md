@@ -163,11 +163,11 @@ Measured from `build_tinker/cascade_engine --bench` (`sliceC_audit_128k_cupti` &
 
 ---
 
-## 4. Read-Only Upstream Mining (`/home/user/Projects/cascade-mabel-3070`)
+## 4. Read-Only Upstream Mining (`schlambos/ninfer-nemochonk-3090` — Matt Gibbons' NInfer fork; patterns originating in `iamwavecut/ninfer-all`)
 
 Inspected read-only (zero modifications). Crucial architectural & hardware regime contrast:
 
-| Dimension | Upstream (`ninfer-nemochonk-3090`, Mistral-5-Nano) | KING (`cascade-sm86`, Cascade-3-30B-A3B) | What Changes When Experts Stream on 8 GiB |
+| Dimension | Upstream (`schlambos/ninfer-nemochonk-3090`, Mistral-5-Nano) | KING (`cascade-sm86`, Cascade-3-30B-A3B) | What Changes When Experts Stream on 8 GiB |
 |---|---|---|---|
 | **GPU / VRAM** | RTX 3090 (`sm_86`), **24 GiB** (`~15.4 GiB` cache) | RTX 3070 (`sm_86`), **8 GiB** (`3.5–4.2 GiB` cache) | Zero room for permanent extra scratch; **100% of prefill workspace must be borrowed from drained `ExpertCache`**. |
 | **Expert Backing Store** | ~`4,369` locked VRAM experts + **NVMe SSD** (`~3–6 GB/s`) for uncached misses | **`0` locked experts**; **100% (`2,944` experts, `15.39 GiB`) in pinned host DDR5 RAM** (`26.51 GB/s` PCIe H2D, `0` NVMe I/O!) | Upstream's NVMe direct-I/O staging, `kRoundFileBytes`, and locked-expert profile preservation do NOT apply. Our `ExpertCache` is completely drainable during cold prefill (`locked = 0`). |
@@ -176,7 +176,7 @@ Inspected read-only (zero modifications). Crucial architectural & hardware regim
 | **Recurrence Family** | Gated Delta Product (GDP, 3 Householder updates/tok) -> TC-WY (`9a46583d8`) | Mamba-2 SSD (`d_state=128, n_heads=64, headdim=64, n_groups=8`, BF16 `dt` boundaries) | Cannot copy GDP WY math; apply the **same pattern**: chunkwise `sm_86 m16n8k16` Tensor-Core SSD scan with strict FP32 state/carry and exact sequential-decode gate (`b68f55006`). |
 | **Attention Family** | DSA (`D=256`, sparse indexer) | Dense NoPE `16:1` GQA (`32 Q / 2 KV, D=128`, `f16` KV) | Prefill attention is `63.4%` of `128k` on KING; needs dedicated `16:1` GQA `mma.m16n8k16` FlashAttention-2 prefill kernel (leaving decode `gqa_flash_decode_bf16` untouched). |
 
-### Extracted Patterns & Invariants by Upstream Commit
+### Extracted Patterns & Invariants by Upstream Commit (`schlambos/ninfer-nemochonk-3090` / `iamwavecut/ninfer-all`)
 
 1. **Borrow-gate double-charge fix (`d85e63059`) & Fixed-VA Workspace (`71648837c`):**
    - *Bug prevented:* `71648837c` checked `kv_backed + borrow <= cache - locked + free - keep`, double-charging KV memory that had already been subtracted from `cache`. On long prompts this silently refused the borrow and collapsed wide spans back to 1-chunk (`2×` I/O regression).
@@ -203,10 +203,10 @@ Inspected read-only (zero modifications). Crucial architectural & hardware regim
    - *Regime nuance:* In Cascade-3 (`NemotronH`), MoE layers have **no** attention/Mamba mixer inside the same layer (Mamba/Attention/MoE are separate layers), **but** every MoE layer DOES have a `shared_expert` (`up_proj [3712, 2688]` + `relu2` + `down_proj [2688, 3712]`)!
    - *Pattern extracted:* In prefill (`forward_moe_layer` / wide-span MoE), launch `rms_norm` -> `router GEMM` -> `moe_router_topk_f32` -> **pinned async D2H of `topk_idx/topk_w` on `d2h_stream_` + event/doorbell** FIRST, and **IMMEDIATELY launch the shared expert GEMMs (`shared_up` + `relu2` + `shared_down`) on `compute_stream_` BEFORE waiting on the router D2H and building CPU buckets!** Today (`src/engine.cpp:780-972`), the engine synchronously blocks on router D2H, builds all 128 buckets on CPU while the GPU sits idle, runs all 128 routed experts, and runs the shared expert LAST! Moving shared expert right after `route()` hides 100% of router D2H + host bucketization latency behind useful Tensor-Core GEMM work (identical to what our decode path already does in `forward_moe_decode_streaming`!).
 8. **Recurrence scan reduction-order gotcha (`b68f55006`, `9a46583d8`):**
-   - *Named failure mode:* Upstream `#1033` changed reduction order in the prefill scan; micro-tests passed, yet BF16 rounding drift moved corpus PPL. Fixed in `b68f55006` by preserving exact FP32 carry / BF16 boundary semantics and comparing multi-chunk outputs + nonzero-carry states directly against sequential `T=1` decode.
+   - *Named failure mode:* Upstream `schlambos/ninfer-nemochonk-3090` `#1033` changed reduction order in the prefill scan; micro-tests passed, yet BF16 rounding drift moved corpus PPL. Fixed in `b68f55006` by preserving exact FP32 carry / BF16 boundary semantics and comparing multi-chunk outputs + nonzero-carry states directly against sequential `T=1` decode.
    - *Hard gate invariant:* Our chunkwise Tensor-Core Mamba-2 SSD scan (`sm_86 m16n8k16`, FP32 state/carry, exact BF16 `dt` boundaries matching `kernels/mamba2.cu:56, 102-103`) must pass a dedicated multi-chunk + nonzero-carry equivalence test against sequential `T=1` decode on captured real Cascade-3 layers BEFORE any corpus run.
 9. **Post-decode promotion round cap (`80378330f` / PR `#1088` — ONE authorized A/B):**
-   - *Regime nuance:* Upstream caps background promotion copies to `4 MiB` per decode step (`kRoundBytes = 4 MiB` ≈ `1` expert) to avoid PCIe/GDDR6 contention on decode. For Cascade-3, `1` expert is `5.3525 MiB` (`5,612,544 B`), so upstream's `~4 MiB/step` cap maps cleanly to `max_bg_promos_per_tok = 1` (`1` expert = `5.35 MiB`/step, or `0` = Slice A default). Notice `src/engine.h:39` ALREADY has the `max_bg_promos_per_tok` knob (currently default `0` after Phase 3 `bg={0,4,8,12}` showed `bg >= 4` regressed decode; **`bg = 1` was never tested on Slice A!**). Per brief item 8, we will run exactly ONE clean A/B (`bg=0` vs `bg=1` = `~5.35 MiB`/step post-decode cap) and keep the faster.
+   - *Regime nuance:* Upstream (`schlambos/ninfer-nemochonk-3090`, PR `#1088`) caps background promotion copies to `4 MiB` per decode step (`kRoundBytes = 4 MiB` ≈ `1` expert) to avoid PCIe/GDDR6 contention on decode. For Cascade-3, `1` expert is `5.3525 MiB` (`5,612,544 B`), so upstream's `~4 MiB/step` cap maps cleanly to `max_bg_promos_per_tok = 1` (`1` expert = `5.35 MiB`/step, or `0` = Slice A default). Notice `src/engine.h:39` ALREADY has the `max_bg_promos_per_tok` knob (currently default `0` after Phase 3 `bg={0,4,8,12}` showed `bg >= 4` regressed decode; **`bg = 1` was never tested on Slice A!**). Per brief item 8, we will run exactly ONE clean A/B (`bg=0` vs `bg=1` = `~5.35 MiB`/step post-decode cap) and keep the faster.
 
 ---
 

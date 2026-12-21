@@ -1,5 +1,14 @@
 # Phase 3 Execution Status — KING-Specific Engine (`sm_86`, IQ4_NL Experts + Quantized Non-Mamba Core) — **PHASE 3 COMPLETE (AWAITING ATTILA'S GATE 3 RULING)**
 
+> **Current state (2026-12-21) — this document is a historical record, not the current summary.**
+> Sluice has since shipped Slice A (Mamba-2 Q8 core), Slice C (128k prefill 2,459 tok/s;
+> decode 103.86 / 91.95 / 89.27 / 69.29 tok/s at 4k / 32k / 128k / 256k), Slice E (opt-in
+> `--spec-ngram`) and Slice F (opt-in `--kv-int8`, 256k only). The formal Gate 3 report
+> (`docs/phase3_gate3_report.md`) stands as written: **NOT MET** (68.70 tok/s vs the
+> 88.8 tok/s bar at 128k). Attila accepted the score on 2026-12-20 and work continued.
+> See `README.md` for the current state of the engine.
+>
+
 **Branch:** `phase3-king-engine` (branched from `phase2-correctness-skeleton` tip `c92cb32`)
 **Status:** **PHASE 3 COMPLETE** — All Steps 0–6c and the full formal Gate 3 qualification protocol (§4.1–§4.6) are complete and committed; stopped for Mabel's review and Attila's Gate 3 ruling.
 **Model:** `nvidia/Nemotron-Labs-Cascade-3-30B-A3B` (`NemotronHForCausalLM`, 52 layers: 23 Mamba-2 + 23 MoE + 6 NoPE GQA Attention)

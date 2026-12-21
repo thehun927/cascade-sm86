@@ -1,6 +1,6 @@
-# AGENTS.md — cascade-sm86 working rules
+# AGENTS.md — Sluice (cascade-sm86) working rules
 
-This is a personal research project on the owner's own machine (KING).
+This is a personal research project on the owner's own machine (KING). Sluice is the canonical name of the engine in this repo (developed under the project name Cascade-Mabel).
 Work carefully; this file is the contract.
 
 ## The machine

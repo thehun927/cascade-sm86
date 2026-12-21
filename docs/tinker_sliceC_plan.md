@@ -41,7 +41,7 @@
 ### Commit C3 — Fixed-VA Elastic Cache Borrow, Multi-Chunk Span Batching, Layer-Ahead Prefetch & `cudaMemcpyBatchAsync`
 - **Targets audited bottlenecks:** `2,054 GB` (`77.5 s`) per-chunk PCIe expert streaming, `727k` dequant launches, `4.07M` kernel launches, and `0.2 s` cache seeding overhead.
 - **Files:** `CMakeLists.txt` (link `CUDA::cuda_driver`), `src/vmm_arena.h`, `src/memcpy_batch.h`, `src/expert_cache.{h,cpp}`, `src/engine.{h,cpp}`.
-- **Design & Upstream Invariants Applied:**
+- **Design & Upstream Invariants Applied:** (all bare commit hashes in this section are upstream commits in `schlambos/ninfer-nemochonk-3090` / `iamwavecut/ninfer-all`)
   - **Fixed-VA VMM backing (`71648837c`):** Back `ExpertCache::d_pool_` via `cuMemAddressReserve` + `cuMemCreate` + `cuMemMap` (2 MiB granules, fixed VA across lifetime). `drain_for_prefill()` clears LRFU mappings (`locked = 0`) and lends the fixed-VA buffer directly to the wide-span workspace; `return_from_prefill()` restores it for decode seeding with zero pointer changes and zero CUDA Graph invalidation.
   - **Single-charge borrow gate & graceful step-down (`d85e63059`, `88dbb98c6`):**
     - `prompt_span_borrow_fits(borrow_bytes)` checks ONLY `borrow_bytes <= (cache_bytes - locked_bytes)` (plus any spare VMM-mappable free bytes above `320 MiB` reserve — never double-charging `RuntimeState` KV/SSM!).
@@ -66,10 +66,10 @@
     2. Local chunk state `dH[64, 128] = X^T @ B_decayed` via `sm_86` Tensor Cores -> FP32.
     3. Sequential inter-chunk state carry `H_carry = expf(L[Q-1]) * H_carry + dH` strictly in **FP32** (`64×` fewer sequential steps).
     4. Off-diagonal output `Y_off[t, p] = expf(L[t]) * (C[t] @ H_start^T) + Y_diag[t, p] + D[h] * x[t, p]` -> FP32 `y_out`.
-  - **Precision safeguard against Matt's gotcha (`b68f55006`):** Evaluate `BF16` vs `TF32` (`mma.m16n8k8.f32.tf32`) for the decay-scaled contractions (`G @ X`, `X^T @ B_decayed`, `C @ H_start^T`) against sequential decode.
+  - **Precision safeguard against Matt Gibbons' gotcha (`b68f55006` in `schlambos/ninfer-nemochonk-3090`):** Evaluate `BF16` vs `TF32` (`mma.m16n8k8.f32.tf32`) for the decay-scaled contractions (`G @ X`, `X^T @ B_decayed`, `C @ H_start^T`) against sequential decode.
 - **HARD GATE (before ANY corpus run):** Run `--test-mamba-scan-gate` comparing chunkwise scan outputs AND final FP32 `ssm_state` directly against sequential `T=1` decode on real captured Cascade-3 layers (`L0, L2, L24, L50`) over `4,096` tokens (including nonzero initial carry state across multiple chunks). Gate fails -> STOP, revert/keep gated off, document, report.
 
-### Commit C5 — Host Huge Pages (`MADV_HUGEPAGE`, `#1058`) + Single Promotion Policy A/B (`#1088`)
+### Commit C5 — Host Huge Pages (`MADV_HUGEPAGE`, `schlambos/ninfer-nemochonk-3090` `#1058`) + Single Promotion Policy A/B (`#1088`)
 - **Targets audited items:** `3.65 s` single-threaded `cudaMallocHost` startup stall + guaranteed 2 MiB THP backing behind KING's `DMA-FQ` IOMMU; authorized `bg=0` vs `bg=1` (`~5.35 MiB`/step) post-decode promotion A/B.
 - **Files:** `src/c3k_loader.cpp`, `src/safetensors_loader.h`, `src/safetensors_loader.cpp`, `src/engine.h`.
 - **Implementation:**

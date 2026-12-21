@@ -1,6 +1,6 @@
 # Handoff — Phase 2 → Phase 3 (Cascade-Mabel)
 
-Written from verified Phase 2 closure artifacts, 2026-12-19. You are a FRESH rotated session with no memory of prior turns. Everything below is verified state on disk, not recollection. Read `AGENTS.md`, `docs/STEERING_BRIEF.md`, and the Phase 3 section of `docs/TEST_PLAN.md` before proposing or running anything. **Do NOT begin Phase 3 execution until Attila's explicit go and Mabel's work order arrive.**
+Written from verified Phase 2 closure artifacts, 2026-12-19. You are a FRESH rotated session with no memory of prior turns. Everything below is verified state on disk, not recollection. Read `AGENTS.md` and the Phase 3 section of `docs/TEST_PLAN.md` before proposing or running anything. **Do NOT begin Phase 3 execution until Attila's explicit go and Mabel's work order arrive.**
 
 ---
 
@@ -89,7 +89,7 @@ Written from verified Phase 2 closure artifacts, 2026-12-19. You are a FRESH rot
 
 ## Key Files
 
-- Plan & rules: `AGENTS.md`, `docs/STEERING_BRIEF.md`, `docs/TEST_PLAN.md`
+- Plan & rules: `AGENTS.md`, `docs/TEST_PLAN.md`
 - Phase 1 baseline (the numbers to beat): `docs/phase1_baseline.md`, `bench/phase1_baseline.json`, `docs/phase1_conversion.md`
 - Phase 2 closure & evidence: `docs/PHASE2_STATUS.md`, `docs/phase2_audit.md`, `docs/phase2_gate2.md` (historical FAIL), `docs/phase2_gate2_diagnostics.md`, `docs/PHASE2_GATE2_CARBON_REVIEW.md`, `docs/PHASE2_GATE2_RULING_PACKET.md`, `docs/phase2_gate2_traces.md`
 - Engine & build: `CMakeLists.txt`, `tools/build_phase2.sh`, `src/`, `kernels/`

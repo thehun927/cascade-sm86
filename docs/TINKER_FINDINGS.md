@@ -1,5 +1,20 @@
 # Cascade-3 on KING — Tinker Sandbox Investigation Findings
 
+> **Current state (2026-12-21) — this document is a historical record, not the current summary.**
+> Sluice has since shipped Slice A (Mamba-2 Q8 core), Slice C (128k prefill 2,459 tok/s;
+> decode 103.86 / 91.95 / 89.27 / 69.29 tok/s at 4k / 32k / 128k / 256k), Slice E (opt-in
+> `--spec-ngram`) and Slice F (opt-in `--kv-int8`, 256k only). The formal Gate 3 report
+> (`docs/phase3_gate3_report.md`) stands as written: **NOT MET** (68.70 tok/s vs the
+> 88.8 tok/s bar at 128k). Attila accepted the score on 2026-12-20 and work continued.
+> See `README.md` for the current state of the engine.
+>
+> **Superseded claims inside this document:** the §0.2 / §6 / §8.2 / §8.3 presentations of
+> `k4_12L_no_renorm` ("PASS ALL §4.2 BARS") and the `Q3_NL` host shadow ("QUALITY PROVEN")
+> were later impeached for omitted §4.2 columns and parked — see `docs/tinker_sliceB_k4.md`,
+> `docs/tinker_sliceB_carbon_review.md`, and `docs/tinker_sliceD_shadow.md`. Read those
+> reversals alongside the original claims below; the original text is preserved unedited.
+>
+
 **Date:** 2026-12-20 (CPU analysis + **Live GPU-Window Empirical Validation executed 2026-12-20 12:47–14:19 EST**)
 **Branch:** `tinker-sandbox` (cut from `45cce1c`, closed `phase3-king-engine` tip — shipped `phase3-king-engine`, `build/cascade_engine`, `tools/llama.cpp/`, and `models/*.c3k` containers strictly untouched)
 **Commissioned by:** Attila (via Mabel) · **Author:** Build seat (Antigravity CLI, Gemini Neon xhigh)
@@ -262,7 +277,7 @@ Running sliding windows of length $B \in \{1..9\}$ across our real Gate 3 LRFU c
 | | `9 (8)` | `695.1` (`5.04×`) | `330.5` (`3.88×`) | **`364.5` (`6.89×`)** | `47.15 ms` (`3.24×`) | `64.11 ms` |
 
 **Two critical physics takeaways:**
-1. **Cold misses overlap very poorly (`4.24×` at `B = 5`, `1,258 MB` DDR5 = `20.5 ms` @ `61.3 GB/s`),** which is why Matt Gibbons' RTX 3090 + 32 GB DDR4 bench rejected MTP (`75.75 → 60.51 tok/s`, `[measured]` in [docs/COMBINE_PLAN_MATT.md](COMBINE_PLAN_MATT.md)) — on DDR4 (`~30 GB/s`) or NVMe, `4.24×` miss traffic overwhelms everything.
+1. **Cold misses overlap very poorly (`4.24×` at `B = 5`, `1,258 MB` DDR5 = `20.5 ms` @ `61.3 GB/s`),** which is why Matt Gibbons' RTX 3090 + 32 GB DDR4 bench rejected MTP (`75.75 → 60.51 tok/s`, `[measured]`, recorded in the project's upstream research notes — see `NOTICE`) — on DDR4 (`~30 GB/s`) or NVMe, `4.24×` miss traffic overwhelms everything.
 2. **On KING's `61.3 GB/s` DDR5 at `128k`, dense GDDR6 amortization STILL wins IF drafting is ultra-cheap:** Because `8.87 ms` (`61%` of `14.56 ms`) amortizes `1×`, verifying `B = 5` tokens costs only **`2.23×`** of `B = 1` (`32.39 ms` vs `14.56 ms`, `[derived]`), **provided FlashDecoding KV (`805 MB`) and LM Head (`375 MB`) are batched** (unbatched KV adds `+8.48 ms` at `B = 5`, killing speculation at `128k`!).
 
 ### 4.2 Break-Even Acceptance Rate $\alpha^*(k)$ at `4k / 32k / 128k` (`[derived]`)
@@ -343,7 +358,7 @@ Inspecting our already-built `tools/llama.cpp` (`commit b1c0806`) revealed **two
    - Capture fixed-size graphs for `B ∈ {1, 5}` (or `{1, 3, 5}`, padding partial drafts) — only `~25 MiB` extra activation scratch (`< 5` cache slots!).
 3. **Mamba-2 State Rollback (23 layers):**
    - **Snapshot approach:** Reserve 1 single pre-verify copy of `d_ssm_state` (`48.23 MiB`) + `d_conv_state` (`2.25 MiB`) = **`50.5 MiB` VRAM (`9` cache slots)**, D2D copy before verify (`0.14 ms` at `370 GB/s`), and on partial acceptance `a < B` restore + replay only the `a` accepted tokens' lightweight scan kernel (`~0.08 ms`, **NOT** a full dense forward pass — just save the tiny `[B, 10304]` `in_proj` outputs!).
-   - **Better (Matt Gibbons' `ReplaySSM` pattern, [docs/COMBINE_PLAN_MATT.md](COMBINE_PLAN_MATT.md)):** Save `[B, 10304]` BF16 inputs per layer (`23 × 5 × 10304 × 2 B = 2.37 MiB` total — `< 0.5` cache slot!) and advance the committed `d_ssm_state` ONLY over the `a` accepted tokens after verification, using a `50.5 MiB` scratch state during verify (still `9` slots, zero D2D copy on accept, zero second forward pass!).
+   - **Better (`ReplaySSM` pattern — `iamwavecut/ninfer-all`'s design, documented in that repo's `docs/maintainer/replayssm-gdn.md` and inherited by Matt Gibbons' `schlambos/ninfer-nemochonk-3090` fork; see `NOTICE`):** Save `[B, 10304]` BF16 inputs per layer (`23 × 5 × 10304 × 2 B = 2.37 MiB` total — `< 0.5` cache slot!) and advance the committed `d_ssm_state` ONLY over the `a` accepted tokens after verification, using a `50.5 MiB` scratch state during verify (still `9` slots, zero D2D copy on accept, zero second forward pass!).
 
 ---
 
@@ -380,7 +395,7 @@ Because `Mamba Q8_0` attacks the **GDDR6 dense floor + VRAM slot count** while `
 - **Fix (`[estimated]` `3–4×` prefill speedup → `~900–1,200 tok/s` at `128k`):** (1) Replace `dequant_iq4_nl_to_f32 + cublasSgemm` with `dequant_iq4_nl_to_bf16` (`2×` smaller `20 MB` scratch) + `cublasGemmEx` BF16 Tensor-Core (`CUBLAS_COMPUTE_32F`, preserving exact FP32 accumulation and cuBLAS pedantic compliance!); (2) increase prefill chunk span (`--chunk 2048` or Matt's multi-chunk per-layer expert streaming span) so each expert crosses PCIe `2–4×` fewer times. Zero decode impact, massive interactive TTFT improvement.
 
 ### 5.5 Small Cumulative Clean Wins: `LM Head Q6` & Desktop VRAM Isolation
-- **`LM Head Q6_0` / `Q6_K` (`6.5 bpw` vs `8.5 bpw` `Q8_0`):** Cuts `lm_head` from `374.4 MB → 286 MB` (`-0.24 ms/tok`) and frees `~84 MiB` (`+16` cache slots) → **`+1.5–2.0 tok/s`** at `128k` `[derived]`. Matt Gibbons measured Q6 beating Q8 on *both* speed and PPL on NemoChonk ([docs/COMBINE_PLAN_MATT.md](COMBINE_PLAN_MATT.md)), though ours needs a new `Q6` `sm_86` GEMV kernel + `tests/bf16_baseline/` check.
+- **`LM Head Q6_0` / `Q6_K` (`6.5 bpw` vs `8.5 bpw` `Q8_0`):** Cuts `lm_head` from `374.4 MB → 286 MB` (`-0.24 ms/tok`) and frees `~84 MiB` (`+16` cache slots) → **`+1.5–2.0 tok/s`** at `128k` `[derived]`. Matt Gibbons measured Q6 beating Q8 on *both* speed and PPL on NemoChonk (`schlambos/ninfer-nemochonk-3090`; see `NOTICE`), though ours needs a new `Q6` `sm_86` GEMV kernel + `tests/bf16_baseline/` check.
 - **Desktop VRAM Hygiene / Dedicated Headless Window:** Gate 3 directly measured (`[measured]`) Wayland desktop fluctuation (`433` vs `344 MiB`, `+89 MiB`) costing `17` cache slots (`635` vs `652`) and `-2.74 tok/s` (`68.70` vs `71.44`). Dropping desktop overhead to `~50–100 MiB` (TTY / headless serving) frees `~300–350 MiB` = **`+55–65` extra cache slots (`+1.5–2.5 tok/s` `[derived]`)** at zero code risk.
 
 ---

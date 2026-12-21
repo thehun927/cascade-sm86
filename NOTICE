@@ -1,0 +1,47 @@
+Sluice — a standalone sm_86 CUDA inference engine for
+NVIDIA Nemotron-Labs-Cascade-3-30B-A3B.
+
+Copyright 2026 Attila Gyurovszky
+
+This product includes software developed for this project. The code in this
+repository is licensed under the Apache License, Version 2.0 (see LICENSE).
+
+Third-party design patterns adapted by this project
+----------------------------------------------------
+
+Sluice is a standalone, greenfield implementation — it is not a fork of, and
+contains no code copied from, the projects below. During development (notably
+Slice C prefill and Slice E speculative decoding), concrete systems patterns
+were studied in, and adapted from, the following open-source projects. Credit
+for the original designs belongs to their authors:
+
+1. Matt Gibbons — schlambos/ninfer-nemochonk-3090
+   https://github.com/schlambos/ninfer-nemochonk-3090
+   Patterns mined and adapted include: VMM fixed-VA workspace borrow,
+   the single-charge borrow gate, streams-without-words fallback,
+   MADV_HUGEPAGE IOMMU pinning (PR #1058), cudaMemcpyBatchAsync expert
+   transfers, route()-before-shared-expert launch ordering, and the
+   post-decode promotion round cap (PR #1088).
+
+2. iamwavecut — iamwavecut/ninfer-all
+   https://github.com/iamwavecut/ninfer-all
+   Upstream origin of several of the patterns above, and of the ReplaySSM
+   rollback design (documented in that repo at docs/maintainer/replayssm-gdn.md),
+   which Slice E's n-gram speculative decoding uses for Mamba-2 state rollback.
+   ReplaySSM is iamwavecut's design; it is inherited — not authored — by
+   schlambos/ninfer-nemochonk-3090.
+
+Reference and baseline
+----------------------
+
+- llama.cpp (https://github.com/ggml-org/llama.cpp) provided the stock
+  baseline Sluice is benchmarked against, and its existing `nemotron_h_moe`
+  support for the NemotronH architecture family served as a reference.
+  No llama.cpp code is included in this repository.
+
+Model checkpoint
+----------------
+
+- The model checkpoint, nvidia/Nemotron-Labs-Cascade-3-30B-A3B, is NVIDIA's
+  and is distributed by NVIDIA under the OpenMDW-1.1 license. No model
+  weights are included in this repository.

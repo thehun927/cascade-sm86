@@ -1,5 +1,14 @@
 # Cascade-3 on KING — Custom sm_86 Engine: Test Plan & Spec
 
+> **Current state (2026-12-21) — this document is a historical record, not the current summary.**
+> Sluice has since shipped Slice A (Mamba-2 Q8 core), Slice C (128k prefill 2,459 tok/s;
+> decode 103.86 / 91.95 / 89.27 / 69.29 tok/s at 4k / 32k / 128k / 256k), Slice E (opt-in
+> `--spec-ngram`) and Slice F (opt-in `--kv-int8`, 256k only). The formal Gate 3 report
+> (`docs/phase3_gate3_report.md`) stands as written: **NOT MET** (68.70 tok/s vs the
+> 88.8 tok/s bar at 128k). Attila accepted the score on 2026-12-20 and work continued.
+> See `README.md` for the current state of the engine.
+>
+
 **Status:** Plan only — nothing downloaded, installed, or changed on KING. Every phase that touches KING waits for Attila's go.
 **Date:** 2026-12-19
 **Target hardware (only):** KING — CachyOS, RTX 3070 (Ampere sm_86, 8 GB VRAM), Ryzen 7 7800X3D, 61 GiB RAM, PCIe Gen 4 x16, NVMe.

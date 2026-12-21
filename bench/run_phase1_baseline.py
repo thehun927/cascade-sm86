@@ -167,7 +167,6 @@ def build_realistic_prompt_files(model_dir: Path, out_dir: Path) -> dict[str, di
     # Assemble diverse source material from our own repo (docs, scripts, golden prompts, license)
     source_paths = [
         Path("docs/TEST_PLAN.md"),
-        Path("docs/COMBINE_PLAN_MATT.md"),
         Path("docs/PHASE0_STATUS.md"),
         Path("docs/phase0_inventory.md"),
         Path("docs/phase1_conversion.md"),

@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import os
 import queue
 import re
@@ -33,6 +34,11 @@ from typing import Any
 from urllib.parse import urlparse
 
 from transformers import AutoTokenizer
+
+try:
+    from jinja2 import TemplateError
+except ImportError:
+    TemplateError = ValueError  # type: ignore[misc,assignment]
 
 ROOT = Path(__file__).resolve().parent.parent
 DEFAULT_ENGINE = ROOT / "build/cascade_engine"
@@ -158,6 +164,39 @@ def parse_tool_calls(
     return (cleaned if cleaned else None), tool_calls
 
 
+def _reject_json_constant(val: str) -> Any:
+    raise ValueError(f"Non-finite JSON constant is not allowed: {val}")
+
+
+def _parse_finite_float(val: Any, name: str) -> float:
+    if isinstance(val, bool):
+        raise ValueError(f"{name} must be a finite number, not boolean")
+    try:
+        f = float(val)
+    except (TypeError, ValueError, OverflowError) as exc:
+        raise ValueError(f"{name} must be a finite number") from exc
+    if not math.isfinite(f):
+        raise ValueError(f"{name} must be a finite number")
+    return f
+
+
+def _parse_int_param(val: Any, name: str) -> int:
+    if isinstance(val, bool):
+        raise ValueError(f"{name} must be an integer, not boolean")
+    if isinstance(val, int):
+        return val
+    if isinstance(val, float):
+        if not math.isfinite(val) or not val.is_integer():
+            raise ValueError(f"{name} must be an integer")
+        return int(val)
+    if isinstance(val, str):
+        try:
+            return int(val.strip())
+        except ValueError as exc:
+            raise ValueError(f"{name} must be an integer") from exc
+    raise ValueError(f"{name} must be an integer")
+
+
 def normalize_messages_for_template(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
     """Normalize OpenAI chat messages for chat_template.jinja without changing standard messages.
 
@@ -170,44 +209,72 @@ def normalize_messages_for_template(messages: list[dict[str, Any]]) -> list[dict
         if not isinstance(msg, dict):
             raise ValueError("Each message must be a JSON object")
         m = dict(msg)
+        role = m.get("role")
+        if not isinstance(role, str) or not role:
+            raise ValueError("Each message must have a non-empty string role")
         content = m.get("content")
         if isinstance(content, list):
             parts: list[str] = []
             for part in content:
                 if isinstance(part, dict) and part.get("type") == "text":
-                    parts.append(str(part.get("text", "")))
+                    text_val = part.get("text", "")
+                    if text_val is None or not isinstance(text_val, str):
+                        raise ValueError("Message content text part must be a string")
+                    parts.append(text_val)
                 elif isinstance(part, str):
                     parts.append(part)
+                else:
+                    raise ValueError("Unsupported message content part format")
             m["content"] = "".join(parts)
-        elif content is None and m.get("role") == "assistant":
-            m["content"] = ""
+        elif content is None:
+            if role == "assistant":
+                m["content"] = ""
+            else:
+                raise ValueError(f"Message with role '{role}' cannot have null content")
+        elif not isinstance(content, str):
+            raise ValueError(f"Message content must be a string or list, got {type(content).__name__}")
 
-        if m.get("role") == "assistant" and isinstance(m.get("tool_calls"), list):
+        if role == "assistant" and m.get("tool_calls") is not None:
+            if not isinstance(m["tool_calls"], list):
+                raise ValueError("tool_calls must be a list")
             norm_tcs = []
             for tc in m["tool_calls"]:
                 if not isinstance(tc, dict):
-                    norm_tcs.append(tc)
-                    continue
+                    raise ValueError("Each tool_call must be a JSON object")
                 tc_copy = dict(tc)
                 fn = tc_copy.get("function")
-                if isinstance(fn, dict):
+                if fn is not None:
+                    if not isinstance(fn, dict):
+                        raise ValueError("tool_call.function must be a JSON object")
                     fn_copy = dict(fn)
+                    if not isinstance(fn_copy.get("name"), str) or not fn_copy["name"]:
+                        raise ValueError("tool_call.function.name must be a non-empty string")
                     args = fn_copy.get("arguments")
                     if isinstance(args, str):
                         try:
-                            parsed = json.loads(args)
-                            if isinstance(parsed, dict):
-                                fn_copy["arguments"] = parsed
-                        except json.JSONDecodeError:
-                            pass
+                            parsed = json.loads(args, parse_constant=_reject_json_constant)
+                        except json.JSONDecodeError as exc:
+                            raise ValueError(f"tool_call.function.arguments is not valid JSON: {exc}") from exc
+                        if not isinstance(parsed, dict):
+                            raise ValueError("tool_call.function.arguments must decode to a JSON object")
+                        fn_copy["arguments"] = parsed
+                    elif args is not None and not isinstance(args, dict):
+                        raise ValueError("tool_call.function.arguments must be a JSON object or JSON object string")
                     tc_copy["function"] = fn_copy
-                elif isinstance(tc_copy.get("arguments"), str):
-                    try:
-                        parsed = json.loads(tc_copy["arguments"])
-                        if isinstance(parsed, dict):
-                            tc_copy["arguments"] = parsed
-                    except json.JSONDecodeError:
-                        pass
+                else:
+                    if not isinstance(tc_copy.get("name"), str) or not tc_copy["name"]:
+                        raise ValueError("tool_call.name must be a non-empty string")
+                    args = tc_copy.get("arguments")
+                    if isinstance(args, str):
+                        try:
+                            parsed = json.loads(args, parse_constant=_reject_json_constant)
+                        except json.JSONDecodeError as exc:
+                            raise ValueError(f"tool_call.arguments is not valid JSON: {exc}") from exc
+                        if not isinstance(parsed, dict):
+                            raise ValueError("tool_call.arguments must decode to a JSON object")
+                        tc_copy["arguments"] = parsed
+                    elif args is not None and not isinstance(args, dict):
+                        raise ValueError("tool_call.arguments must be a JSON object or JSON object string")
                 norm_tcs.append(tc_copy)
             m["tool_calls"] = norm_tcs
         out.append(m)
@@ -244,8 +311,10 @@ def parse_stop_param(stop_val: Any) -> list[str]:
     if isinstance(stop_val, str):
         return [stop_val] if stop_val else []
     if isinstance(stop_val, list):
-        return [str(s) for s in stop_val if isinstance(s, str) and s]
-    return []
+        if not all(isinstance(s, str) for s in stop_val):
+            raise ValueError("stop list elements must be strings")
+        return [s for s in stop_val if s]
+    raise ValueError("stop must be a string or list of strings")
 
 
 def is_socket_disconnected(sock: socket.socket | None) -> bool:
@@ -413,7 +482,7 @@ class EngineWorkerManager:
     def _write_worker_cmd(self, obj: dict[str, Any]) -> None:
         if self._proc is None or self._proc.stdin is None or self._proc.poll() is not None:
             return
-        line = json.dumps(obj, separators=(",", ":")) + "\n"
+        line = json.dumps(obj, separators=(",", ":"), allow_nan=False) + "\n"
         with self._stdin_lock:
             if self._proc is not None and self._proc.stdin is not None and self._proc.poll() is None:
                 self._proc.stdin.write(line)
@@ -605,10 +674,23 @@ class CascadeServerContext:
         if isinstance(prompt, list):
             if not prompt:
                 return []
-            if all(isinstance(x, int) for x in prompt):
-                return [int(x) for x in prompt]
             if len(prompt) == 1 and isinstance(prompt[0], str):
                 prompt = prompt[0]
+            elif all(isinstance(x, int) and not isinstance(x, bool) for x in prompt):
+                vocab_size = int(
+                    self.worker.ready_info.get("vocab_size")
+                    or getattr(self.tokenizer, "vocab_size", 0)
+                    or len(self.tokenizer)
+                )
+                ids: list[int] = []
+                for x in prompt:
+                    tok = int(x)
+                    if tok < 0 or tok >= vocab_size:
+                        raise ValueError(f"Token ID {tok} out of range [0, {vocab_size})")
+                    ids.append(tok)
+                return ids
+            elif any(isinstance(x, bool) for x in prompt):
+                raise ValueError("Token IDs must be integers, not booleans")
             else:
                 raise ValueError("Batch prompts are not supported; pass a single string or token ID list")
         if not isinstance(prompt, str):
@@ -747,7 +829,7 @@ class CascadeRequestHandler(BaseHTTPRequestHandler):
             pass
         if not raw:
             raise ValueError("Empty request body")
-        obj = json.loads(raw.decode("utf-8"))
+        obj = json.loads(raw.decode("utf-8"), parse_constant=_reject_json_constant)
         if not isinstance(obj, dict):
             raise ValueError("Request body must be a JSON object")
         return obj
@@ -846,42 +928,51 @@ class CascadeRequestHandler(BaseHTTPRequestHandler):
         if prompt_len >= max_ctx:
             raise ValueError(f"Prompt length ({prompt_len}) >= context limit ({max_ctx})")
 
-        raw_max = body.get("max_completion_tokens")
-        if raw_max is None or (isinstance(raw_max, (int, float)) and int(raw_max) == 0):
-            alt_max = body.get("max_tokens")
-            if alt_max is not None and not (isinstance(alt_max, (int, float)) and int(alt_max) == 0):
-                raw_max = alt_max
-        if raw_max is None or int(raw_max) == 0:
+        raw_mct = body.get("max_completion_tokens")
+        raw_mt = body.get("max_tokens")
+        req_max: int | None = None
+        if raw_mct is not None:
+            val_mct = _parse_int_param(raw_mct, "max_completion_tokens")
+            if val_mct < 0:
+                raise ValueError("max_completion_tokens must be >= 0")
+            if val_mct > 0:
+                req_max = val_mct
+        if req_max is None and raw_mt is not None:
+            val_mt = _parse_int_param(raw_mt, "max_tokens")
+            if val_mt < 0:
+                raise ValueError("max_tokens must be >= 0")
+            if val_mt > 0:
+                req_max = val_mt
+        if req_max is None:
             max_tokens = min(ctx.args.default_max_tokens, max_ctx - prompt_len)
             cap_source = "default"
         else:
-            req_max = int(raw_max)
-            if req_max < 0:
-                raise ValueError("max_tokens must be >= 0")
             max_tokens = min(req_max, max_ctx - prompt_len)
             cap_source = "explicit"
 
         # Greedy when temperature is 0 or absent (owner directive)
         temp_val = body.get("temperature")
-        temperature = 0.0 if temp_val is None else float(temp_val)
+        temperature = 0.0 if temp_val is None else _parse_finite_float(temp_val, "temperature")
         if temperature < 0.0:
             raise ValueError("temperature must be >= 0")
 
         top_p_val = body.get("top_p")
-        top_p = 1.0 if top_p_val is None else float(top_p_val)
+        top_p = 1.0 if top_p_val is None else _parse_finite_float(top_p_val, "top_p")
         if top_p <= 0.0 or top_p > 1.0:
             raise ValueError("top_p must be in (0, 1]")
 
         has_seed = body.get("seed") is not None
-        seed = int(body["seed"]) if has_seed else 0
+        seed = _parse_int_param(body["seed"], "seed") if has_seed else 0
+        if has_seed and (seed < -(1 << 63) or seed > (1 << 63) - 1):
+            raise ValueError("seed out of signed 64-bit integer range")
 
         fp_val = body.get("frequency_penalty")
-        frequency_penalty = 0.0 if fp_val is None else float(fp_val)
+        frequency_penalty = 0.0 if fp_val is None else _parse_finite_float(fp_val, "frequency_penalty")
         if frequency_penalty < -2.0 or frequency_penalty > 2.0:
             raise ValueError("frequency_penalty must be in [-2.0, 2.0]")
 
         pp_val = body.get("presence_penalty")
-        presence_penalty = 0.0 if pp_val is None else float(pp_val)
+        presence_penalty = 0.0 if pp_val is None else _parse_finite_float(pp_val, "presence_penalty")
         if presence_penalty < -2.0 or presence_penalty > 2.0:
             raise ValueError("presence_penalty must be in [-2.0, 2.0]")
 
@@ -922,8 +1013,15 @@ class CascadeRequestHandler(BaseHTTPRequestHandler):
             tool_choice = body.get("tool_choice")
             if tool_choice == "none":
                 tools = None
-            if tools is not None and not isinstance(tools, list):
-                raise ValueError("tools must be a list")
+            if tools is not None:
+                if not isinstance(tools, list):
+                    raise ValueError("tools must be a list")
+                for t in tools:
+                    if not isinstance(t, dict):
+                        raise ValueError("Each tool entry must be a JSON object")
+                    fn = t.get("function", t)
+                    if not isinstance(fn, dict) or not isinstance(fn.get("name"), str) or not fn["name"]:
+                        raise ValueError("Each tool must define a non-empty string function name")
 
             input_ids = ctx.encode_chat(messages, tools, enable_thinking, ct_kwargs)
             gparams, cap_source = self._extract_gen_params(body, len(input_ids))
@@ -938,7 +1036,7 @@ class CascadeRequestHandler(BaseHTTPRequestHandler):
         except (TimeoutError, socket.timeout):
             self._send_error_json(408, "Request body read timed out")
             return
-        except (ValueError, KeyError, json.JSONDecodeError) as exc:
+        except (ValueError, TypeError, OverflowError, KeyError, json.JSONDecodeError, TemplateError) as exc:
             self._send_error_json(400, str(exc))
             return
         except Exception as exc:
@@ -1356,7 +1454,7 @@ class CascadeRequestHandler(BaseHTTPRequestHandler):
         except (TimeoutError, socket.timeout):
             self._send_error_json(408, "Request body read timed out")
             return
-        except (ValueError, KeyError, json.JSONDecodeError) as exc:
+        except (ValueError, TypeError, OverflowError, KeyError, json.JSONDecodeError, TemplateError) as exc:
             self._send_error_json(400, str(exc))
             return
         except Exception as exc:

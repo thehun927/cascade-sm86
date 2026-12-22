@@ -1,6 +1,7 @@
 #include "json_min.h"
 
 #include <cctype>
+#include <cmath>
 #include <cstdlib>
 #include <fstream>
 #include <sstream>
@@ -181,6 +182,9 @@ private:
         JsonValue v;
         v.type = JsonValue::Type::Number;
         v.num_val = std::strtod(sub.c_str(), nullptr);
+        if (!std::isfinite(v.num_val)) {
+            throw std::runtime_error("Non-finite JSON number: " + sub);
+        }
         v.int_val = is_float ? static_cast<int64_t>(v.num_val) : std::strtoll(sub.c_str(), nullptr, 10);
         return v;
     }

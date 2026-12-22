@@ -39,6 +39,15 @@ DEFAULT_ENGINE = ROOT / "build/cascade_engine"
 DEFAULT_MODEL = ROOT / "models/cascade3_iq4nl_qcore_mambaq8.c3k"
 DEFAULT_TOKENIZER = ROOT / "models/Nemotron-Labs-Cascade-3-30B-A3B"
 DEFAULT_EOS_IDS = [11, 2]
+ALLOWED_CHAT_TEMPLATE_KWARGS = frozenset({"enable_thinking", "truncate_history_thinking", "render_tool_as_user"})
+
+
+class PayloadTooLargeError(Exception):
+    """Raised when an HTTP request body exceeds --max-body-mib."""
+
+
+class QueueFullError(Exception):
+    """Raised when the single-slot worker FIFO queue reaches --max-queue-depth."""
 
 TOOL_CALL_RE = re.compile(
     r"<tool_call>\s*<function=([^>\s]+)\s*>(.*?)</function>\s*</tool_call>",
@@ -292,6 +301,7 @@ class EngineWorkerManager:
 
     def __init__(self, args: argparse.Namespace) -> None:
         self.args = args
+        self.max_queue_depth = int(getattr(args, "max_queue_depth", 64))
         self._lock = threading.Lock()
         self._stdin_lock = threading.Lock()
         self._queue: queue.Queue[WorkItem | None] = queue.Queue()
@@ -394,6 +404,8 @@ class EngineWorkerManager:
         with self._lock:
             if self._shutdown or self._proc is None or self._proc.poll() is not None:
                 raise RuntimeError("Engine worker is not running")
+            if self.max_queue_depth > 0 and self.queued_count >= self.max_queue_depth:
+                raise QueueFullError(f"Server queue full ({self.queued_count}/{self.max_queue_depth})")
             self.queued_count += 1
         self._queue.put(item)
         return item
@@ -546,6 +558,14 @@ class CascadeServerContext:
         self.args = args
         self.model_id: str = args.model_id
         self.created_ts: int = int(time.time())
+        max_body_mib = float(getattr(args, "max_body_mib", 32.0))
+        if max_body_mib <= 0.0:
+            raise ValueError("--max-body-mib must be > 0")
+        self.max_body_bytes: int = max(1, int(max_body_mib * 1024 * 1024))
+        rt = float(getattr(args, "read_timeout", 30.0))
+        self.read_timeout: float | None = rt if rt > 0.0 else None
+        self.cors_origin: str | None = getattr(args, "cors_origin", None) or None
+        self.allow_custom_chat_template: bool = bool(getattr(args, "allow_custom_chat_template", False))
         t0 = time.monotonic()
         print(f"[cascade-server] Loading AutoTokenizer from {args.tokenizer_dir} ...", file=sys.stderr, flush=True)
         self.tokenizer = AutoTokenizer.from_pretrained(str(args.tokenizer_dir))
@@ -564,8 +584,12 @@ class CascadeServerContext:
         norm_msgs = normalize_messages_for_template(messages)
         tpl_kwargs: dict[str, Any] = {}
         if extra_tpl_kwargs:
+            if "chat_template" in extra_tpl_kwargs and not self.allow_custom_chat_template:
+                raise ValueError("Custom chat_template override is disabled")
             for k, v in extra_tpl_kwargs.items():
-                if k not in ("tokenize", "add_generation_prompt", "tools"):
+                if k in ALLOWED_CHAT_TEMPLATE_KWARGS:
+                    tpl_kwargs[k] = bool(v)
+                elif k == "chat_template" and self.allow_custom_chat_template:
                     tpl_kwargs[k] = v
         tpl_kwargs["tokenize"] = False
         tpl_kwargs["add_generation_prompt"] = True
@@ -610,6 +634,11 @@ class CascadeHTTPServer(ThreadingHTTPServer):
 class CascadeRequestHandler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
 
+    def setup(self) -> None:
+        ctx: CascadeServerContext = self.server.ctx  # type: ignore[attr-defined]
+        self.timeout = ctx.read_timeout
+        super().setup()
+
     def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
         msg = format % args
         if '"GET /slots ' in msg or '"GET /v1/slots ' in msg:
@@ -620,43 +649,102 @@ class CascadeRequestHandler(BaseHTTPRequestHandler):
             flush=True,
         )
 
-    def _send_json(self, status_code: int, payload: Any) -> None:
+    def _send_cors_headers(self, preflight: bool = False) -> None:
+        cors_origin = self.server.ctx.cors_origin  # type: ignore[attr-defined]
+        if cors_origin:
+            self.send_header("Access-Control-Allow-Origin", cors_origin)
+            if preflight:
+                self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
+                self.send_header("Access-Control-Allow-Headers", "Content-Type, Authorization")
+
+    def _send_json(
+        self,
+        status_code: int,
+        payload: Any,
+        extra_headers: dict[str, str] | None = None,
+    ) -> None:
         raw = json.dumps(payload, ensure_ascii=False).encode("utf-8")
         try:
             self.send_response(status_code)
             self.send_header("Content-Type", "application/json; charset=utf-8")
             self.send_header("Content-Length", str(len(raw)))
-            self.send_header("Access-Control-Allow-Origin", "*")
+            self._send_cors_headers()
+            if extra_headers:
+                for k, v in extra_headers.items():
+                    self.send_header(k, v)
             self.send_header("Connection", "close")
             self.end_headers()
             self.wfile.write(raw)
         except (BrokenPipeError, ConnectionResetError, OSError):
             pass
 
-    def _send_error_json(self, status_code: int, message: str, err_type: str = "invalid_request_error") -> None:
+    def _send_error_json(
+        self,
+        status_code: int,
+        message: str,
+        err_type: str = "invalid_request_error",
+        extra_headers: dict[str, str] | None = None,
+    ) -> None:
         self._send_json(
             status_code,
             {"error": {"message": message, "type": err_type, "code": status_code}},
+            extra_headers=extra_headers,
         )
 
     def _read_json_body(self) -> dict[str, Any]:
+        ctx: CascadeServerContext = self.server.ctx  # type: ignore[attr-defined]
+        max_bytes = ctx.max_body_bytes
         te = (self.headers.get("Transfer-Encoding") or "").lower()
         if "chunked" in te:
             chunks: list[bytes] = []
+            total = 0
             while True:
-                size_line = self.rfile.readline().strip()
-                if not size_line:
-                    break
-                chunk_len = int(size_line.split(b";", 1)[0], 16)
+                size_line_raw = self.rfile.readline(65536)
+                if not size_line_raw:
+                    raise ValueError("Truncated chunked request body")
+                if len(size_line_raw) >= 65536 and not size_line_raw.endswith(b"\n"):
+                    raise ValueError("Chunk size line too long")
+                size_tok = size_line_raw.strip().split(b";", 1)[0].strip()
+                if not size_tok or size_tok.startswith((b"-", b"+")):
+                    raise ValueError("Invalid chunk size")
+                chunk_len = int(size_tok, 16)
+                if chunk_len < 0:
+                    raise ValueError("Negative chunk size")
                 if chunk_len == 0:
-                    self.rfile.readline()
+                    for _ in range(64):
+                        trailer = self.rfile.readline(65536)
+                        if not trailer or trailer in (b"\r\n", b"\n"):
+                            break
                     break
-                chunks.append(self.rfile.read(chunk_len))
-                self.rfile.readline()
+                if total + chunk_len > max_bytes:
+                    raise PayloadTooLargeError(f"Request body exceeds limit of {max_bytes} bytes")
+                chunk = self.rfile.read(chunk_len)
+                if len(chunk) != chunk_len:
+                    raise ValueError("Truncated chunked request body")
+                crlf = self.rfile.readline(65536)
+                if crlf not in (b"\r\n", b"\n"):
+                    raise ValueError("Malformed chunked encoding")
+                chunks.append(chunk)
+                total += chunk_len
             raw = b"".join(chunks)
         else:
-            cl = int(self.headers.get("Content-Length") or "0")
-            raw = self.rfile.read(cl) if cl > 0 else b""
+            cl_hdr = self.headers.get("Content-Length")
+            if cl_hdr is None:
+                raw = b""
+            else:
+                cl = int(cl_hdr.strip())
+                if cl < 0:
+                    raise ValueError("Negative Content-Length")
+                if cl > max_bytes:
+                    raise PayloadTooLargeError(f"Request body exceeds limit of {max_bytes} bytes")
+                raw = self.rfile.read(cl) if cl > 0 else b""
+                if len(raw) != cl:
+                    raise ValueError("Truncated request body")
+        # Request body read finished; clear read timeout so queueing/prefill/generation are unaffected.
+        try:
+            self.connection.settimeout(None)
+        except OSError:
+            pass
         if not raw:
             raise ValueError("Empty request body")
         obj = json.loads(raw.decode("utf-8"))
@@ -666,9 +754,7 @@ class CascadeRequestHandler(BaseHTTPRequestHandler):
 
     def do_OPTIONS(self) -> None:  # noqa: N802
         self.send_response(204)
-        self.send_header("Access-Control-Allow-Origin", "*")
-        self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
-        self.send_header("Access-Control-Allow-Headers", "Content-Type, Authorization")
+        self._send_cors_headers(preflight=True)
         self.send_header("Content-Length", "0")
         self.send_header("Connection", "close")
         self.end_headers()
@@ -846,6 +932,12 @@ class CascadeRequestHandler(BaseHTTPRequestHandler):
             return_token_ids = bool(body.get("return_token_ids", False))
             stream_options = body.get("stream_options") if isinstance(body.get("stream_options"), dict) else {}
             include_usage = bool(stream_options.get("include_usage", False))
+        except PayloadTooLargeError as exc:
+            self._send_error_json(413, str(exc))
+            return
+        except (TimeoutError, socket.timeout):
+            self._send_error_json(408, "Request body read timed out")
+            return
         except (ValueError, KeyError, json.JSONDecodeError) as exc:
             self._send_error_json(400, str(exc))
             return
@@ -875,6 +967,9 @@ class CascadeRequestHandler(BaseHTTPRequestHandler):
             item = ctx.worker.submit(
                 req_id, worker_req, stream=worker_stream, conn=self.connection, endpoint="/v1/chat/completions"
             )
+        except QueueFullError as exc:
+            self._send_error_json(429, str(exc), "rate_limit_error", extra_headers={"Retry-After": "1"})
+            return
         except Exception as exc:
             self._send_error_json(503, str(exc), "server_error")
             return
@@ -1045,7 +1140,7 @@ class CascadeRequestHandler(BaseHTTPRequestHandler):
         self.send_response(200)
         self.send_header("Content-Type", "text/event-stream; charset=utf-8")
         self.send_header("Cache-Control", "no-cache")
-        self.send_header("Access-Control-Allow-Origin", "*")
+        self._send_cors_headers()
         self.send_header("Connection", "close")
         self.end_headers()
 
@@ -1255,6 +1350,12 @@ class CascadeRequestHandler(BaseHTTPRequestHandler):
             stream = bool(body.get("stream", False))
             echo = bool(body.get("echo", False))
             return_token_ids = bool(body.get("return_token_ids", False))
+        except PayloadTooLargeError as exc:
+            self._send_error_json(413, str(exc))
+            return
+        except (TimeoutError, socket.timeout):
+            self._send_error_json(408, "Request body read timed out")
+            return
         except (ValueError, KeyError, json.JSONDecodeError) as exc:
             self._send_error_json(400, str(exc))
             return
@@ -1284,6 +1385,9 @@ class CascadeRequestHandler(BaseHTTPRequestHandler):
             item = ctx.worker.submit(
                 req_id, worker_req, stream=worker_stream, conn=self.connection, endpoint="/v1/completions"
             )
+        except QueueFullError as exc:
+            self._send_error_json(429, str(exc), "rate_limit_error", extra_headers={"Retry-After": "1"})
+            return
         except Exception as exc:
             self._send_error_json(503, str(exc), "server_error")
             return
@@ -1363,7 +1467,7 @@ class CascadeRequestHandler(BaseHTTPRequestHandler):
         self.send_response(200)
         self.send_header("Content-Type", "text/event-stream; charset=utf-8")
         self.send_header("Cache-Control", "no-cache")
-        self.send_header("Access-Control-Allow-Origin", "*")
+        self._send_cors_headers()
         self.send_header("Connection", "close")
         self.end_headers()
 
@@ -1473,6 +1577,11 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--cpu-share", type=float, default=1.0, help="CPU miss worker share (default 1.0)")
     p.add_argument("--cpu-threads", type=int, default=8, help="CPU miss worker threads (default 8)")
     p.add_argument("--default-max-tokens", type=int, default=8192, help="Default max_tokens if omitted or 0 (default 8192)")
+    p.add_argument("--max-body-mib", type=float, default=32.0, help="Maximum HTTP request body size in MiB (default 32.0)")
+    p.add_argument("--max-queue-depth", type=int, default=64, help="Maximum queued requests waiting for the slot (default 64; 0 = unbounded)")
+    p.add_argument("--read-timeout", type=float, default=30.0, help="Socket timeout in seconds for HTTP header/body reads (default 30.0)")
+    p.add_argument("--cors-origin", default=None, help="Optional Access-Control-Allow-Origin header value (disabled by default)")
+    p.add_argument("--allow-custom-chat-template", action="store_true", help="Allow caller-supplied chat_template_kwargs.chat_template overrides (default: disabled)")
     p.add_argument("--no-graphs", action="store_true", help="Disable CUDA decode graphs")
     p.add_argument("--spec-ngram", action="store_true", help="Enable lossless in-engine n-gram speculative decoding")
     p.add_argument("--spec-ngram-n", type=int, default=0, help="Override minimum n-gram match length (0 = auto)")

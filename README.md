@@ -141,7 +141,8 @@ build/cascade_engine --serve models/cascade3_iq4nl_qcore_mambaq8.c3k \
   override the default.
 
 `--serve` launches `tools/cascade_server.py`, a single-slot sequential
-OpenAI-compatible front-end (requests queue; they are never rejected):
+OpenAI-compatible front-end (requests queue FIFO up to `--max-queue-depth`,
+default 64, returning HTTP 429 when full):
 
 | Endpoint | Purpose |
 |---|---|
@@ -160,7 +161,13 @@ curl -s http://127.0.0.1:8091/v1/chat/completions \
 ```
 
 Bind it to localhost and put your own gateway in front of it if you need it
-reachable from elsewhere; Sluice itself ships no authentication.
+reachable from elsewhere; Sluice itself ships no authentication. Default HTTP
+hardening disables CORS (`--cors-origin` is opt-in), rejects custom
+`chat_template_kwargs.chat_template` overrides (unless
+`--allow-custom-chat-template` is passed), caps request bodies at 32 MiB
+(`--max-body-mib`), bounds the FIFO queue (`--max-queue-depth 64`), and applies
+a 30 s socket timeout (`--read-timeout`) to HTTP header/body reads only (cleared
+during generation).
 
 ## Design centre
 

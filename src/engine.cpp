@@ -112,6 +112,8 @@ void CascadeEngine::init(const ModelWeights& weights, int max_seq_len, int max_c
     alloc_host(&h_tok_id_pinned_, 1);
     alloc_host(&h_past_len_pinned_, 1);
     alloc_host(&h_argmax_pinned_, 1);
+    alloc_host(&h_nonfinite_pinned_, 1);
+    *h_nonfinite_pinned_ = 0ULL;
     alloc_host(&h_topk_idx_pinned_, static_cast<size_t>(cfg.num_experts_per_tok));
     alloc_host(&h_topk_w_pinned_, static_cast<size_t>(cfg.num_experts_per_tok));
     alloc_host(&h_sorted_w_pinned_, static_cast<size_t>(cfg.num_experts_per_tok));
@@ -325,6 +327,9 @@ void CascadeEngine::reset_decode_stats() {
 }
 
 void CascadeEngine::reset_nonfinite_logit_count() {
+    if (h_nonfinite_pinned_ != nullptr) {
+        *h_nonfinite_pinned_ = 0ULL;
+    }
     if (d_nonfinite_count_ != nullptr) {
         CUDA_CHECK(cudaMemsetAsync(d_nonfinite_count_, 0, sizeof(unsigned long long), compute_stream_));
         CUDA_CHECK(cudaStreamSynchronize(compute_stream_));
@@ -782,6 +787,7 @@ void CascadeEngine::release() {
     free_host(h_tok_id_pinned_);
     free_host(h_past_len_pinned_);
     free_host(h_argmax_pinned_);
+    free_host(h_nonfinite_pinned_);
     free_host(h_topk_idx_pinned_);
     free_host(h_topk_w_pinned_);
     free_host(h_sorted_w_pinned_);
@@ -1975,6 +1981,10 @@ int32_t CascadeEngine::decode_step_greedy(int32_t token_id, std::vector<float>* 
             kernels::argmax_f32(d_logits_slice_, V, d_argmax_vals_, d_argmax_idx_, d_argmax_out_, compute_stream_, d_nonfinite_count_);
         }
         CUDA_CHECK(cudaMemcpyAsync(h_argmax_pinned_, d_argmax_out_, sizeof(int32_t), cudaMemcpyDeviceToHost, compute_stream_));
+        if (h_nonfinite_pinned_ != nullptr && d_nonfinite_count_ != nullptr) {
+            CUDA_CHECK(cudaMemcpyAsync(h_nonfinite_pinned_, d_nonfinite_count_, sizeof(unsigned long long),
+                                       cudaMemcpyDeviceToHost, compute_stream_));
+        }
         if (prof) CUDA_CHECK(cudaEventRecord(ev_prof_b_, compute_stream_));
         CUDA_CHECK(cudaStreamSynchronize(compute_stream_));
         next_tok = *h_argmax_pinned_;
@@ -2369,6 +2379,10 @@ void CascadeEngine::decode_verify_batch_greedy(const int32_t* token_ids, int B, 
 
     CUDA_CHECK(cudaMemcpyAsync(h_spec_argmax_pinned_, d_spec_argmax_out_,
                                static_cast<size_t>(B) * sizeof(int32_t), cudaMemcpyDeviceToHost, compute_stream_));
+    if (h_nonfinite_pinned_ != nullptr && d_nonfinite_count_ != nullptr) {
+        CUDA_CHECK(cudaMemcpyAsync(h_nonfinite_pinned_, d_nonfinite_count_, sizeof(unsigned long long),
+                                   cudaMemcpyDeviceToHost, compute_stream_));
+    }
     CUDA_CHECK(cudaStreamSynchronize(compute_stream_));
     for (int b = 0; b < B; ++b) {
         pred_tokens_out[b] = h_spec_argmax_pinned_[b];
@@ -3297,8 +3311,6 @@ void CascadeEngine::forward_tokens(const int32_t* h_token_ids, int T,
     }
 }
 
-namespace {
-
 int32_t sample_next_token_f32(const std::vector<float>& logits, float temperature, float top_p, std::mt19937_64& rng) {
     const int V = static_cast<int>(logits.size());
     if (V <= 0) {
@@ -3311,7 +3323,10 @@ int32_t sample_next_token_f32(const std::vector<float>& logits, float temperatur
         int32_t best_i = 0;
         for (int v = 0; v < V; ++v) {
             const float val = logits[v];
-            if (std::isfinite(val) && val > best_v) {
+            if (!std::isfinite(val)) {
+                throw std::runtime_error("Non-finite logits detected at vocab index " + std::to_string(v));
+            }
+            if (val > best_v) {
                 best_v = val;
                 best_i = v;
             }
@@ -3323,7 +3338,10 @@ int32_t sample_next_token_f32(const std::vector<float>& logits, float temperatur
     int32_t argmax_i = 0;
     for (int v = 0; v < V; ++v) {
         const float val = logits[v];
-        if (std::isfinite(val) && val > max_l) {
+        if (!std::isfinite(val)) {
+            throw std::runtime_error("Non-finite logits detected at vocab index " + std::to_string(v));
+        }
+        if (val > max_l) {
             max_l = val;
             argmax_i = v;
         }
@@ -3399,8 +3417,6 @@ int32_t sample_next_token_f32(const std::vector<float>& logits, float temperatur
     }
     return cands[kept_n - 1].id;
 }
-
-} // namespace
 
 RepeatCycleDetector::RepeatCycleDetector(int window, int repeats, int max_period)
     : window_(window), repeats_(repeats), max_period_(max_period) {
@@ -3599,6 +3615,7 @@ GenerateResult CascadeEngine::generate(const std::vector<int32_t>& prompt_ids,
 
     reset_state(params.clear_expert_cache);
     reset_decode_stats();
+    reset_nonfinite_logit_count();
 
     if (cancel_flag != nullptr && cancel_flag->load(std::memory_order_acquire)) {
         res.stop_reason = "cancelled";
@@ -3681,6 +3698,10 @@ GenerateResult CascadeEngine::generate(const std::vector<int32_t>& prompt_ids,
                 int32_t batch_in[kSpecMaxB] = {next_tok, draft[0], draft[1], draft[2], draft[3]};
                 int32_t pred_out[kSpecMaxB] = {};
                 decode_verify_batch_greedy(batch_in, kSpecMaxB, pred_out);
+                if (const uint64_t nf = last_nonfinite_logit_count(); nf > 0ULL) {
+                    throw std::runtime_error("Non-finite logits detected during speculative verify (count=" +
+                                             std::to_string(nf) + ")");
+                }
 
                 int n_acc = 0;
                 while (n_acc < k_draft && pred_out[n_acc] == draft[n_acc]) {
@@ -3725,6 +3746,10 @@ GenerateResult CascadeEngine::generate(const std::vector<int32_t>& prompt_ids,
             } else {
                 const int step_idx = static_cast<int>(res.generated_ids.size());
                 next_tok = decode_step_greedy(next_tok, nullptr);
+                if (const uint64_t nf = last_nonfinite_logit_count(); nf > 0ULL) {
+                    throw std::runtime_error("Non-finite logits detected during greedy decode (count=" +
+                                             std::to_string(nf) + ")");
+                }
                 ++dec_steps;
                 res.generated_ids.push_back(next_tok);
                 drafter.push_token(next_tok);
@@ -3757,6 +3782,10 @@ GenerateResult CascadeEngine::generate(const std::vector<int32_t>& prompt_ids,
         for (int step = 1; step < eff_max; ++step) {
             if (greedy && !has_penalties) {
                 next_tok = decode_step_greedy(next_tok, nullptr);
+                if (const uint64_t nf = last_nonfinite_logit_count(); nf > 0ULL) {
+                    throw std::runtime_error("Non-finite logits detected during greedy decode (count=" +
+                                             std::to_string(nf) + ")");
+                }
             } else {
                 decode_step_greedy(next_tok, &logits);
                 if (has_penalties) {

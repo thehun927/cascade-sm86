@@ -11,6 +11,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <functional>
+#include <random>
 #include <string>
 #include <vector>
 
@@ -180,6 +181,13 @@ void apply_logit_penalties(std::vector<float>& logits,
                            float frequency_penalty,
                            float presence_penalty);
 
+// Sample next token from FP32 logits (greedy if temperature <= 0, softmax/nucleus otherwise).
+// Throws std::runtime_error if any logit is non-finite (NaN or +/-Inf).
+int32_t sample_next_token_f32(const std::vector<float>& logits,
+                              float temperature,
+                              float top_p,
+                              std::mt19937_64& rng);
+
 class CascadeEngine {
 public:
     CascadeEngine() = default;
@@ -239,6 +247,9 @@ public:
     void reset_decode_stats();
     void reset_nonfinite_logit_count();
     uint64_t nonfinite_logit_count() const;
+    uint64_t last_nonfinite_logit_count() const {
+        return (h_nonfinite_pinned_ != nullptr) ? static_cast<uint64_t>(*h_nonfinite_pinned_) : 0ULL;
+    }
     // Recompute T=1 attention K,V projections (bit-exact with graphed decode path) for KV integrity verification
     void project_attn_kv_t1(int layer_idx, const bf16_t* d_x_in,
                             std::vector<uint16_t>& h_k_out, std::vector<uint16_t>& h_v_out);
@@ -380,6 +391,7 @@ private:
     int32_t* h_tok_id_pinned_ = nullptr;    // [1]
     int32_t* h_past_len_pinned_ = nullptr;  // [1]
     int32_t* h_argmax_pinned_ = nullptr;    // [1]
+    unsigned long long* h_nonfinite_pinned_ = nullptr; // [1] piggybacked D2H copy of d_nonfinite_count_
     int32_t* h_topk_idx_pinned_ = nullptr;  // [6]
     float* h_topk_w_pinned_ = nullptr;      // [6]
     float* h_sorted_w_pinned_ = nullptr;    // [6]

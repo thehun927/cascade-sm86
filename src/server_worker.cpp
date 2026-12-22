@@ -16,7 +16,9 @@
 #include <deque>
 #include <fstream>
 #include <iostream>
+#include <limits>
 #include <mutex>
+#include <random>
 #include <set>
 #include <sstream>
 #include <stdexcept>
@@ -591,6 +593,26 @@ int run_serve_worker(int argc, char** argv) {
             std::fflush(proto_fp);
             std::fprintf(stderr, "[serve-worker] ERROR id=%s: %s\n", req_id.c_str(), e.what());
             std::fflush(stderr);
+
+            // Detect sticky/fatal CUDA context errors so /health flips to 503 instead of returning 200 OK
+            // while every subsequent request fails with 500. Use _Exit(2) to avoid deadlocking on reader_thread
+            // (blocked in std::getline(cin)) or running CUDA destructors on a poisoned context.
+            const cudaError_t last_err = cudaGetLastError();
+            const cudaError_t sync_err = cudaDeviceSynchronize();
+            const cudaError_t sticky_err = (sync_err != cudaSuccess) ? sync_err : last_err;
+            const bool fatal_cuda =
+                (sticky_err != cudaSuccess) ||
+                (std::strstr(e.what(), "CUDA error") != nullptr) ||
+                (std::strstr(e.what(), "cuBLAS error") != nullptr);
+            if (fatal_cuda) {
+                std::fprintf(stderr,
+                             "[serve-worker] FATAL CUDA/device error (last=%s, sync=%s); "
+                             "exiting worker non-zero so /health flips to 503\n",
+                             cudaGetErrorString(last_err), cudaGetErrorString(sync_err));
+                std::fflush(stderr);
+                std::fclose(proto_fp);
+                std::_Exit(2);
+            }
         }
     }
 
@@ -759,7 +781,37 @@ int run_test_guardrails() {
         std::printf("[test-guardrails] frequency_penalty=0.4 / presence_penalty=0.2 logit shift & greedy flip: PASS\n");
     }
 
-    std::printf("[test-guardrails] ALL 5 C++ GUARDRAIL CORE CHECKS PASS\n");
+    // 6. Non-finite logit detection in sample_next_token_f32 (must throw instead of returning token 0)
+    {
+        std::mt19937_64 rng(42);
+        const float qnan = std::numeric_limits<float>::quiet_NaN();
+        const float pinf = std::numeric_limits<float>::infinity();
+        const float ninf = -std::numeric_limits<float>::infinity();
+
+        // Finite logits succeed normally
+        std::vector<float> ok_logits = {-1.0f, 2.5f, 9.0f, 1.0f};
+        check(sample_next_token_f32(ok_logits, 0.0f, 1.0f, rng) == 2, "finite greedy argmax mismatch");
+
+        auto expect_throws = [&](const std::vector<float>& bad, float temp, float top_p, const char* label) {
+            bool threw = false;
+            try {
+                (void)sample_next_token_f32(bad, temp, top_p, rng);
+            } catch (const std::runtime_error&) {
+                threw = true;
+            }
+            check(threw, label);
+        };
+        expect_throws({qnan, qnan, qnan, qnan}, 0.0f, 1.0f, "all-NaN greedy must throw");
+        expect_throws({1.0f, qnan, 2.0f, 0.5f}, 0.0f, 1.0f, "single-NaN greedy must throw");
+        expect_throws({1.0f, pinf, 2.0f, 0.5f}, 0.0f, 1.0f, "+Inf greedy must throw");
+        expect_throws({1.0f, ninf, 2.0f, 0.5f}, 0.0f, 1.0f, "-Inf greedy must throw");
+        expect_throws({qnan, qnan, qnan, qnan}, 0.7f, 0.9f, "all-NaN stochastic must throw");
+        expect_throws({1.0f, qnan, 2.0f, 0.5f}, 0.7f, 0.9f, "single-NaN stochastic must throw");
+        expect_throws({1.0f, pinf, 2.0f, 0.5f}, 0.7f, 1.0f, "+Inf stochastic must throw");
+        std::printf("[test-guardrails] Non-finite logit abort (NaN/+Inf/-Inf greedy & stochastic): PASS\n");
+    }
+
+    std::printf("[test-guardrails] ALL 6 C++ GUARDRAIL CORE CHECKS PASS\n");
     return 0;
 }
 

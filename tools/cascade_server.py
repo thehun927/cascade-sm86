@@ -896,8 +896,9 @@ class CascadeRequestHandler(BaseHTTPRequestHandler):
 
         if path in ("/slots", "/v1/slots"):
             st = ctx.worker.status()
+            code = 200 if st["ready"] else 503
             self._send_json(
-                200,
+                code,
                 [
                     {
                         "id": 0,

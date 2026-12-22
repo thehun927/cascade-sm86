@@ -14,6 +14,7 @@ Design invariants:
 from __future__ import annotations
 
 import argparse
+import collections
 import json
 import math
 import os
@@ -22,6 +23,7 @@ import re
 import select
 import signal
 import socket
+import struct
 import subprocess
 import sys
 import threading
@@ -46,6 +48,16 @@ DEFAULT_MODEL = ROOT / "models/cascade3_iq4nl_qcore_mambaq8.c3k"
 DEFAULT_TOKENIZER = ROOT / "models/Nemotron-Labs-Cascade-3-30B-A3B"
 DEFAULT_EOS_IDS = [11, 2]
 ALLOWED_CHAT_TEMPLATE_KWARGS = frozenset({"enable_thinking", "truncate_history_thinking", "render_tool_as_user"})
+INT32_MAX = (1 << 31) - 1
+INT64_MIN = -(1 << 63)
+INT64_MAX = (1 << 63) - 1
+TEMP_MIN = 0.0
+TEMP_MAX = 2.0
+PENALTY_MIN = -2.0
+PENALTY_MAX = 2.0
+REPEAT_WINDOW_MAX = 65536
+REPEAT_COUNT_MAX = 1024
+REPEAT_MAX_PERIOD_MAX = 65536
 
 
 class PayloadTooLargeError(Exception):
@@ -180,21 +192,56 @@ def _parse_finite_float(val: Any, name: str) -> float:
     return f
 
 
-def _parse_int_param(val: Any, name: str) -> int:
+def _parse_finite_f32(
+    val: Any,
+    name: str,
+    lo: float,
+    hi: float,
+    *,
+    lo_exclusive: bool = False,
+) -> float:
+    f = _parse_finite_float(val, name)
+    try:
+        f32 = struct.unpack("!f", struct.pack("!f", f))[0]
+    except OverflowError as exc:
+        raise ValueError(f"{name} out of float32 range") from exc
+    if not math.isfinite(f32):
+        raise ValueError(f"{name} must be finite in float32")
+    if lo_exclusive:
+        if not (f > lo and f <= hi and f32 > lo and f32 <= hi):
+            raise ValueError(f"{name} must be in ({lo}, {hi}] (float32)")
+    else:
+        if not (lo <= f <= hi and lo <= f32 <= hi):
+            raise ValueError(f"{name} must be in [{lo}, {hi}] (float32)")
+    return f
+
+
+def _parse_int_param(
+    val: Any,
+    name: str,
+    min_val: int | None = None,
+    max_val: int | None = None,
+) -> int:
     if isinstance(val, bool):
         raise ValueError(f"{name} must be an integer, not boolean")
     if isinstance(val, int):
-        return val
-    if isinstance(val, float):
+        out = val
+    elif isinstance(val, float):
         if not math.isfinite(val) or not val.is_integer():
             raise ValueError(f"{name} must be an integer")
-        return int(val)
-    if isinstance(val, str):
+        out = int(val)
+    elif isinstance(val, str):
         try:
-            return int(val.strip())
+            out = int(val.strip())
         except ValueError as exc:
             raise ValueError(f"{name} must be an integer") from exc
-    raise ValueError(f"{name} must be an integer")
+    else:
+        raise ValueError(f"{name} must be an integer")
+    if min_val is not None and out < min_val:
+        raise ValueError(f"{name} must be >= {min_val}")
+    if max_val is not None and out > max_val:
+        raise ValueError(f"{name} must be <= {max_val}")
+    return out
 
 
 def normalize_messages_for_template(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -347,7 +394,7 @@ def is_socket_disconnected(sock: socket.socket | None) -> bool:
         return True
 
 
-@dataclass
+@dataclass(eq=False)
 class WorkItem:
     req_id: str
     payload: dict[str, Any]
@@ -372,8 +419,9 @@ class EngineWorkerManager:
         self.args = args
         self.max_queue_depth = int(getattr(args, "max_queue_depth", 64))
         self._lock = threading.Lock()
+        self._cv = threading.Condition(self._lock)
         self._stdin_lock = threading.Lock()
-        self._queue: queue.Queue[WorkItem | None] = queue.Queue()
+        self._queue: collections.deque[WorkItem] = collections.deque()
         self._proc: subprocess.Popen[str] | None = None
         self._dispatch_thread: threading.Thread | None = None
         self._shutdown = False
@@ -470,13 +518,14 @@ class EngineWorkerManager:
         endpoint: str = "",
     ) -> WorkItem:
         item = WorkItem(req_id=req_id, payload=payload, stream=stream, endpoint=endpoint, conn=conn)
-        with self._lock:
+        with self._cv:
             if self._shutdown or self._proc is None or self._proc.poll() is not None:
                 raise RuntimeError("Engine worker is not running")
-            if self.max_queue_depth > 0 and self.queued_count >= self.max_queue_depth:
-                raise QueueFullError(f"Server queue full ({self.queued_count}/{self.max_queue_depth})")
-            self.queued_count += 1
-        self._queue.put(item)
+            if self.max_queue_depth > 0 and len(self._queue) >= self.max_queue_depth:
+                raise QueueFullError(f"Server queue full ({len(self._queue)}/{self.max_queue_depth})")
+            self._queue.append(item)
+            self.queued_count = len(self._queue)
+            self._cv.notify()
         return item
 
     def _write_worker_cmd(self, obj: dict[str, Any]) -> None:
@@ -489,17 +538,38 @@ class EngineWorkerManager:
                 self._proc.stdin.flush()
 
     def request_cancel(self, item: WorkItem, reason: str = "disconnected") -> None:
-        """Mark request cancelled; drop immediately if queued or send cancel command if in-flight."""
+        """Mark request cancelled; remove immediately if queued or send cancel command if in-flight."""
         if not item.cancel_reason:
             item.cancel_reason = reason
         item.cancel_event.set()
         send_worker_cancel = False
-        with self._lock:
+        removed_from_queue = False
+        dropped_prompt_tokens = 0
+        with self._cv:
             if not item.dequeued and not item.cancelled_while_queued:
                 item.cancelled_while_queued = True
-                self.queued_count = max(0, self.queued_count - 1)
+                for idx, q_item in enumerate(self._queue):
+                    if q_item is item:
+                        del self._queue[idx]
+                        removed_from_queue = True
+                        break
+                self.queued_count = len(self._queue)
+                dropped_prompt_tokens = len(item.payload.get("input_ids", []))
+                item.payload = {}
+                item.conn = None
             elif self._active_req_id == item.req_id:
                 send_worker_cancel = True
+        if removed_from_queue:
+            queued_s = time.monotonic() - item.enqueued_at
+            print(
+                f"[sluice-req] dropped_disconnected: id={item.req_id} endpoint={item.endpoint} "
+                f"prompt_tokens={dropped_prompt_tokens} queued_s={queued_s:.2f}",
+                file=sys.stderr,
+                flush=True,
+            )
+            item.error = "Client disconnected while queued"
+            item.tok_queue.put(None)
+            item.done_event.set()
         if send_worker_cancel:
             try:
                 self._write_worker_cmd({"cmd": "cancel", "id": item.req_id})
@@ -509,17 +579,32 @@ class EngineWorkerManager:
     def _dispatch_loop(self) -> None:
         assert self._proc is not None and self._proc.stdin is not None and self._proc.stdout is not None
         while True:
-            item = self._queue.get()
-            if item is None:
-                return
             dropped = False
-            with self._lock:
+            dropped_prompt_tokens = 0
+            with self._cv:
+                while not self._queue and not self._shutdown:
+                    self._cv.wait()
+                if self._shutdown and not self._queue:
+                    return
+                if self._shutdown:
+                    item = self._queue.popleft()
+                    self.queued_count = len(self._queue)
+                    item.dequeued = True
+                    item.payload = {}
+                    item.conn = None
+                    item.error = "Server shutting down"
+                    item.tok_queue.put(None)
+                    item.done_event.set()
+                    continue
+                item = self._queue.popleft()
+                self.queued_count = len(self._queue)
                 item.dequeued = True
-                if not item.cancelled_while_queued:
-                    self.queued_count = max(0, self.queued_count - 1)
                 if item.cancel_event.is_set() or is_socket_disconnected(item.conn):
                     item.cancel_event.set()
                     dropped = True
+                    dropped_prompt_tokens = len(item.payload.get("input_ids", []))
+                    item.payload = {}
+                    item.conn = None
                 else:
                     self.busy = True
                     self._active_req_id = item.req_id
@@ -535,7 +620,7 @@ class EngineWorkerManager:
                 queued_s = time.monotonic() - item.enqueued_at
                 print(
                     f"[sluice-req] dropped_disconnected: id={item.req_id} endpoint={item.endpoint} "
-                    f"prompt_tokens={len(item.payload.get('input_ids', []))} queued_s={queued_s:.2f}",
+                    f"prompt_tokens={dropped_prompt_tokens} queued_s={queued_s:.2f}",
                     file=sys.stderr,
                     flush=True,
                 )
@@ -604,10 +689,10 @@ class EngineWorkerManager:
                     self.requests_served += 1
 
     def stop(self) -> None:
-        with self._lock:
+        with self._cv:
             self._shutdown = True
             self.ready = False
-        self._queue.put(None)
+            self._cv.notify_all()
         if self._proc is not None and self._proc.poll() is None:
             try:
                 self._write_worker_cmd({"cmd": "shutdown"})
@@ -933,15 +1018,11 @@ class CascadeRequestHandler(BaseHTTPRequestHandler):
         raw_mt = body.get("max_tokens")
         req_max: int | None = None
         if raw_mct is not None:
-            val_mct = _parse_int_param(raw_mct, "max_completion_tokens")
-            if val_mct < 0:
-                raise ValueError("max_completion_tokens must be >= 0")
+            val_mct = _parse_int_param(raw_mct, "max_completion_tokens", 0, INT32_MAX)
             if val_mct > 0:
                 req_max = val_mct
         if req_max is None and raw_mt is not None:
-            val_mt = _parse_int_param(raw_mt, "max_tokens")
-            if val_mt < 0:
-                raise ValueError("max_tokens must be >= 0")
+            val_mt = _parse_int_param(raw_mt, "max_tokens", 0, INT32_MAX)
             if val_mt > 0:
                 req_max = val_mt
         if req_max is None:
@@ -953,44 +1034,45 @@ class CascadeRequestHandler(BaseHTTPRequestHandler):
 
         # Greedy when temperature is 0 or absent (owner directive)
         temp_val = body.get("temperature")
-        temperature = 0.0 if temp_val is None else _parse_finite_float(temp_val, "temperature")
-        if temperature < 0.0:
-            raise ValueError("temperature must be >= 0")
+        temperature = 0.0 if temp_val is None else _parse_finite_f32(temp_val, "temperature", TEMP_MIN, TEMP_MAX)
 
         top_p_val = body.get("top_p")
-        top_p = 1.0 if top_p_val is None else _parse_finite_float(top_p_val, "top_p")
-        if top_p <= 0.0 or top_p > 1.0:
-            raise ValueError("top_p must be in (0, 1]")
+        top_p = 1.0 if top_p_val is None else _parse_finite_f32(top_p_val, "top_p", 0.0, 1.0, lo_exclusive=True)
 
         has_seed = body.get("seed") is not None
-        seed = _parse_int_param(body["seed"], "seed") if has_seed else 0
-        if has_seed and (seed < -(1 << 63) or seed > (1 << 63) - 1):
-            raise ValueError("seed out of signed 64-bit integer range")
+        seed = _parse_int_param(body["seed"], "seed", INT64_MIN, INT64_MAX) if has_seed else 0
 
         fp_val = body.get("frequency_penalty")
-        frequency_penalty = 0.0 if fp_val is None else _parse_finite_float(fp_val, "frequency_penalty")
-        if frequency_penalty < -2.0 or frequency_penalty > 2.0:
-            raise ValueError("frequency_penalty must be in [-2.0, 2.0]")
+        frequency_penalty = (
+            0.0 if fp_val is None else _parse_finite_f32(fp_val, "frequency_penalty", PENALTY_MIN, PENALTY_MAX)
+        )
 
         pp_val = body.get("presence_penalty")
-        presence_penalty = 0.0 if pp_val is None else _parse_finite_float(pp_val, "presence_penalty")
-        if presence_penalty < -2.0 or presence_penalty > 2.0:
-            raise ValueError("presence_penalty must be in [-2.0, 2.0]")
-
-        return (
-            {
-                "max_tokens": max_tokens,
-                "temperature": temperature,
-                "top_p": top_p,
-                "frequency_penalty": frequency_penalty,
-                "presence_penalty": presence_penalty,
-                "has_seed": has_seed,
-                "seed": seed,
-                "eos_ids": DEFAULT_EOS_IDS,
-                "clear_expert_cache": True,
-            },
-            cap_source,
+        presence_penalty = (
+            0.0 if pp_val is None else _parse_finite_f32(pp_val, "presence_penalty", PENALTY_MIN, PENALTY_MAX)
         )
+
+        params_out: dict[str, Any] = {
+            "max_tokens": max_tokens,
+            "temperature": temperature,
+            "top_p": top_p,
+            "frequency_penalty": frequency_penalty,
+            "presence_penalty": presence_penalty,
+            "has_seed": has_seed,
+            "seed": seed,
+            "eos_ids": DEFAULT_EOS_IDS,
+            "clear_expert_cache": True,
+        }
+        if body.get("repeat_window") is not None:
+            params_out["repeat_window"] = _parse_int_param(body["repeat_window"], "repeat_window", 0, REPEAT_WINDOW_MAX)
+        if body.get("repeat_count") is not None:
+            params_out["repeat_count"] = _parse_int_param(body["repeat_count"], "repeat_count", 0, REPEAT_COUNT_MAX)
+        if body.get("repeat_max_period") is not None:
+            params_out["repeat_max_period"] = _parse_int_param(
+                body["repeat_max_period"], "repeat_max_period", 0, REPEAT_MAX_PERIOD_MAX
+            )
+
+        return params_out, cap_source
 
     def _handle_chat_completions(self) -> None:
         ctx: CascadeServerContext = self.server.ctx  # type: ignore[attr-defined]
@@ -1262,14 +1344,21 @@ class CascadeRequestHandler(BaseHTTPRequestHandler):
         so_far: list[int] = []
         reasoning_emitted = 0
         content_emitted = 0
-        in_tool = False
-        tool_buf = ""
+        final_text = ""
         stop_triggered = False
         max_stop_len = max((len(s) for s in stop_seqs), default=0)
         toks_seen = 0
 
+        def extract_after_think(text: str) -> str:
+            if enable_thinking:
+                think_end = text.find("</think>")
+                if think_end == -1:
+                    return ""
+                return text[think_end + len("</think>"):].lstrip("\n")
+            return text
+
         def emit_chat_progress(effective_text: str, final: bool) -> bool:
-            nonlocal reasoning_emitted, content_emitted, in_tool, tool_buf
+            nonlocal reasoning_emitted, content_emitted
             holdback = 0 if final else max_stop_len
             global_safe_end = len(effective_text) if holdback == 0 else max(0, len(effective_text) - holdback)
 
@@ -1321,8 +1410,6 @@ class CascadeRequestHandler(BaseHTTPRequestHandler):
                 content_emitted = safe_pre_end
                 if not self._write_sse(make_chunk({"content": chunk_c})):
                     return False
-            in_tool = True
-            tool_buf = after_think[tc_rel:]
             return True
 
         while True:
@@ -1348,6 +1435,7 @@ class CascadeRequestHandler(BaseHTTPRequestHandler):
                 cut_text, hit = apply_stop_strings(decoded, stop_seqs)
                 if hit:
                     stop_triggered = True
+                    final_text = cut_text
                     if not emit_chat_progress(cut_text, final=True):
                         ctx.worker.request_cancel(item, reason="disconnected")
                         return
@@ -1379,24 +1467,31 @@ class CascadeRequestHandler(BaseHTTPRequestHandler):
             decoded, hit = apply_stop_strings(decoded, stop_seqs)
             if hit:
                 stop_triggered = True
+            final_text = decoded
             emit_chat_progress(decoded, final=True)
 
+        # Reconstruct final tool-call state exclusively from stop-truncated final_text
+        # so no tool state can ever leak from text removed by a stop match.
         tool_calls: list[dict[str, Any]] = []
-        if in_tool and tool_buf:
-            leftover, tool_calls = parse_tool_calls(tool_buf, tools)
-            if leftover:
-                self._write_sse(make_chunk({"content": leftover}))
-            if tool_calls:
-                delta_tcs = [
-                    {
-                        "index": idx,
-                        "id": tc["id"],
-                        "type": tc["type"],
-                        "function": tc["function"],
-                    }
-                    for idx, tc in enumerate(tool_calls)
-                ]
-                self._write_sse(make_chunk({"tool_calls": delta_tcs}))
+        final_after_think = extract_after_think(final_text)
+        if final_after_think:
+            tc_rel = final_after_think.find("<tool_call>")
+            if tc_rel != -1:
+                tool_buf = final_after_think[tc_rel:]
+                leftover, tool_calls = parse_tool_calls(tool_buf, tools)
+                if leftover:
+                    self._write_sse(make_chunk({"content": leftover}))
+                if tool_calls:
+                    delta_tcs = [
+                        {
+                            "index": idx,
+                            "id": tc["id"],
+                            "type": tc["type"],
+                            "function": tc["function"],
+                        }
+                        for idx, tc in enumerate(tool_calls)
+                    ]
+                    self._write_sse(make_chunk({"tool_calls": delta_tcs}))
 
         res = item.result or {}
         w_stop = res.get("stop_reason", "length")

@@ -365,7 +365,9 @@ class EngineWorkerManager:
             cur = None
             if self.busy and self._current is not None:
                 cur = {
+                    "phase": self._current["phase"],
                     "prompt_tokens": self._current["prompt_tokens"],
+                    "prefill_tokens_done": self._current["prefill_tokens_done"],
                     "completion_tokens_so_far": self._current["completion_tokens_so_far"],
                     "elapsed_s": round(time.monotonic() - self._current["started_monotonic"], 2),
                     "max_tokens": self._current["max_tokens"],
@@ -441,7 +443,9 @@ class EngineWorkerManager:
                     self.busy = True
                     self._active_req_id = item.req_id
                     self._current = {
+                        "phase": "prefill",
                         "prompt_tokens": len(item.payload.get("input_ids", [])),
+                        "prefill_tokens_done": 0,
                         "completion_tokens_so_far": 0,
                         "started_monotonic": time.monotonic(),
                         "max_tokens": int(item.payload.get("max_tokens", 0)),
@@ -472,15 +476,23 @@ class EngineWorkerManager:
                         step = int(msg.get("step", -1))
                         with self._lock:
                             if self._current is not None:
+                                self._current["phase"] = "decode"
+                                self._current["prefill_tokens_done"] = self._current["prompt_tokens"]
                                 self._current["completion_tokens_so_far"] = (
                                     step + 1 if step >= 0 else self._current["completion_tokens_so_far"] + 1
                                 )
                         item.tok_queue.put(int(msg["tok"]))
                     elif ev == "progress":
-                        done_n = int(msg.get("completion_tokens", 0))
                         with self._lock:
                             if self._current is not None:
-                                self._current["completion_tokens_so_far"] = done_n
+                                if msg.get("phase") == "prefill":
+                                    self._current["phase"] = "prefill"
+                                    self._current["prefill_tokens_done"] = int(msg.get("prefill_tokens_done", 0))
+                                else:
+                                    done_n = int(msg.get("completion_tokens", 0))
+                                    self._current["phase"] = "decode"
+                                    self._current["prefill_tokens_done"] = self._current["prompt_tokens"]
+                                    self._current["completion_tokens_so_far"] = done_n
                     elif ev == "done":
                         item.result = msg
                         if msg.get("cancelled") or msg.get("stop_reason") == "cancelled":

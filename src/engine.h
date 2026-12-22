@@ -7,6 +7,7 @@
 #include "runtime_state.h"
 #include "safetensors_loader.h"
 
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <functional>
@@ -205,7 +206,9 @@ public:
     void forward_tokens(const int32_t* h_token_ids, int T,
                         std::vector<float>& h_last_logits_out,
                         double* out_mean_nll = nullptr,
-                        const ForwardHooks* hooks = nullptr);
+                        const ForwardHooks* hooks = nullptr,
+                        const std::atomic<bool>* cancel_flag = nullptr,
+                        const std::function<void(int, int)>& on_prefill_progress = nullptr);
 
     // Fast single-token greedy decode step (zero per-token host allocations; returns greedy argmax token ID directly;
     // optionally copies FP32 logits if h_logits_out != nullptr).
@@ -220,9 +223,13 @@ public:
     // High-level single-sequence generation (prefill + decode loop).
     // Greedy (temperature <= 0) stays on the CUDA-graphed decode_step_greedy(..., nullptr) fast path.
     // Optional on_token(token_id, step_idx) runs per non-EOS generated token; returning false stops early ("stop").
+    // Optional cancel_flag is polled between prefill chunks/layers/spans; optional on_prefill_progress(done, total)
+    // reports prefill progress during long prompts.
     GenerateResult generate(const std::vector<int32_t>& prompt_ids,
                             const GenerateParams& params,
-                            const std::function<bool(int32_t, int)>& on_token = nullptr);
+                            const std::function<bool(int32_t, int)>& on_token = nullptr,
+                            const std::atomic<bool>* cancel_flag = nullptr,
+                            const std::function<void(int, int)>& on_prefill_progress = nullptr);
 
     // Prefill-frequency cache seeding (populates VRAM SLRU cache from recency-weighted prefill routing counts)
     int seed_cache_from_prefill();
@@ -270,7 +277,10 @@ private:
     void forward_moe_verify_readonly(int layer_idx, int eslot, int B, const bf16_t* d_x_in, bf16_t* d_x_out);
     bool forward_tokens_spanned(const int32_t* h_token_ids, int T,
                                 std::vector<float>& h_last_logits_out,
-                                double* out_mean_nll);
+                                double* out_mean_nll,
+                                const std::atomic<bool>* cancel_flag,
+                                const std::function<void(int, int)>& on_prefill_progress,
+                                bool* out_cancelled);
     void ensure_span_host_buffers(int span_tokens);
     void launch_iq4_linear_bf16(const bf16_t* d_x, const Iq4DeviceMatrix& w, bf16_t* d_y,
                                 int T, int N, int K, bool fuse_relu2 = false, const bf16_t* residual = nullptr);

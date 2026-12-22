@@ -2511,9 +2511,20 @@ void CascadeEngine::ensure_span_host_buffers(int span_tokens) {
 
 bool CascadeEngine::forward_tokens_spanned(const int32_t* h_token_ids, int T,
                                            std::vector<float>& h_last_logits_out,
-                                           double* out_mean_nll) {
+                                           double* out_mean_nll,
+                                           const std::atomic<bool>* cancel_flag,
+                                           const std::function<void(int, int)>& on_prefill_progress,
+                                           bool* out_cancelled) {
+    if (out_cancelled != nullptr) *out_cancelled = false;
+    auto is_cancelled = [&]() -> bool {
+        return cancel_flag != nullptr && cancel_flag->load(std::memory_order_acquire);
+    };
     if (opts_.disable_span_prefill || T < 128 || !weights_->experts_are_iq4() || !expert_cache_.enabled()) {
         return false;
+    }
+    if (is_cancelled()) {
+        if (out_cancelled != nullptr) *out_cancelled = true;
+        return true;
     }
 
     const auto& cfg = weights_->config();
@@ -2591,6 +2602,32 @@ bool CascadeEngine::forward_tokens_spanned(const int32_t* h_token_ids, int T,
         expert_cache_.return_from_prefill();
         return false;
     }
+
+    // RAII guard ensures all three streams sync and expert_cache_.return_from_prefill()
+    // ALWAYS runs on normal exit, cancellation, or exception unwind.
+    struct PrefillArenaGuard {
+        CascadeEngine* self;
+        bool active = true;
+        void release_clean() {
+            if (!active) return;
+            active = false;
+            CUDA_CHECK(cudaStreamSynchronize(self->h2d_stream_));
+            CUDA_CHECK(cudaStreamSynchronize(self->d2h_stream_));
+            CUDA_CHECK(cudaStreamSynchronize(self->compute_stream_));
+            self->expert_cache_.return_from_prefill();
+            self->needs_seed_ = true;
+        }
+        ~PrefillArenaGuard() {
+            if (!active) return;
+            active = false;
+            cudaStreamSynchronize(self->h2d_stream_);
+            cudaStreamSynchronize(self->d2h_stream_);
+            cudaStreamSynchronize(self->compute_stream_);
+            self->expert_cache_.return_from_prefill();
+            self->needs_seed_ = true;
+        }
+    } arena_guard{this, true};
+
     ensure_span_host_buffers(chosen_span);
 
     // Slice borrowed buffers sequentially from fixed-VA arena (256-byte aligned; reserved_tail untouched!)
@@ -2675,6 +2712,11 @@ bool CascadeEngine::forward_tokens_spanned(const int32_t* h_token_ids, int T,
     start_bank_prefetch(cur_bank, 0);
 
     for (int span_off = 0; span_off < T; span_off += chosen_span) {
+        if (is_cancelled()) {
+            arena_guard.release_clean();
+            if (out_cancelled != nullptr) *out_cancelled = true;
+            return true;
+        }
         const int span_T = std::min(chosen_span, T - span_off);
         const bool is_last_span = (span_off + span_T == T);
 
@@ -2685,6 +2727,11 @@ bool CascadeEngine::forward_tokens_spanned(const int32_t* h_token_ids, int T,
         // When embeddings live on host, forward_embeddings stages through single h_emb_stage_, so wait
         // for each async H2D copy to finish before the CPU overwrites h_emb_stage_ for the next chunk!
         for (int c0 = 0; c0 < span_T; c0 += max_chunk_tokens_) {
+            if (is_cancelled()) {
+                arena_guard.release_clean();
+                if (out_cancelled != nullptr) *out_cancelled = true;
+                return true;
+            }
             const int cT = std::min(max_chunk_tokens_, span_T - c0);
             forward_embeddings(h_token_ids + span_off + c0, cT, d_cur + static_cast<int64_t>(c0) * H);
             if (weights_->embeddings_on_host() && c0 + cT < span_T) {
@@ -2693,6 +2740,11 @@ bool CascadeEngine::forward_tokens_spanned(const int32_t* h_token_ids, int T,
         }
 
         for (int lidx = 0; lidx < cfg.num_hidden_layers; ++lidx) {
+            if (is_cancelled()) {
+                arena_guard.release_clean();
+                if (out_cancelled != nullptr) *out_cancelled = true;
+                return true;
+            }
             const LayerType lt = cfg.layer_types[lidx];
             const auto& lw = weights_->layers[lidx];
 
@@ -2757,7 +2809,6 @@ bool CascadeEngine::forward_tokens_spanned(const int32_t* h_token_ids, int T,
                         const int cT = std::min(max_chunk_tokens_, span_T - c0);
                         const int past_len = state_.attn_seq_len(aslot);
                         if (past_len + cT > state_.max_seq_len()) {
-                            expert_cache_.return_from_prefill();
                             throw std::runtime_error("forward_tokens_spanned: KV cache overflow");
                         }
                         const bf16_t* x_in = d_cur + static_cast<int64_t>(c0) * H;
@@ -2973,6 +3024,19 @@ bool CascadeEngine::forward_tokens_spanned(const int32_t* h_token_ids, int T,
                 kernels::add_residual_bf16(d_cur, d_nxt, d_nxt, static_cast<int64_t>(span_T) * H, compute_stream_);
             }
             std::swap(d_cur, d_nxt);
+            if (on_prefill_progress && ((lidx & 3) == 3)) {
+                const int est_done = span_off + (span_T * (lidx + 1)) / cfg.num_hidden_layers;
+                on_prefill_progress(est_done, T);
+            }
+        }
+
+        if (is_cancelled()) {
+            arena_guard.release_clean();
+            if (out_cancelled != nullptr) *out_cancelled = true;
+            return true;
+        }
+        if (on_prefill_progress) {
+            on_prefill_progress(span_off + span_T, T);
         }
 
         // Final norm + optional NLL + last logits (d_exp_w_f32_ sits untouched in reserved_tail!)
@@ -3043,25 +3107,31 @@ bool CascadeEngine::forward_tokens_spanned(const int32_t* h_token_ids, int T,
     }
 
     // Return borrowed fixed-VA arena cleanly to ExpertCache for decode seeding
-    CUDA_CHECK(cudaStreamSynchronize(h2d_stream_));
-    CUDA_CHECK(cudaStreamSynchronize(d2h_stream_));
-    CUDA_CHECK(cudaStreamSynchronize(compute_stream_));
-    expert_cache_.return_from_prefill();
-    needs_seed_ = true;
+    arena_guard.release_clean();
     return true;
 }
 
 void CascadeEngine::forward_tokens(const int32_t* h_token_ids, int T,
                                    std::vector<float>& h_last_logits_out,
                                    double* out_mean_nll,
-                                   const ForwardHooks* hooks) {
+                                   const ForwardHooks* hooks,
+                                   const std::atomic<bool>* cancel_flag,
+                                   const std::function<void(int, int)>& on_prefill_progress) {
     if (T <= 0) {
         throw std::runtime_error("forward_tokens: T must be positive");
+    }
+    auto is_cancelled = [&]() -> bool {
+        return cancel_flag != nullptr && cancel_flag->load(std::memory_order_acquire);
+    };
+    if (is_cancelled()) {
+        h_last_logits_out.clear();
+        return;
     }
 
     // Fast streaming / CUDA-graphed path for T==1 decode in .c3k mode (when no debug hooks or NLL requested)
     if (T == 1 && hooks == nullptr && out_mean_nll == nullptr && weights_->experts_are_iq4()) {
         decode_step_greedy(h_token_ids[0], &h_last_logits_out);
+        if (on_prefill_progress) on_prefill_progress(1, 1);
         return;
     }
 
@@ -3082,7 +3152,14 @@ void CascadeEngine::forward_tokens(const int32_t* h_token_ids, int T,
     }
 
     // Wide-span multi-chunk prefill via fixed-VA elastic cache borrow & double-buffered layer-ahead banks
-    if (hooks == nullptr && forward_tokens_spanned(h_token_ids, T, h_last_logits_out, out_mean_nll)) {
+    bool spanned_cancelled = false;
+    if (hooks == nullptr &&
+        forward_tokens_spanned(h_token_ids, T, h_last_logits_out, out_mean_nll,
+                               cancel_flag, on_prefill_progress, &spanned_cancelled)) {
+        if (spanned_cancelled || is_cancelled()) {
+            h_last_logits_out.clear();
+            return;
+        }
         if (T > 1 && weights_->experts_are_iq4() &&
             expert_cache_.enabled() && opts_.auto_seed_cache && needs_seed_) {
             seed_cache_from_prefill();
@@ -3102,6 +3179,10 @@ void CascadeEngine::forward_tokens(const int32_t* h_token_ids, int T,
     }
 
     for (int offset = 0; offset < T; offset += max_chunk_tokens_) {
+        if (is_cancelled()) {
+            h_last_logits_out.clear();
+            return;
+        }
         const int cT = std::min(max_chunk_tokens_, T - offset);
         const bool is_last_chunk = (offset + cT == T);
 
@@ -3115,6 +3196,11 @@ void CascadeEngine::forward_tokens(const int32_t* h_token_ids, int T,
         }
 
         for (int lidx = 0; lidx < cfg.num_hidden_layers; ++lidx) {
+            if (is_cancelled()) {
+                CUDA_CHECK(cudaStreamSynchronize(compute_stream_));
+                h_last_logits_out.clear();
+                return;
+            }
             const LayerType lt = cfg.layer_types[lidx];
             if (lt == LayerType::Mamba2) {
                 forward_mamba_layer(lidx, d_cur, cT, d_nxt);
@@ -3189,10 +3275,19 @@ void CascadeEngine::forward_tokens(const int32_t* h_token_ids, int T,
                                        static_cast<size_t>(V) * sizeof(float), cudaMemcpyDeviceToHost, compute_stream_));
             CUDA_CHECK(cudaStreamSynchronize(compute_stream_));
         }
+
+        if (on_prefill_progress) {
+            on_prefill_progress(offset + cT, T);
+        }
     }
 
     if (out_mean_nll != nullptr) {
         *out_mean_nll = (nll_count > 0) ? (nll_sum / static_cast<double>(nll_count)) : 0.0;
+    }
+
+    if (is_cancelled()) {
+        h_last_logits_out.clear();
+        return;
     }
 
     // Step 6c: Automatic recency-weighted SLRU cache seeding at prefill -> decode transition when cache is cold
@@ -3461,7 +3556,9 @@ int NgramDrafter::propose(int32_t out_draft[kDraftK], int min_n_override) const 
 
 GenerateResult CascadeEngine::generate(const std::vector<int32_t>& prompt_ids,
                                        const GenerateParams& params,
-                                       const std::function<bool(int32_t, int)>& on_token) {
+                                       const std::function<bool(int32_t, int)>& on_token,
+                                       const std::atomic<bool>* cancel_flag,
+                                       const std::function<void(int, int)>& on_prefill_progress) {
     if (weights_ == nullptr) {
         throw std::runtime_error("generate: engine not initialized");
     }
@@ -3503,13 +3600,28 @@ GenerateResult CascadeEngine::generate(const std::vector<int32_t>& prompt_ids,
     reset_state(params.clear_expert_cache);
     reset_decode_stats();
 
+    if (cancel_flag != nullptr && cancel_flag->load(std::memory_order_acquire)) {
+        res.stop_reason = "cancelled";
+        res.completion_tokens = 0;
+        return res;
+    }
+    if (on_prefill_progress) {
+        on_prefill_progress(0, T);
+    }
+
     std::vector<float> logits;
     const auto t_pf0 = std::chrono::steady_clock::now();
-    forward_tokens(prompt_ids.data(), T, logits, nullptr, nullptr);
+    forward_tokens(prompt_ids.data(), T, logits, nullptr, nullptr, cancel_flag, on_prefill_progress);
     const double pf_wall_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_pf0).count();
     res.seed_s = last_seed_s();
     res.prefill_s = std::max(1e-9, pf_wall_s - res.seed_s);
     res.prefill_tps = static_cast<double>(T) / res.prefill_s;
+
+    if ((cancel_flag != nullptr && cancel_flag->load(std::memory_order_acquire)) || logits.empty()) {
+        res.stop_reason = "cancelled";
+        res.completion_tokens = 0;
+        return res;
+    }
 
     const bool greedy = (params.temperature <= 0.0f);
     const bool has_penalties = (params.frequency_penalty != 0.0f || params.presence_penalty != 0.0f);

@@ -515,7 +515,25 @@ int run_serve_worker(int argc, char** argv) {
                 };
             }
 
-            const auto res = engine.generate(input_ids, gparams, on_tok);
+            int last_pf_reported = -1;
+            auto on_prefill_progress = [&](int done_toks, int total_toks) {
+                if (cancel_active.load(std::memory_order_acquire)) return;
+                const bool should_emit =
+                    (last_pf_reported < 0) ||
+                    (done_toks >= total_toks && done_toks > last_pf_reported) ||
+                    (done_toks - last_pf_reported >= 512);
+                if (!should_emit) return;
+                last_pf_reported = done_toks;
+                if (std::fprintf(proto_fp,
+                                 "{\"event\":\"progress\",\"id\":\"%s\",\"phase\":\"prefill\","
+                                 "\"prefill_tokens_done\":%d,\"prompt_tokens\":%d}\n",
+                                 esc_id.c_str(), done_toks, total_toks) < 0 ||
+                    std::fflush(proto_fp) != 0) {
+                    cancel_active.store(true, std::memory_order_release);
+                }
+            };
+
+            const auto res = engine.generate(input_ids, gparams, on_tok, &cancel_active, on_prefill_progress);
             const bool was_cancelled = cancel_active.load(std::memory_order_acquire);
             {
                 std::lock_guard<std::mutex> lk(q_mtx);
@@ -523,7 +541,8 @@ int run_serve_worker(int argc, char** argv) {
                 cancel_active.store(false, std::memory_order_release);
             }
             const std::string stop_reason_out =
-                (was_cancelled && res.stop_reason == "stop") ? std::string("cancelled") : res.stop_reason;
+                (was_cancelled && (res.stop_reason == "stop" || res.stop_reason == "cancelled"))
+                    ? std::string("cancelled") : res.stop_reason;
             const std::string ids_str = format_i32_array(res.generated_ids);
             std::fprintf(proto_fp,
                          "{\"event\":\"done\",\"id\":\"%s\",\"generated_ids\":%s,"

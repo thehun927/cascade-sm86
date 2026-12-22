@@ -64,6 +64,7 @@ void ExpertCache::reset_fence_metadata() {
 }
 
 void ExpertCache::clear() {
+    borrowed_for_prefill_ = false;
     std::fill(key_to_slot_.begin(), key_to_slot_.end(), -1);
     std::fill(slot_to_key_.begin(), slot_to_key_.end(), -1);
     std::fill(pinned_.begin(), pinned_.end(), 0);

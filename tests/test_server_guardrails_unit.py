@@ -106,6 +106,26 @@ THINK_TOOL_TOKS = [
     5165, 94314, 1095, 45629, 1561, 1060, 31960, 1061, 29363, 1561, 79986,
     1010, 1885, 31960, 1561, 1885, 5165, 1561, 15,
 ]
+# Round 2 Finding 1 token sequences (real Cascade-3 tokenizer IDs):
+# 907: "Thinking step.</think>\nCalling tool.<tool_call>\n<function=get_weather>\n<parameter=city>Boston</parameter>\n</function>\n</tool_call>END"
+THINK_TOOL_END_TOKS = [
+    2438, 34053, 5966, 1046, 13, 1010, 128782, 9519, 1046, 14, 1010, 1060,
+    5165, 94314, 1095, 45629, 1561, 1060, 31960, 1061, 29363, 1062, 79986,
+    1885, 31960, 1561, 1885, 5165, 1561, 15, 20378,
+]
+# 908: "Calling tool.<tool_call>\n<function=get_weather>\n<parameter=city>Boston</parameter>\n</function>\n</tool_call>END"
+TOOL_END_TOKS = [
+    128782, 9519, 1046, 14, 1010, 1060, 5165, 94314, 1095, 45629, 1561,
+    1060, 31960, 1061, 29363, 1062, 79986, 1885, 31960, 1561, 1885, 5165,
+    1561, 15, 20378,
+]
+# 909: Two consecutive tool blocks followed by END (Boston then Paris)
+TWO_TOOLS_END_TOKS = [
+    128782, 9519, 1046, 14, 1010, 1060, 5165, 94314, 1095, 45629, 1561,
+    1060, 31960, 1061, 29363, 1062, 79986, 1885, 31960, 1561, 1885, 5165,
+    1561, 15, 14, 1010, 1060, 5165, 94314, 1095, 45629, 1561, 1060, 31960,
+    1061, 29363, 1062, 42572, 1885, 31960, 1561, 1885, 5165, 1561, 15, 20378,
+]
 
 while True:
     with cv:
@@ -210,6 +230,12 @@ while True:
     t0 = time.monotonic()
     if seed == 904:
         limit = min(len(THINK_TOOL_TOKS), max_tokens)
+    elif seed == 907:
+        limit = min(len(THINK_TOOL_END_TOKS), max_tokens)
+    elif seed == 908:
+        limit = min(len(TOOL_END_TOKS), max_tokens)
+    elif seed == 909:
+        limit = min(len(TWO_TOOLS_END_TOKS), max_tokens)
     else:
         limit = 192 if mock_loop else max_tokens
     cancelled = False
@@ -229,6 +255,12 @@ while True:
             time.sleep(0.005)
         elif seed == 904:
             cur_tok = THINK_TOOL_TOKS[step]
+        elif seed == 907:
+            cur_tok = THINK_TOOL_END_TOKS[step]
+        elif seed == 908:
+            cur_tok = TOOL_END_TOKS[step]
+        elif seed == 909:
+            cur_tok = TWO_TOOLS_END_TOKS[step]
         else:
             cur_tok = tok_id
             if slow:
@@ -252,7 +284,7 @@ while True:
         stop_reason = "cancelled"
     elif mock_loop:
         stop_reason = "repeat_breaker"
-    elif seed == 904:
+    elif seed in (904, 907, 908, 909):
         stop_reason = "eos"
     else:
         stop_reason = "length"
@@ -998,201 +1030,440 @@ def main() -> int:
                 with urllib.request.urlopen(opt_req, timeout=5) as r_opt:
                     assert r_opt.status == 204
                     assert r_opt.headers.get("Access-Control-Allow-Origin") is None
+
+                logs = stderr_log.read_text()
+                assert "max_tokens=8192 (default)" in logs, f"Missing default cap log line:\n{logs}"
+                assert "max_tokens=12000 (explicit)" in logs, f"Missing explicit cap log line:\n{logs}"
+                assert "repeat_breaker fired:" in logs, f"Missing repeat_breaker log line:\n{logs}"
+                assert "fp=0.40 pp=0.20" in logs, f"Missing penalty log fields:\n{logs}"
+                assert "dropped_disconnected:" in logs, f"Missing dropped_disconnected log line:\n{logs}"
+                assert "cancelled_disconnected:" in logs, f"Missing cancelled_disconnected log line:\n{logs}"
+                assert "cancelled_stop_sequence:" in logs, f"Missing cancelled_stop_sequence log line:\n{logs}"
+                assert "stream_error:" in logs, f"Missing stream_error log line:\n{logs}"
+                print("[unit] 19. cap, penalties, repeat_breaker, disconnect/stop cancel & stream_error logged: PASS")
+
+                # 20b. SF-5(a)/(b)/(d): Secondary ephemeral server testing small body cap (chunked 413),
+                #      bounded queue (--max-queue-depth 2 -> 429), --read-timeout 0.5 (slow-loris 408 vs >0.7s gen 200),
+                #      and opt-in --cors-origin
+                port2 = find_free_port()
+                base2 = f"http://127.0.0.1:{port2}"
+                proc2 = subprocess.Popen(
+                    [
+                        str(PY_BIN), str(SERVER_PY),
+                        "--engine", str(mock_bin),
+                        "--model", "mock.c3k",
+                        "--host", "127.0.0.1",
+                        "--port", str(port2),
+                        "--max-body-mib", "0.01",
+                        "--max-queue-depth", "2",
+                        "--read-timeout", "0.5",
+                        "--cors-origin", "http://localhost:3000",
+                    ],
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    text=True,
+                    env=env,
+                )
+                try:
+                    deadline2 = time.monotonic() + 20.0
+                    while time.monotonic() < deadline2:
+                        try:
+                            if get_json(base2, "/health").get("status") == "ok":
+                                break
+                        except Exception:
+                            time.sleep(0.1)
+                    else:
+                        raise RuntimeError("Hardening mock server failed to start")
+
+                    # Opt-in CORS header present on GET and OPTIONS
+                    with urllib.request.urlopen(f"{base2}/health", timeout=5) as r_cors:
+                        assert r_cors.headers.get("Access-Control-Allow-Origin") == "http://localhost:3000"
+                    opt_req2 = urllib.request.Request(f"{base2}/v1/chat/completions", method="OPTIONS")
+                    with urllib.request.urlopen(opt_req2, timeout=5) as r_opt2:
+                        assert r_opt2.headers.get("Access-Control-Allow-Origin") == "http://localhost:3000"
+
+                    # Chunked oversized body (>10 KiB) -> 413
+                    big_chunk = b"x" * 12000
+                    over_chunk_req = (
+                        f"POST /v1/completions HTTP/1.1\r\n"
+                        f"Host: 127.0.0.1:{port2}\r\n"
+                        f"Content-Type: application/json\r\n"
+                        f"Transfer-Encoding: chunked\r\n"
+                        f"Connection: close\r\n\r\n"
+                        f"{len(big_chunk):x}\r\n"
+                    ).encode("utf-8") + big_chunk + b"\r\n0\r\n\r\n"
+                    r_413_chunk = send_raw_http(port2, over_chunk_req, timeout=3.0)
+                    assert b" 413 " in r_413_chunk.splitlines()[0], f"Expected chunked 413, got {r_413_chunk[:200]!r}"
+
+                    # Slow-loris stalled body read -> 408 within ~1s
+                    t_sl0 = time.monotonic()
+                    with socket.create_connection(("127.0.0.1", port2), timeout=3.0) as sl:
+                        sl.settimeout(3.0)
+                        sl.sendall(
+                            f"POST /v1/completions HTTP/1.1\r\n"
+                            f"Host: 127.0.0.1:{port2}\r\n"
+                            f"Content-Type: application/json\r\n"
+                            f"Content-Length: 100\r\n"
+                            f"Connection: close\r\n\r\n"
+                            f"{{\"pro".encode("utf-8")
+                        )
+                        sl_resp = sl.recv(4096)
+                    sl_dt = time.monotonic() - t_sl0
+                    assert sl_dt < 2.0 and b" 408 " in sl_resp.splitlines()[0], (
+                        f"Expected slow-loris 408, dt={sl_dt:.2f}s resp={sl_resp[:200]!r}"
+                    )
+
+                    # Long generation (>0.7s > 0.5s read_timeout) MUST still succeed (read timeout cleared after body read!)
+                    r_long_ok = post_json(
+                        base2,
+                        "/v1/completions",
+                        {"prompt": "hi", "max_tokens": 50, "temperature": 0.0, "seed": 777},
+                    )
+                    assert r_long_ok["usage"]["completion_tokens"] == 50
+
+                    # Bounded queue (--max-queue-depth 2): 1 active + 2 queued -> 4th gets 429
+                    def open_slow2() -> socket.socket:
+                        raw = json.dumps({"prompt": "hi", "max_tokens": 400, "temperature": 0.0, "seed": 777}).encode("utf-8")
+                        hdr = (
+                            f"POST /v1/completions HTTP/1.1\r\n"
+                            f"Host: 127.0.0.1:{port2}\r\n"
+                            f"Content-Type: application/json\r\n"
+                            f"Content-Length: {len(raw)}\r\n"
+                            f"Connection: close\r\n\r\n"
+                        ).encode("utf-8")
+                        s = socket.create_connection(("127.0.0.1", port2), timeout=5.0)
+                        s.sendall(hdr + raw)
+                        return s
+
+                    qsocks = [open_slow2()]
+                    for _ in range(30):
+                        if get_json(base2, "/health")["busy"]:
+                            break
+                        time.sleep(0.03)
+                    qsocks.append(open_slow2())
+                    qsocks.append(open_slow2())
+                    for _ in range(30):
+                        if get_json(base2, "/health")["queue_depth"] >= 2:
+                            break
+                        time.sleep(0.03)
+                    assert get_json(base2, "/health")["queue_depth"] == 2
+                    rc_429 = post_raw_bytes(base2, "/v1/completions", json.dumps({"prompt": "overflow", "max_tokens": 4}).encode())
+                    assert rc_429 == 429, f"Expected 429 when queue full, got {rc_429}"
+                    for s in qsocks:
+                        s.close()
+                    for _ in range(40):
+                        h2 = get_json(base2, "/health")
+                        if not h2["busy"] and h2["queue_depth"] == 0:
+                            break
+                        time.sleep(0.05)
+                    print("[unit] 20. SF-5(a/b/d) default no-CORS, opt-in CORS, chunked 413, slow-loris 408 vs long gen 200, queue 429: PASS")
+                finally:
+                    proc2.send_signal(signal.SIGTERM)
+                    proc2.wait(timeout=5)
+
+                # 21. SF-7: Sticky CUDA error -> worker exits non-zero -> /health & /slots flip to 503
+                port3 = find_free_port()
+                base3 = f"http://127.0.0.1:{port3}"
+                proc3 = subprocess.Popen(
+                    [
+                        str(PY_BIN), str(SERVER_PY),
+                        "--engine", str(mock_bin),
+                        "--model", "mock.c3k",
+                        "--host", "127.0.0.1",
+                        "--port", str(port3),
+                    ],
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    text=True,
+                    env=env,
+                )
+                try:
+                    deadline3 = time.monotonic() + 20.0
+                    while time.monotonic() < deadline3:
+                        try:
+                            if get_json(base3, "/health").get("status") == "ok":
+                                break
+                        except Exception:
+                            time.sleep(0.1)
+                    else:
+                        raise RuntimeError("Sticky-CUDA mock server failed to start")
+
+                    rc_cuda = post_raw_bytes(
+                        base3,
+                        "/v1/completions",
+                        json.dumps({"prompt": "boom", "max_tokens": 8, "seed": 906}).encode("utf-8"),
+                    )
+                    assert rc_cuda == 500, f"Expected 500 on simulated sticky CUDA fault, got {rc_cuda}"
+
+                    # /health and /slots must promptly flip to 503 (never stay 200 "ok"!)
+                    health_503 = False
+                    for _ in range(30):
+                        try:
+                            urllib.request.urlopen(f"{base3}/health", timeout=2).read()
+                        except urllib.error.HTTPError as he:
+                            body_h = json.loads(he.read().decode("utf-8"))
+                            if he.code == 503 and body_h.get("status") == "unavailable":
+                                health_503 = True
+                                break
+                        time.sleep(0.05)
+                    assert health_503, "/health did not flip to 503 after fatal worker exit"
+
+                    try:
+                        urllib.request.urlopen(f"{base3}/slots", timeout=2).read()
+                        raise AssertionError("Expected 503 on /slots after worker exit")
+                    except urllib.error.HTTPError as he:
+                        assert he.code == 503
+
+                    rc_post_dead = post_raw_bytes(base3, "/v1/completions", json.dumps({"prompt": "after", "max_tokens": 4}).encode())
+                    assert rc_post_dead == 503, f"Expected 503 on POST after worker exit, got {rc_post_dead}"
+                    print("[unit] 21. SF-7 fatal CUDA worker exit -> failing req 500, /health & /slots & POST flip to 503: PASS")
+                finally:
+                    proc3.send_signal(signal.SIGTERM)
+                    proc3.wait(timeout=5)
+
+                # 22. Round 2 Finding 1 (part A): stop="<tool_call>\n" (reproduced case 1) and stops overlapping
+                #     opening <tool_call> tag (before, inside, and across </think>) must never leak <tool_call> or emit tool_calls.
+                def run_chat_stream_and_check(
+                    label: str,
+                    seed_val: int,
+                    enable_thinking: bool,
+                    stop_list: list[str],
+                    exp_reasoning: str,
+                    exp_content: str,
+                    exp_tool_cities: list[str],
+                    exp_finish: str,
+                ) -> None:
+                    sc, saw_done = post_sse_raw(
+                        base,
+                        "/v1/chat/completions",
+                        {
+                            "messages": [{"role": "user", "content": f"f1 {label}"}],
+                            "tools": weather_tools,
+                            "max_tokens": 128,
+                            "temperature": 0.0,
+                            "seed": seed_val,
+                            "stop": stop_list,
+                            "stream": True,
+                            "chat_template_kwargs": {"enable_thinking": enable_thinking},
+                        },
+                    )
+                    assert saw_done, f"{label}: missing [DONE]"
+                    got_r = "".join(c["choices"][0]["delta"].get("reasoning_content", "") for c in sc if c.get("choices"))
+                    got_c = "".join(c["choices"][0]["delta"].get("content", "") for c in sc if c.get("choices"))
+                    got_tcs = [
+                        tc
+                        for c in sc if c.get("choices")
+                        for tc in c["choices"][0]["delta"].get("tool_calls", [])
+                    ]
+                    got_fin = [
+                        c["choices"][0]["finish_reason"]
+                        for c in sc if c.get("choices") and c["choices"][0].get("finish_reason")
+                    ]
+                    got_cities = [json.loads(tc["function"]["arguments"]).get("city") for tc in got_tcs]
+                    assert got_r == exp_reasoning, f"{label} (stream): reasoning={got_r!r} expected={exp_reasoning!r}"
+                    assert got_c == exp_content, f"{label} (stream): content={got_c!r} expected={exp_content!r}"
+                    assert got_cities == exp_tool_cities, f"{label} (stream): tool_cities={got_cities!r} expected={exp_tool_cities!r}"
+                    assert got_fin == [exp_finish], f"{label} (stream): finish={got_fin!r} expected={[exp_finish]!r}"
+
+                    # Verify non-streaming matches streaming on the exact same stop/tool scenario
+                    ns = post_json(
+                        base,
+                        "/v1/chat/completions",
+                        {
+                            "messages": [{"role": "user", "content": f"f1 {label}"}],
+                            "tools": weather_tools,
+                            "max_tokens": 128,
+                            "temperature": 0.0,
+                            "seed": seed_val,
+                            "stop": stop_list,
+                            "stream": False,
+                            "chat_template_kwargs": {"enable_thinking": enable_thinking},
+                        },
+                    )
+                    ns_ch = ns["choices"][0]
+                    ns_msg = ns_ch["message"]
+                    ns_r = ns_msg.get("reasoning_content") or ""
+                    ns_c = ns_msg.get("content") or ""
+                    ns_cities = [json.loads(tc["function"]["arguments"]).get("city") for tc in ns_msg.get("tool_calls", [])]
+                    assert ns_r == exp_reasoning, f"{label} (nonstream): reasoning={ns_r!r} expected={exp_reasoning!r}"
+                    assert ns_c == exp_content, f"{label} (nonstream): content={ns_c!r} expected={exp_content!r}"
+                    assert ns_cities == exp_tool_cities, f"{label} (nonstream): tool_cities={ns_cities!r} expected={exp_tool_cities!r}"
+                    assert ns_ch["finish_reason"] == exp_finish, f"{label} (nonstream): finish={ns_ch['finish_reason']!r} expected={exp_finish!r}"
+
+                # Reproduced case 1: stop="<tool_call>\n" must NOT leak "<tool_call>" into content
+                run_chat_stream_and_check(
+                    "repro1_no_think", 908, False, ["<tool_call>\n"],
+                    exp_reasoning="", exp_content="Calling tool.", exp_tool_cities=[], exp_finish="stop",
+                )
+                run_chat_stream_and_check(
+                    "repro1_with_think", 907, True, ["<tool_call>\n"],
+                    exp_reasoning="Thinking step.", exp_content="Calling tool.", exp_tool_cities=[], exp_finish="stop",
+                )
+                # Stop overlapping opening <tool_call> tag from BEFORE, INSIDE, and across </think>
+                run_chat_stream_and_check(
+                    "overlap_before_open_tag", 908, False, ["tool.<tool_call>\n"],
+                    exp_reasoning="", exp_content="Calling ", exp_tool_cities=[], exp_finish="stop",
+                )
+                run_chat_stream_and_check(
+                    "overlap_inside_open_tag", 908, False, ["call>\n"],
+                    exp_reasoning="", exp_content="Calling tool.<tool_", exp_tool_cities=[], exp_finish="stop",
+                )
+                run_chat_stream_and_check(
+                    "overlap_across_think_and_tool", 907, True, ["</think>\nCalling tool.<tool_call>\n"],
+                    exp_reasoning="Thinking step.", exp_content="", exp_tool_cities=[], exp_finish="stop",
+                )
+                print("[unit] 22. Round 2 F1(A) stop='<tool_call>\\n' & opening-tag overlaps -> zero tag leak: PASS")
+
+                # 23. Round 2 Finding 1 (part B): complete tool block + END inside stop sequence (reproduced case 2),
+                #     closing-tag truncation, stop after tool block, and 2-tool-block stop removing 2nd tool only.
+                full_boston_tool = (
+                    "<tool_call>\n<function=get_weather>\n<parameter=city>Boston</parameter>\n</function>\n</tool_call>"
+                )
+                full_paris_tool = (
+                    "<tool_call>\n<function=get_weather>\n<parameter=city>Paris</parameter>\n</function>\n</tool_call>"
+                )
+                # Reproduced case 2: complete tool block followed by END, whole thing inside stop sequence
+                run_chat_stream_and_check(
+                    "repro2_full_block_stop_no_think", 908, False, [full_boston_tool + "END"],
+                    exp_reasoning="", exp_content="Calling tool.", exp_tool_cities=[], exp_finish="stop",
+                )
+                run_chat_stream_and_check(
+                    "repro2_full_block_stop_with_think", 907, True, [full_boston_tool + "END"],
+                    exp_reasoning="Thinking step.", exp_content="Calling tool.", exp_tool_cities=[], exp_finish="stop",
+                )
+                # Stop overlapping closing </tool_call> tag invalidates the truncated tool block (matches non-streaming)
+                run_chat_stream_and_check(
+                    "overlap_closing_tag", 908, False, ["</tool_call>END"],
+                    exp_reasoning="",
+                    exp_content="Calling tool.<tool_call>\n<function=get_weather>\n<parameter=city>Boston</parameter>\n</function>\n",
+                    exp_tool_cities=[],
+                    exp_finish="stop",
+                )
+                # Stop strictly AFTER complete tool block preserves the structured tool call without leaking END
+                run_chat_stream_and_check(
+                    "stop_after_complete_block", 908, False, ["END"],
+                    exp_reasoning="", exp_content="Calling tool.", exp_tool_cities=["Boston"], exp_finish="tool_calls",
+                )
+                # Two tool blocks where stop swallows the 2nd complete tool block + END -> only 1st tool emitted
+                run_chat_stream_and_check(
+                    "two_tools_stop_second", 909, False, [full_paris_tool + "END"],
+                    exp_reasoning="", exp_content="Calling tool.", exp_tool_cities=["Boston"], exp_finish="tool_calls",
+                )
+                print("[unit] 23. Round 2 F1(B) full-tool-block stop, closing-tag overlap & 2nd-tool truncation: PASS")
+
+                # 24. Round 2 Finding 2: Python numeric validation rejects FP32/int32/int64 overflow/underflow
+                #     with 400 BEFORE worker submission (zero worker invocations on bad inputs).
+                ev_before_f2 = len(read_mock_events(events_log))
+                f2_bad_chat: list[tuple[str, bytes]] = [
+                    ("temp_1e40", b'{"messages":[{"role":"user","content":"hi"}],"temperature":1e40}'),
+                    ("temp_neg_1e40", b'{"messages":[{"role":"user","content":"hi"}],"temperature":-1e40}'),
+                    ("temp_1e39", b'{"messages":[{"role":"user","content":"hi"}],"temperature":1e39}'),
+                    ("temp_2_5", json.dumps({"messages": [{"role": "user", "content": "hi"}], "temperature": 2.5}).encode()),
+                    ("temp_neg", json.dumps({"messages": [{"role": "user", "content": "hi"}], "temperature": -0.01}).encode()),
+                    ("top_p_1e40", b'{"messages":[{"role":"user","content":"hi"}],"top_p":1e40}'),
+                    ("top_p_underflow_f32", b'{"messages":[{"role":"user","content":"hi"}],"top_p":1e-300}'),
+                    ("top_p_zero", json.dumps({"messages": [{"role": "user", "content": "hi"}], "top_p": 0.0}).encode()),
+                    ("top_p_gt1", json.dumps({"messages": [{"role": "user", "content": "hi"}], "top_p": 1.1}).encode()),
+                    ("fp_1e40", b'{"messages":[{"role":"user","content":"hi"}],"frequency_penalty":1e40}'),
+                    ("pp_neg_1e40", b'{"messages":[{"role":"user","content":"hi"}],"presence_penalty":-1e40}'),
+                    ("max_tokens_1e40", b'{"messages":[{"role":"user","content":"hi"}],"max_tokens":1e40}'),
+                    ("max_tokens_gt_i32", json.dumps({"messages": [{"role": "user", "content": "hi"}], "max_tokens": (1 << 31)}).encode()),
+                    ("max_tokens_neg", json.dumps({"messages": [{"role": "user", "content": "hi"}], "max_tokens": -1}).encode()),
+                    ("mct_1e40", b'{"messages":[{"role":"user","content":"hi"}],"max_completion_tokens":1e40}'),
+                    ("mct_gt_i32", json.dumps({"messages": [{"role": "user", "content": "hi"}], "max_completion_tokens": (1 << 31)}).encode()),
+                    ("seed_1e40", b'{"messages":[{"role":"user","content":"hi"}],"seed":1e40}'),
+                    ("seed_gt_i64", json.dumps({"messages": [{"role": "user", "content": "hi"}], "seed": (1 << 63)}).encode()),
+                    ("seed_lt_i64", json.dumps({"messages": [{"role": "user", "content": "hi"}], "seed": -(1 << 63) - 1}).encode()),
+                    ("repeat_window_1e40", b'{"messages":[{"role":"user","content":"hi"}],"repeat_window":1e40}'),
+                    ("repeat_window_neg", json.dumps({"messages": [{"role": "user", "content": "hi"}], "repeat_window": -1}).encode()),
+                    ("repeat_window_huge", json.dumps({"messages": [{"role": "user", "content": "hi"}], "repeat_window": 100000}).encode()),
+                    ("repeat_count_huge", json.dumps({"messages": [{"role": "user", "content": "hi"}], "repeat_count": 5000}).encode()),
+                    ("repeat_max_period_huge", json.dumps({"messages": [{"role": "user", "content": "hi"}], "repeat_max_period": 100000}).encode()),
+                ]
+                for label, payload in f2_bad_chat:
+                    rc = post_raw_bytes(base, "/v1/chat/completions", payload)
+                    assert rc == 400, f"F2 chat expected 400 for {label}, got {rc}"
+                f2_bad_cmpl: list[tuple[str, bytes]] = [
+                    ("cmpl_temp_1e40", b'{"prompt":"hi","temperature":1e40}'),
+                    ("cmpl_top_p_1e_300", b'{"prompt":"hi","top_p":1e-300}'),
+                    ("cmpl_max_tokens_1e40", b'{"prompt":"hi","max_tokens":1e40}'),
+                    ("cmpl_seed_1e40", b'{"prompt":"hi","seed":1e40}'),
+                    ("cmpl_repeat_window_1e40", b'{"prompt":"hi","repeat_window":1e40}'),
+                ]
+                for label, payload in f2_bad_cmpl:
+                    rc = post_raw_bytes(base, "/v1/completions", payload)
+                    assert rc == 400, f"F2 cmpl expected 400 for {label}, got {rc}"
+                ev_after_f2 = len(read_mock_events(events_log))
+                assert ev_after_f2 == ev_before_f2, (
+                    f"F2 invalid numeric params must be rejected BEFORE worker submission: {ev_before_f2} -> {ev_after_f2}"
+                )
+                # Valid boundary values must still succeed with 200
+                r_valid_bounds = post_json(
+                    base,
+                    "/v1/chat/completions",
+                    {
+                        "messages": [{"role": "user", "content": "boundary ok"}],
+                        "max_tokens": 4,
+                        "temperature": 2.0,
+                        "top_p": 1.0,
+                        "frequency_penalty": -2.0,
+                        "presence_penalty": 2.0,
+                        "seed": (1 << 63) - 1,
+                        "repeat_window": 64,
+                        "repeat_count": 3,
+                        "repeat_max_period": 1024,
+                        "chat_template_kwargs": {"enable_thinking": False},
+                    },
+                )
+                assert r_valid_bounds["usage"]["completion_tokens"] == 4
+                print(
+                    f"[unit] 24. Round 2 F2 numeric bounds ({len(f2_bad_chat) + len(f2_bad_cmpl)} invalid -> 400 pre-worker, valid bounds -> 200): PASS"
+                )
             finally:
                 proc.send_signal(signal.SIGTERM)
                 proc.wait(timeout=5)
 
-        logs = stderr_log.read_text()
-        assert "max_tokens=8192 (default)" in logs, f"Missing default cap log line:\n{logs}"
-        assert "max_tokens=12000 (explicit)" in logs, f"Missing explicit cap log line:\n{logs}"
-        assert "repeat_breaker fired:" in logs, f"Missing repeat_breaker log line:\n{logs}"
-        assert "fp=0.40 pp=0.20" in logs, f"Missing penalty log fields:\n{logs}"
-        assert "dropped_disconnected:" in logs, f"Missing dropped_disconnected log line:\n{logs}"
-        assert "cancelled_disconnected:" in logs, f"Missing cancelled_disconnected log line:\n{logs}"
-        assert "cancelled_stop_sequence:" in logs, f"Missing cancelled_stop_sequence log line:\n{logs}"
-        assert "stream_error:" in logs, f"Missing stream_error log line:\n{logs}"
-        print("[unit] 19. cap, penalties, repeat_breaker, disconnect/stop cancel & stream_error logged: PASS")
+        # 25. Round 2 Finding 3: Cancelled queued requests must be removed from physical queue & release payload immediately.
+        #     Reviewer's exact reproduction: max_queue_depth=1, stalled dispatcher, 10 submit+cancel cycles ->
+        #     assert on the physical queue (len(mgr._queue) == 0), not just queued_count, and payload released.
+        import argparse as _argparse
+        import types as _types
+        sys.path.insert(0, str(ROOT / "tools"))
+        import cascade_server as _cs  # noqa: E402
 
-        # 20b. SF-5(a)/(b)/(d): Secondary ephemeral server testing small body cap (chunked 413),
-        #      bounded queue (--max-queue-depth 2 -> 429), --read-timeout 0.5 (slow-loris 408 vs >0.7s gen 200),
-        #      and opt-in --cors-origin
-        port2 = find_free_port()
-        base2 = f"http://127.0.0.1:{port2}"
-        proc2 = subprocess.Popen(
-            [
-                str(PY_BIN), str(SERVER_PY),
-                "--engine", str(mock_bin),
-                "--model", "mock.c3k",
-                "--host", "127.0.0.1",
-                "--port", str(port2),
-                "--max-body-mib", "0.01",
-                "--max-queue-depth", "2",
-                "--read-timeout", "0.5",
-                "--cors-origin", "http://localhost:3000",
-            ],
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-            text=True,
-            env=env,
-        )
-        try:
-            deadline2 = time.monotonic() + 20.0
-            while time.monotonic() < deadline2:
-                try:
-                    if get_json(base2, "/health").get("status") == "ok":
-                        break
-                except Exception:
-                    time.sleep(0.1)
-            else:
-                raise RuntimeError("Hardening mock server failed to start")
-
-            # Opt-in CORS header present on GET and OPTIONS
-            with urllib.request.urlopen(f"{base2}/health", timeout=5) as r_cors:
-                assert r_cors.headers.get("Access-Control-Allow-Origin") == "http://localhost:3000"
-            opt_req2 = urllib.request.Request(f"{base2}/v1/chat/completions", method="OPTIONS")
-            with urllib.request.urlopen(opt_req2, timeout=5) as r_opt2:
-                assert r_opt2.headers.get("Access-Control-Allow-Origin") == "http://localhost:3000"
-
-            # Chunked oversized body (>10 KiB) -> 413
-            big_chunk = b"x" * 12000
-            over_chunk_req = (
-                f"POST /v1/completions HTTP/1.1\r\n"
-                f"Host: 127.0.0.1:{port2}\r\n"
-                f"Content-Type: application/json\r\n"
-                f"Transfer-Encoding: chunked\r\n"
-                f"Connection: close\r\n\r\n"
-                f"{len(big_chunk):x}\r\n"
-            ).encode("utf-8") + big_chunk + b"\r\n0\r\n\r\n"
-            r_413_chunk = send_raw_http(port2, over_chunk_req, timeout=3.0)
-            assert b" 413 " in r_413_chunk.splitlines()[0], f"Expected chunked 413, got {r_413_chunk[:200]!r}"
-
-            # Slow-loris stalled body read -> 408 within ~1s
-            t_sl0 = time.monotonic()
-            with socket.create_connection(("127.0.0.1", port2), timeout=3.0) as sl:
-                sl.settimeout(3.0)
-                sl.sendall(
-                    f"POST /v1/completions HTTP/1.1\r\n"
-                    f"Host: 127.0.0.1:{port2}\r\n"
-                    f"Content-Type: application/json\r\n"
-                    f"Content-Length: 100\r\n"
-                    f"Connection: close\r\n\r\n"
-                    f"{{\"pro".encode("utf-8")
-                )
-                sl_resp = sl.recv(4096)
-            sl_dt = time.monotonic() - t_sl0
-            assert sl_dt < 2.0 and b" 408 " in sl_resp.splitlines()[0], (
-                f"Expected slow-loris 408, dt={sl_dt:.2f}s resp={sl_resp[:200]!r}"
+        mgr = _cs.EngineWorkerManager(_argparse.Namespace(max_queue_depth=1))
+        # Simulate a live worker process with a stalled dispatcher (no _dispatch_thread started)
+        mgr._proc = _types.SimpleNamespace(poll=lambda: None, stdin=None)
+        submitted_items = []
+        for cycle in range(10):
+            big_payload = {
+                "cmd": "generate",
+                "id": f"cancel-mem-{cycle}",
+                "input_ids": list(range(4096)),
+                "max_tokens": 16,
+            }
+            wi = mgr.submit(f"cancel-mem-{cycle}", big_payload, stream=False, endpoint="/v1/completions")
+            submitted_items.append(wi)
+            assert len(mgr._queue) == 1 and mgr.queued_count == 1, (
+                f"cycle {cycle}: expected physical len=1, queued_count=1; got {len(mgr._queue)}, {mgr.queued_count}"
             )
-
-            # Long generation (>0.7s > 0.5s read_timeout) MUST still succeed (read timeout cleared after body read!)
-            r_long_ok = post_json(
-                base2,
-                "/v1/completions",
-                {"prompt": "hi", "max_tokens": 50, "temperature": 0.0, "seed": 777},
-            )
-            assert r_long_ok["usage"]["completion_tokens"] == 50
-
-            # Bounded queue (--max-queue-depth 2): 1 active + 2 queued -> 4th gets 429
-            def open_slow2() -> socket.socket:
-                raw = json.dumps({"prompt": "hi", "max_tokens": 400, "temperature": 0.0, "seed": 777}).encode("utf-8")
-                hdr = (
-                    f"POST /v1/completions HTTP/1.1\r\n"
-                    f"Host: 127.0.0.1:{port2}\r\n"
-                    f"Content-Type: application/json\r\n"
-                    f"Content-Length: {len(raw)}\r\n"
-                    f"Connection: close\r\n\r\n"
-                ).encode("utf-8")
-                s = socket.create_connection(("127.0.0.1", port2), timeout=5.0)
-                s.sendall(hdr + raw)
-                return s
-
-            qsocks = [open_slow2()]
-            for _ in range(30):
-                if get_json(base2, "/health")["busy"]:
-                    break
-                time.sleep(0.03)
-            qsocks.append(open_slow2())
-            qsocks.append(open_slow2())
-            for _ in range(30):
-                if get_json(base2, "/health")["queue_depth"] >= 2:
-                    break
-                time.sleep(0.03)
-            assert get_json(base2, "/health")["queue_depth"] == 2
-            rc_429 = post_raw_bytes(base2, "/v1/completions", json.dumps({"prompt": "overflow", "max_tokens": 4}).encode())
-            assert rc_429 == 429, f"Expected 429 when queue full, got {rc_429}"
-            for s in qsocks:
-                s.close()
-            for _ in range(40):
-                h2 = get_json(base2, "/health")
-                if not h2["busy"] and h2["queue_depth"] == 0:
-                    break
-                time.sleep(0.05)
-            print("[unit] 20. SF-5(a/b/d) default no-CORS, opt-in CORS, chunked 413, slow-loris 408 vs long gen 200, queue 429: PASS")
-        finally:
-            proc2.send_signal(signal.SIGTERM)
-            proc2.wait(timeout=5)
-
-        # 21. SF-7: Sticky CUDA error -> worker exits non-zero -> /health & /slots flip to 503
-        port3 = find_free_port()
-        base3 = f"http://127.0.0.1:{port3}"
-        proc3 = subprocess.Popen(
-            [
-                str(PY_BIN), str(SERVER_PY),
-                "--engine", str(mock_bin),
-                "--model", "mock.c3k",
-                "--host", "127.0.0.1",
-                "--port", str(port3),
-            ],
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-            text=True,
-            env=env,
-        )
-        try:
-            deadline3 = time.monotonic() + 20.0
-            while time.monotonic() < deadline3:
-                try:
-                    if get_json(base3, "/health").get("status") == "ok":
-                        break
-                except Exception:
-                    time.sleep(0.1)
-            else:
-                raise RuntimeError("Sticky-CUDA mock server failed to start")
-
-            rc_cuda = post_raw_bytes(
-                base3,
-                "/v1/completions",
-                json.dumps({"prompt": "boom", "max_tokens": 8, "seed": 906}).encode("utf-8"),
-            )
-            assert rc_cuda == 500, f"Expected 500 on simulated sticky CUDA fault, got {rc_cuda}"
-
-            # /health and /slots must promptly flip to 503 (never stay 200 "ok"!)
-            health_503 = False
-            for _ in range(30):
-                try:
-                    urllib.request.urlopen(f"{base3}/health", timeout=2).read()
-                except urllib.error.HTTPError as he:
-                    body_h = json.loads(he.read().decode("utf-8"))
-                    if he.code == 503 and body_h.get("status") == "unavailable":
-                        health_503 = True
-                        break
-                time.sleep(0.05)
-            assert health_503, "/health did not flip to 503 after fatal worker exit"
-
+            # Confirm 2nd concurrent submit is rejected while slot is occupied
             try:
-                urllib.request.urlopen(f"{base3}/slots", timeout=2).read()
-                raise AssertionError("Expected 503 on /slots after worker exit")
-            except urllib.error.HTTPError as he:
-                assert he.code == 503
+                mgr.submit(f"overflow-{cycle}", {"input_ids": [1]}, stream=False)
+                raise AssertionError("Expected QueueFullError while 1 item is queued")
+            except _cs.QueueFullError:
+                pass
+            assert len(mgr._queue) == 1
+            mgr.request_cancel(wi, reason="disconnected")
+            assert len(mgr._queue) == 0, f"cycle {cycle}: physical queue still retained {len(mgr._queue)} entries!"
+            assert mgr.queued_count == 0, f"cycle {cycle}: queued_count={mgr.queued_count} != 0"
+            assert wi.payload == {}, f"cycle {cycle}: cancelled item payload was not released!"
+            assert wi.done_event.is_set(), f"cycle {cycle}: cancelled item done_event not set"
+        assert len(mgr._queue) == 0 and mgr.queued_count == 0
+        assert all(it.payload == {} for it in submitted_items)
+        print("[unit] 25. Round 2 F3 stalled dispatcher 10 submit+cancel cycles -> physical queue len=0 & payloads released: PASS")
 
-            rc_post_dead = post_raw_bytes(base3, "/v1/completions", json.dumps({"prompt": "after", "max_tokens": 4}).encode())
-            assert rc_post_dead == 503, f"Expected 503 on POST after worker exit, got {rc_post_dead}"
-            print("[unit] 21. SF-7 fatal CUDA worker exit -> failing req 500, /health & /slots & POST flip to 503: PASS")
-        finally:
-            proc3.send_signal(signal.SIGTERM)
-            proc3.wait(timeout=5)
-
-        print("[unit] ALL 21 GUARDRAIL & ROBUSTNESS UNIT TESTS PASS")
+        print("[unit] ALL 25 GUARDRAIL & ROBUSTNESS UNIT TESTS PASS")
     return 0
 
 

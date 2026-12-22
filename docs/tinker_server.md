@@ -191,3 +191,23 @@ tmux new-session -d -s cascade-serve \
      --max-bg-promos 1 --cpu-share 1.0 --cpu-threads 8"
 ```
 
+---
+
+## 7. Addendum — Server Robustness Hardening (`server-robustness-fixes`, 2026-12-21)
+
+Implemented seven serving-layer robustness fixes (`SF-1` through `SF-7`) without altering engine math, quantization, or recorded qualification numbers:
+
+1. **Streaming & stop-sequence cancellation (`SF-1`):** Both SSE handlers poll `is_socket_disconnected` every 16 tokens (including while buffering `<tool_call>...</tool_call>`), and `stop` matches immediately cancel `--serve-worker` on both streaming and non-streaming `/v1/chat/completions` and `/v1/completions` paths rather than draining `max_tokens` on the GPU.
+2. **Structural tag preservation under `stop` (`SF-2`):** Chat SSE tracks `</think>` and `<tool_call>` boundaries on the full decoded prefix before applying the `max_stop_len` holdback within each segment, preventing character holdback from bisecting structural tags.
+3. **Mid-stream error surfacing (`SF-3`):** Worker errors or unexpected worker exit during SSE emit an explicit `data: {"error": {"message": ..., "type": "server_error"}}` frame and close without emitting a fake `finish_reason: "length"` chunk or `[DONE]`.
+4. **Prefill cancellation & `/health` prefill progress (`SF-4`):** `CascadeEngine::forward_tokens` / `forward_tokens_spanned` poll `cancel_flag` between chunks/layers/spans with RAII `expert_cache_.return_from_prefill()` cleanup, and emit throttled `phase: "prefill"` progress events so `GET /health` `current` exposes `phase` (`"prefill"` / `"decode"`) and `prefill_tokens_done`.
+5. **HTTP & template surface hardening (`SF-5`):**
+   - `--max-body-mib` (default `32.0`) caps `Content-Length` and chunked bodies (`413`); negative/malformed chunk lengths return `400`.
+   - `--read-timeout` (default `30.0` s) applies to HTTP header/body reads (`408` on stall) and is cleared before queueing/generation so long requests are unaffected.
+   - `--max-queue-depth` (default `64`, `0` = unbounded) bounds queued requests (`429` with `Retry-After: 1`).
+   - `chat_template_kwargs` is restricted to `{"enable_thinking", "truncate_history_thinking", "render_tool_as_user"}`; `chat_template` overrides return `400` unless `--allow-custom-chat-template` is explicitly passed.
+   - Wildcard `Access-Control-Allow-Origin: *` is disabled by default and opt-in via `--cors-origin`.
+6. **Strict input validation (`SF-6`):** Non-finite floats (`NaN`/`±Inf`), booleans/wrong-typed parameters, malformed messages/tool_calls, and out-of-range raw token IDs return `400` before reaching `--serve-worker`; worker IPC serialization enforces `allow_nan=False`.
+7. **Non-finite logit abort & sticky CUDA fail-closed (`SF-7`):** `CascadeEngine::generate()` resets and checks `d_nonfinite_count_` on both GPU argmax/spec-verify (via piggybacked 8-byte pinned D2H) and `sample_next_token_f32` host paths, throwing on any non-finite logit instead of emitting token `0`. On sticky/fatal CUDA/cuBLAS errors, `--serve-worker` flushes the error event and exits non-zero (`_Exit(2)`) so `GET /health`, `GET /slots`, and subsequent `POST` requests immediately return `503`.
+
+

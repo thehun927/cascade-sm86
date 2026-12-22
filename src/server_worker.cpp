@@ -8,6 +8,7 @@
 
 #include <atomic>
 #include <chrono>
+#include <cmath>
 #include <condition_variable>
 #include <csignal>
 #include <cstdio>
@@ -114,6 +115,129 @@ std::string dirname_of(const std::string& p) {
 
 bool file_exists(const std::string& p) {
     return access(p.c_str(), R_OK) == 0;
+}
+
+int64_t require_worker_int(const JsonValue& v, const char* name, int64_t lo, int64_t hi) {
+    if (!v.is_number() || v.is_float) {
+        throw std::runtime_error(std::string("Worker param '") + name + "' must be an integer");
+    }
+    if (v.int_val < lo || v.int_val > hi) {
+        throw std::runtime_error(std::string("Worker param '") + name + "' out of range [" +
+                                 std::to_string(lo) + ", " + std::to_string(hi) + "]: " +
+                                 std::to_string(v.int_val));
+    }
+    return v.int_val;
+}
+
+float require_worker_f32(const JsonValue& v, const char* name, float lo, float hi, bool lo_exclusive = false) {
+    if (!v.is_number()) {
+        throw std::runtime_error(std::string("Worker param '") + name + "' must be a number");
+    }
+    if (!std::isfinite(v.num_val)) {
+        throw std::runtime_error(std::string("Worker param '") + name + "' must be finite");
+    }
+    const double max_f32 = static_cast<double>(std::numeric_limits<float>::max());
+    if (std::abs(v.num_val) > max_f32) {
+        throw std::runtime_error(std::string("Worker param '") + name + "' overflows float32");
+    }
+    const float f = static_cast<float>(v.num_val);
+    if (!std::isfinite(f)) {
+        throw std::runtime_error(std::string("Worker param '") + name + "' narrowed to non-finite float32");
+    }
+    const bool ok = lo_exclusive ? (f > lo && f <= hi) : (f >= lo && f <= hi);
+    if (!ok) {
+        throw std::runtime_error(std::string("Worker param '") + name + "' out of range");
+    }
+    return f;
+}
+
+std::vector<int32_t> parse_worker_input_ids(const JsonValue& req, int vocab_size, int max_seq_len) {
+    const auto& arr_val = req.at("input_ids");
+    if (!arr_val.is_array()) {
+        throw std::runtime_error("Worker param 'input_ids' must be an array");
+    }
+    const auto& arr = arr_val.arr_val;
+    if (arr.empty()) {
+        throw std::runtime_error("Worker param 'input_ids' must not be empty");
+    }
+    if (max_seq_len > 0 && static_cast<int64_t>(arr.size()) > static_cast<int64_t>(max_seq_len)) {
+        throw std::runtime_error("Worker param 'input_ids' exceeds context limit");
+    }
+    std::vector<int32_t> input_ids;
+    input_ids.reserve(arr.size());
+    for (const auto& x : arr) {
+        const int64_t tid = require_worker_int(x, "input_ids[]", 0, static_cast<int64_t>(vocab_size) - 1);
+        input_ids.push_back(static_cast<int32_t>(tid));
+    }
+    return input_ids;
+}
+
+GenerateParams parse_worker_generate_params(const JsonValue& req, int vocab_size) {
+    if (!req.is_object()) {
+        throw std::runtime_error("Worker request must be a JSON object");
+    }
+    GenerateParams gparams;
+    if (req.has("max_tokens")) {
+        gparams.max_tokens = static_cast<int>(
+            require_worker_int(req.at("max_tokens"), "max_tokens", 0, std::numeric_limits<int>::max()));
+    }
+    if (req.has("temperature")) {
+        gparams.temperature = require_worker_f32(req.at("temperature"), "temperature", 0.0f, 2.0f, false);
+    }
+    if (req.has("top_p")) {
+        gparams.top_p = require_worker_f32(req.at("top_p"), "top_p", 0.0f, 1.0f, /*lo_exclusive=*/true);
+    }
+    if (req.has("frequency_penalty")) {
+        gparams.frequency_penalty = require_worker_f32(req.at("frequency_penalty"), "frequency_penalty", -2.0f, 2.0f, false);
+    }
+    if (req.has("presence_penalty")) {
+        gparams.presence_penalty = require_worker_f32(req.at("presence_penalty"), "presence_penalty", -2.0f, 2.0f, false);
+    }
+    if (req.has("repeat_window")) {
+        gparams.repeat_window = static_cast<int>(require_worker_int(req.at("repeat_window"), "repeat_window", 0, 65536));
+    }
+    if (req.has("repeat_count")) {
+        gparams.repeat_count = static_cast<int>(require_worker_int(req.at("repeat_count"), "repeat_count", 0, 1024));
+    }
+    if (req.has("repeat_max_period")) {
+        gparams.repeat_max_period = static_cast<int>(
+            require_worker_int(req.at("repeat_max_period"), "repeat_max_period", 0, 65536));
+    }
+    if (req.has("has_seed")) {
+        const auto& hs = req.at("has_seed");
+        if (!hs.is_bool()) {
+            throw std::runtime_error("Worker param 'has_seed' must be a boolean");
+        }
+        if (hs.bool_val) {
+            if (!req.has("seed")) {
+                throw std::runtime_error("Worker param 'seed' missing when has_seed=true");
+            }
+            const auto& sv = req.at("seed");
+            const int64_t seed_i64 = require_worker_int(
+                sv, "seed", std::numeric_limits<int64_t>::min(), std::numeric_limits<int64_t>::max());
+            gparams.has_seed = true;
+            gparams.seed = static_cast<uint64_t>(seed_i64);
+        }
+    }
+    if (req.has("eos_ids")) {
+        const auto& ev = req.at("eos_ids");
+        if (!ev.is_array()) {
+            throw std::runtime_error("Worker param 'eos_ids' must be an array");
+        }
+        gparams.eos_token_ids.clear();
+        for (const auto& e : ev.arr_val) {
+            const int64_t eid = require_worker_int(e, "eos_ids[]", 0, static_cast<int64_t>(vocab_size) - 1);
+            gparams.eos_token_ids.push_back(static_cast<int32_t>(eid));
+        }
+    }
+    if (req.has("clear_expert_cache")) {
+        const auto& cv = req.at("clear_expert_cache");
+        if (!cv.is_bool()) {
+            throw std::runtime_error("Worker param 'clear_expert_cache' must be a boolean");
+        }
+        gparams.clear_expert_cache = cv.bool_val;
+    }
+    return gparams;
 }
 
 } // namespace
@@ -372,9 +496,11 @@ int run_serve_worker(int argc, char** argv) {
             if (rline.size() < 512) {
                 try {
                     const auto msg = parse_json(rline);
-                    const std::string cmd = msg.has("cmd") ? msg.at("cmd").str_val : std::string("generate");
+                    const std::string cmd = (msg.has("cmd") && msg.at("cmd").is_string())
+                        ? msg.at("cmd").str_val : std::string("generate");
                     if (cmd == "cancel") {
-                        const std::string cid = msg.has("id") ? msg.at("id").str_val : std::string("");
+                        const std::string cid = (msg.has("id") && msg.at("id").is_string())
+                            ? msg.at("id").str_val : std::string("");
                         std::lock_guard<std::mutex> lk(q_mtx);
                         if (cid.empty() || active_req_id == cid) {
                             cancel_active.store(true, std::memory_order_release);
@@ -424,7 +550,16 @@ int run_serve_worker(int argc, char** argv) {
         std::string req_id;
         try {
             const auto req = parse_json(line);
-            const std::string cmd = req.has("cmd") ? req.at("cmd").str_val : std::string("generate");
+            if (!req.is_object()) {
+                throw std::runtime_error("Worker request must be a JSON object");
+            }
+            std::string cmd = "generate";
+            if (req.has("cmd")) {
+                if (!req.at("cmd").is_string()) {
+                    throw std::runtime_error("Worker param 'cmd' must be a string");
+                }
+                cmd = req.at("cmd").str_val;
+            }
             if (cmd == "shutdown") {
                 std::fprintf(stderr, "[serve-worker] Received shutdown command\n");
                 break;
@@ -434,38 +569,22 @@ int run_serve_worker(int argc, char** argv) {
                 std::fflush(proto_fp);
                 continue;
             }
-            req_id = req.has("id") ? req.at("id").str_val : std::string("");
-
-            std::vector<int32_t> input_ids;
-            const auto& arr = req.at("input_ids").arr_val;
-            input_ids.reserve(arr.size());
-            for (const auto& x : arr) {
-                input_ids.push_back(static_cast<int32_t>(x.int_val));
-            }
-
-            GenerateParams gparams;
-            if (req.has("max_tokens")) gparams.max_tokens = static_cast<int>(req.at("max_tokens").int_val);
-            if (req.has("temperature")) gparams.temperature = static_cast<float>(req.at("temperature").num_val);
-            if (req.has("top_p")) gparams.top_p = static_cast<float>(req.at("top_p").num_val);
-            if (req.has("frequency_penalty")) gparams.frequency_penalty = static_cast<float>(req.at("frequency_penalty").num_val);
-            if (req.has("presence_penalty")) gparams.presence_penalty = static_cast<float>(req.at("presence_penalty").num_val);
-            if (req.has("repeat_window")) gparams.repeat_window = static_cast<int>(req.at("repeat_window").int_val);
-            if (req.has("repeat_count")) gparams.repeat_count = static_cast<int>(req.at("repeat_count").int_val);
-            if (req.has("repeat_max_period")) gparams.repeat_max_period = static_cast<int>(req.at("repeat_max_period").int_val);
-            if (req.has("has_seed") && req.at("has_seed").bool_val && req.has("seed")) {
-                gparams.has_seed = true;
-                gparams.seed = static_cast<uint64_t>(req.at("seed").int_val);
-            }
-            if (req.has("eos_ids") && req.at("eos_ids").is_array()) {
-                gparams.eos_token_ids.clear();
-                for (const auto& e : req.at("eos_ids").arr_val) {
-                    gparams.eos_token_ids.push_back(static_cast<int32_t>(e.int_val));
+            if (req.has("id")) {
+                if (!req.at("id").is_string()) {
+                    throw std::runtime_error("Worker param 'id' must be a string");
                 }
+                req_id = req.at("id").str_val;
             }
-            if (req.has("clear_expert_cache")) {
-                gparams.clear_expert_cache = req.at("clear_expert_cache").bool_val;
+
+            const std::vector<int32_t> input_ids = parse_worker_input_ids(req, cfg.vocab_size, max_seq_len);
+            const GenerateParams gparams = parse_worker_generate_params(req, cfg.vocab_size);
+            bool stream = false;
+            if (req.has("stream")) {
+                if (!req.at("stream").is_bool()) {
+                    throw std::runtime_error("Worker param 'stream' must be a boolean");
+                }
+                stream = req.at("stream").bool_val;
             }
-            const bool stream = req.has("stream") && req.at("stream").bool_val;
             const std::string esc_id = json_escape(req_id);
 
             bool already_cancelled = false;
@@ -811,7 +930,98 @@ int run_test_guardrails() {
         std::printf("[test-guardrails] Non-finite logit abort (NaN/+Inf/-Inf greedy & stochastic): PASS\n");
     }
 
-    std::printf("[test-guardrails] ALL 6 C++ GUARDRAIL CORE CHECKS PASS\n");
+    // 7. JSON numeric parsing safety (UB-free float->int64 bounds & strtoll ERANGE checks)
+    {
+        auto expect_json_throws = [&](const std::string& raw, const char* label) {
+            bool threw = false;
+            try {
+                (void)parse_json(raw);
+            } catch (const std::runtime_error&) {
+                threw = true;
+            }
+            check(threw, label);
+        };
+        // Out-of-range floats that previously triggered UB in static_cast<int64_t>
+        expect_json_throws("1e40", "1e40 must throw");
+        expect_json_throws("-1e40", "-1e40 must throw");
+        expect_json_throws("9223372036854775808.0", "+2^63 float must throw");
+        expect_json_throws("-9223372036854777856.0", "below -2^63 float must throw");
+        expect_json_throws("1e309", "double overflow 1e309 must throw");
+        // Integer overflow (strtoll ERANGE)
+        expect_json_throws("9223372036854775808", "INT64_MAX+1 must throw");
+        expect_json_throws("-9223372036854775809", "INT64_MIN-1 must throw");
+        expect_json_throws("99999999999999999999999999", "huge integer must throw");
+        // Malformed numbers
+        expect_json_throws("-", "bare minus must throw");
+        expect_json_throws("1.", "trailing dot must throw");
+        expect_json_throws("1e", "empty exponent must throw");
+        expect_json_throws("1e+", "empty signed exponent must throw");
+        // Valid boundary numbers succeed
+        const auto vmax = parse_json("9223372036854775807");
+        check(vmax.is_number() && !vmax.is_float && vmax.int_val == std::numeric_limits<int64_t>::max(), "INT64_MAX");
+        const auto vmin = parse_json("-9223372036854775808");
+        check(vmin.is_number() && !vmin.is_float && vmin.int_val == std::numeric_limits<int64_t>::min(), "INT64_MIN");
+        const auto vfmin = parse_json("-9223372036854775808.0");
+        check(vfmin.is_number() && vfmin.is_float && vfmin.int_val == std::numeric_limits<int64_t>::min(), "-2^63 float");
+        const auto veps = parse_json("1e-05");
+        check(veps.is_number() && veps.is_float && std::abs(veps.num_val - 1e-5) < 1e-12, "1e-05 float");
+        std::printf("[test-guardrails] JSON numeric UB/ERANGE bounds check: PASS\n");
+    }
+
+    // 8. Worker-side defense-in-depth numeric parameter validation
+    {
+        constexpr int kTestVocab = 131072;
+        auto expect_param_throws = [&](const std::string& raw, const char* label) {
+            bool threw = false;
+            try {
+                const auto doc = parse_json(raw);
+                (void)parse_worker_generate_params(doc, kTestVocab);
+                if (doc.has("input_ids")) {
+                    (void)parse_worker_input_ids(doc, kTestVocab, 262144);
+                }
+            } catch (const std::runtime_error&) {
+                threw = true;
+            }
+            check(threw, label);
+        };
+        expect_param_throws("{\"temperature\":1e40}", "worker temp 1e40 must fail");
+        expect_param_throws("{\"temperature\":1e18}", "worker temp 1e18 must fail");
+        expect_param_throws("{\"temperature\":2.5}", "worker temp 2.5 must fail");
+        expect_param_throws("{\"temperature\":-0.1}", "worker temp -0.1 must fail");
+        expect_param_throws("{\"temperature\":\"0.5\"}", "worker temp string must fail");
+        expect_param_throws("{\"top_p\":0.0}", "worker top_p 0.0 must fail");
+        expect_param_throws("{\"top_p\":1e-300}", "worker top_p FP32 underflow must fail");
+        expect_param_throws("{\"top_p\":1.5}", "worker top_p 1.5 must fail");
+        expect_param_throws("{\"frequency_penalty\":2.5}", "worker fp 2.5 must fail");
+        expect_param_throws("{\"presence_penalty\":-2.5}", "worker pp -2.5 must fail");
+        expect_param_throws("{\"max_tokens\":-1}", "worker negative max_tokens must fail");
+        expect_param_throws("{\"max_tokens\":3000000000}", "worker max_tokens > INT32_MAX must fail");
+        expect_param_throws("{\"max_tokens\":10.5}", "worker float max_tokens must fail");
+        expect_param_throws("{\"repeat_window\":-1}", "worker negative repeat_window must fail");
+        expect_param_throws("{\"repeat_window\":100000}", "worker huge repeat_window must fail");
+        expect_param_throws("{\"repeat_count\":-1}", "worker negative repeat_count must fail");
+        expect_param_throws("{\"repeat_count\":5000}", "worker huge repeat_count must fail");
+        expect_param_throws("{\"repeat_max_period\":-1}", "worker negative repeat_max_period must fail");
+        expect_param_throws("{\"repeat_max_period\":100000}", "worker huge repeat_max_period must fail");
+        expect_param_throws("{\"has_seed\":true,\"seed\":1.5}", "worker float seed must fail");
+        expect_param_throws("{\"eos_ids\":[-1]}", "worker negative eos_id must fail");
+        expect_param_throws("{\"eos_ids\":[131072]}", "worker oob eos_id must fail");
+        expect_param_throws("{\"input_ids\":[4294967297]}", "worker int32-wrap input_id must fail");
+        // Valid params succeed
+        const auto valid_doc = parse_json(
+            "{\"input_ids\":[1,2,3],\"max_tokens\":128,\"temperature\":0.7,\"top_p\":0.9,"
+            "\"frequency_penalty\":0.4,\"presence_penalty\":-0.2,\"repeat_window\":64,"
+            "\"repeat_count\":3,\"repeat_max_period\":1024,\"has_seed\":true,\"seed\":-42,"
+            "\"eos_ids\":[11,2],\"clear_expert_cache\":true}");
+        const auto vp = parse_worker_generate_params(valid_doc, kTestVocab);
+        const auto vids = parse_worker_input_ids(valid_doc, kTestVocab, 262144);
+        check(vp.max_tokens == 128 && std::abs(vp.temperature - 0.7f) < 1e-6f &&
+              std::abs(vp.top_p - 0.9f) < 1e-6f && vp.has_seed && vp.seed == static_cast<uint64_t>(int64_t(-42)) &&
+              vids.size() == 3 && vids[0] == 1, "valid worker params mismatch");
+        std::printf("[test-guardrails] Worker defense-in-depth numeric param validation: PASS\n");
+    }
+
+    std::printf("[test-guardrails] ALL 8 C++ GUARDRAIL CORE CHECKS PASS\n");
     return 0;
 }
 

@@ -11,6 +11,7 @@ struct JsonValue {
     enum class Type { Null, Bool, Number, String, Array, Object };
     Type type = Type::Null;
     bool bool_val = false;
+    bool is_float = false;
     double num_val = 0.0;
     int64_t int_val = 0;
     std::string str_val;

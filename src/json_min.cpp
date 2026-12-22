@@ -1,9 +1,11 @@
 #include "json_min.h"
 
 #include <cctype>
+#include <cerrno>
 #include <cmath>
 #include <cstdlib>
 #include <fstream>
+#include <limits>
 #include <sstream>
 #include <stdexcept>
 
@@ -166,26 +168,71 @@ private:
         size_t start = pos_;
         if (s_[pos_] == '-') ++pos_;
         bool is_float = false;
-        while (pos_ < s_.size() && std::isdigit(static_cast<unsigned char>(s_[pos_]))) ++pos_;
+        size_t int_digits = 0;
+        while (pos_ < s_.size() && std::isdigit(static_cast<unsigned char>(s_[pos_]))) {
+            ++pos_;
+            ++int_digits;
+        }
+        if (int_digits == 0) {
+            throw std::runtime_error("Invalid JSON number at byte " + std::to_string(start));
+        }
         if (pos_ < s_.size() && s_[pos_] == '.') {
             is_float = true;
             ++pos_;
-            while (pos_ < s_.size() && std::isdigit(static_cast<unsigned char>(s_[pos_]))) ++pos_;
+            size_t frac_digits = 0;
+            while (pos_ < s_.size() && std::isdigit(static_cast<unsigned char>(s_[pos_]))) {
+                ++pos_;
+                ++frac_digits;
+            }
+            if (frac_digits == 0) {
+                throw std::runtime_error("Invalid JSON fraction at byte " + std::to_string(start));
+            }
         }
         if (pos_ < s_.size() && (s_[pos_] == 'e' || s_[pos_] == 'E')) {
             is_float = true;
             ++pos_;
             if (pos_ < s_.size() && (s_[pos_] == '+' || s_[pos_] == '-')) ++pos_;
-            while (pos_ < s_.size() && std::isdigit(static_cast<unsigned char>(s_[pos_]))) ++pos_;
+            size_t exp_digits = 0;
+            while (pos_ < s_.size() && std::isdigit(static_cast<unsigned char>(s_[pos_]))) {
+                ++pos_;
+                ++exp_digits;
+            }
+            if (exp_digits == 0) {
+                throw std::runtime_error("Invalid JSON exponent at byte " + std::to_string(start));
+            }
         }
         std::string sub = s_.substr(start, pos_ - start);
         JsonValue v;
         v.type = JsonValue::Type::Number;
-        v.num_val = std::strtod(sub.c_str(), nullptr);
-        if (!std::isfinite(v.num_val)) {
-            throw std::runtime_error("Non-finite JSON number: " + sub);
+        v.is_float = is_float;
+
+        errno = 0;
+        char* end_d = nullptr;
+        v.num_val = std::strtod(sub.c_str(), &end_d);
+        if (end_d != sub.c_str() + sub.size() || !std::isfinite(v.num_val)) {
+            throw std::runtime_error("Non-finite or malformed JSON number: " + sub);
         }
-        v.int_val = is_float ? static_cast<int64_t>(v.num_val) : std::strtoll(sub.c_str(), nullptr, 10);
+
+        if (is_float) {
+            // Exact IEEE-754 double bounds for UB-free static_cast<int64_t>:
+            // -2^63 is exact in double (INT64_MIN); +2^63 is exact in double and strictly > INT64_MAX.
+            constexpr double kInt64MinD = -9223372036854775808.0;
+            constexpr double kInt64MaxExclD = 9223372036854775808.0;
+            if (!(v.num_val >= kInt64MinD && v.num_val < kInt64MaxExclD)) {
+                throw std::runtime_error("JSON number out of int64 range: " + sub);
+            }
+            v.int_val = static_cast<int64_t>(v.num_val);
+        } else {
+            errno = 0;
+            char* end_i = nullptr;
+            const long long parsed_ll = std::strtoll(sub.c_str(), &end_i, 10);
+            if (errno == ERANGE || end_i != sub.c_str() + sub.size() ||
+                parsed_ll < std::numeric_limits<int64_t>::min() ||
+                parsed_ll > std::numeric_limits<int64_t>::max()) {
+                throw std::runtime_error("JSON integer out of int64 range: " + sub);
+            }
+            v.int_val = static_cast<int64_t>(parsed_ll);
+        }
         return v;
     }
 

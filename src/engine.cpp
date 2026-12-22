@@ -3348,6 +3348,9 @@ int32_t sample_next_token_f32(const std::vector<float>& logits, float temperatur
     }
 
     const float inv_t = 1.0f / temperature;
+    if (!std::isfinite(inv_t)) {
+        return argmax_i;
+    }
     const bool use_top_p = (top_p > 0.0f && top_p < 1.0f);
 
     if (!use_top_p) {

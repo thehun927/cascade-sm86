@@ -4,9 +4,11 @@
 #include "cpu_iq4_worker.h"
 #include "expert_cache.h"
 #include "model_config.h"
+#include "prefix_cache.h"
 #include "runtime_state.h"
 #include "safetensors_loader.h"
 
+#include <array>
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
@@ -59,6 +61,11 @@ struct EngineOptions {
 
     // Slice F: Opt-in INT8 + per-token-head FP16 scale KV cache (default OFF -> f16 KV path untouched!)
     bool kv_int8 = false;
+
+    // Slice P: Opt-in cross-request single-slot prefix cache (default OFF -> 0 B host RAM, kDefaultMaxSpan=32768)
+    bool prefix_cache = false;
+    int prefix_cache_span = 8192;
+    int prefix_cache_max_checkpoints = 32;
 };
 
 struct DecodeStats {
@@ -99,6 +106,7 @@ struct GenerateParams {
     bool has_seed = false;
     std::vector<int32_t> eos_token_ids = {11, 2};
     bool clear_expert_cache = true; // per-request determinism & zero cross-request state leakage
+    bool cache_prompt = true;       // Slice P: inert unless EngineOptions::prefix_cache == true
     // Verbatim token-span repetition circuit-breaker (0 disables)
     int repeat_window = 64;         // trailing window W that must repeat verbatim
     int repeat_count = 3;           // consecutive verbatim repeats K required to fire
@@ -115,6 +123,9 @@ struct GenerateResult {
     int repeat_count = 0;
     int prompt_tokens = 0;
     int completion_tokens = 0;
+    int cached_tokens = 0;
+    int prefill_tokens_computed = 0;
+    double restore_s = 0.0;
     double prefill_s = 0.0;
     double seed_s = 0.0;
     double decode_s = 0.0;
@@ -216,7 +227,10 @@ public:
                         double* out_mean_nll = nullptr,
                         const ForwardHooks* hooks = nullptr,
                         const std::atomic<bool>* cancel_flag = nullptr,
-                        const std::function<void(int, int)>& on_prefill_progress = nullptr);
+                        const std::function<void(int, int)>& on_prefill_progress = nullptr,
+                        int past_len = 0,
+                        int total_prompt_tokens = 0,
+                        bool capture_prefix_spans = false);
 
     // Fast single-token greedy decode step (zero per-token host allocations; returns greedy argmax token ID directly;
     // optionally copies FP32 logits if h_logits_out != nullptr).
@@ -255,6 +269,12 @@ public:
                             std::vector<uint16_t>& h_k_out, std::vector<uint16_t>& h_v_out);
     const DecodeStats& decode_stats() const { return stats_; }
     const ExpertCache& expert_cache() const { return expert_cache_; }
+    const PrefixCache& prefix_cache() const { return prefix_cache_; }
+    PrefixCache& prefix_cache() { return prefix_cache_; }
+    const std::array<uint8_t, 32>& prefix_config_sha256() const { return prefix_config_sha256_; }
+    // Explicit batched Mamba-2 checkpoint DMA helpers (23 conv + 23 ssm FP32 = 46 buffers). Returns elapsed ms.
+    double capture_mamba_state_to_slab(uint8_t* h_slab_ptr);
+    double restore_mamba_state_from_slab(const uint8_t* h_slab_ptr);
     const EngineOptions& options() const { return opts_; }
     void set_cpu_miss_share(float s) { opts_.cpu_miss_share = s; }
 
@@ -284,6 +304,17 @@ private:
     void destroy_decode_graphs();
     void init_spec_graphs();
     void destroy_spec_graphs();
+    void reset_state_housekeeping(bool clear_expert_cache);
+    std::array<uint8_t, 32> build_prefix_config_fingerprint() const;
+    bool capture_span_checkpoint(int span_end_global, const int32_t* span_tokens_ptr, int span_len,
+                                 const std::atomic<bool>* cancel_flag);
+    bool capture_exact_checkpoint(const int32_t* full_prompt_ids, int T,
+                                  const std::vector<float>& last_logits,
+                                  const std::atomic<bool>* cancel_flag);
+    bool restore_prefix_checkpoint(const MambaCheckpoint& ckpt,
+                                   const int32_t* prompt_ids, int T,
+                                   const std::array<uint8_t, 32>& cur_fp,
+                                   double& out_restore_s);
     void forward_moe_decode_streaming(int layer_idx, int eslot, const bf16_t* d_x_in, bf16_t* d_x_out);
     void forward_moe_verify_readonly(int layer_idx, int eslot, int B, const bf16_t* d_x_in, bf16_t* d_x_out);
     bool forward_tokens_spanned(const int32_t* h_token_ids, int T,
@@ -291,7 +322,10 @@ private:
                                 double* out_mean_nll,
                                 const std::atomic<bool>* cancel_flag,
                                 const std::function<void(int, int)>& on_prefill_progress,
-                                bool* out_cancelled);
+                                bool* out_cancelled,
+                                int past_len = 0,
+                                int total_prompt_tokens = 0,
+                                bool capture_prefix_spans = false);
     void ensure_span_host_buffers(int span_tokens);
     void launch_iq4_linear_bf16(const bf16_t* d_x, const Iq4DeviceMatrix& w, bf16_t* d_y,
                                 int T, int N, int K, bool fuse_relu2 = false, const bf16_t* residual = nullptr);
@@ -468,6 +502,14 @@ private:
     std::vector<float> tinker_top6_weights_;
     uint64_t tinker_kept_experts_sum_ = 0;
     uint64_t tinker_kept_layers_sum_ = 0;
+
+    // Slice P: Lazy single-slot prefix cache (0 B host RAM when opts_.prefix_cache == false)
+    PrefixCache prefix_cache_;
+    std::array<uint8_t, 32> prefix_config_sha256_{};
+    cudaEvent_t ev_ckpt_ready_ = nullptr;
+    std::vector<void*> ckpt_dma_dsts_;
+    std::vector<const void*> ckpt_dma_srcs_;
+    std::vector<size_t> ckpt_dma_lens_;
 };
 
 } // namespace cascade

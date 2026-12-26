@@ -292,13 +292,154 @@ void CascadeEngine::init(const ModelWeights& weights, int max_seq_len, int max_c
     }
 
     reset_decode_stats();
+
+    // Slice P: Lazy prefix-cache slab allocation ONLY when explicitly enabled (0 B host RAM when OFF).
+    if (opts_.prefix_cache) {
+        if (max_chunk_tokens_ <= 0) {
+            throw std::runtime_error("CascadeEngine::init: prefix_cache requires max_chunk_tokens > 0");
+        }
+        if (opts_.prefix_cache_span < max_chunk_tokens_ ||
+            (opts_.prefix_cache_span % max_chunk_tokens_) != 0 ||
+            opts_.prefix_cache_span > 32768) {
+            throw std::runtime_error("CascadeEngine::init: prefix_cache_span (" +
+                                     std::to_string(opts_.prefix_cache_span) +
+                                     ") must be a multiple of max_chunk_tokens (" +
+                                     std::to_string(max_chunk_tokens_) + ") in [chunk, 32768]");
+        }
+        if (opts_.prefix_cache_max_checkpoints < 1) {
+            throw std::runtime_error("CascadeEngine::init: prefix_cache_max_checkpoints must be >= 1");
+        }
+        CUDA_CHECK(cudaEventCreateWithFlags(&ev_ckpt_ready_, cudaEventDisableTiming));
+        prefix_config_sha256_ = build_prefix_config_fingerprint();
+        prefix_cache_.allocate(cfg, opts_.prefix_cache_max_checkpoints, opts_.prefix_cache_span,
+                               prefix_config_sha256_);
+        const size_t n_dma = static_cast<size_t>(cfg.num_mamba_layers) * 2ULL;
+        ckpt_dma_dsts_.reserve(n_dma);
+        ckpt_dma_srcs_.reserve(n_dma);
+        ckpt_dma_lens_.reserve(n_dma);
+    }
 }
 
-void CascadeEngine::reset_state(bool clear_expert_cache) {
+std::array<uint8_t, 32> CascadeEngine::build_prefix_config_fingerprint() const {
+    const auto& cfg = weights_->config();
+    PrefixConfigFingerprintInput in;
+    C3kFingerprintMeta meta;
+    if (get_model_c3k_fingerprint_inputs(weights_, meta)) {
+        in.has_c3k_meta = true;
+        in.model_path = meta.model_path;
+        in.c3k_header_bytes = meta.header_bytes;
+        in.manifest_sha256 = meta.manifest_sha256;
+    }
+    in.core_quant_profile = weights_->core_quant_profile();
+    in.experts_are_iq4 = weights_->experts_are_iq4();
+    in.lm_head_is_q8 = weights_->lm_head_is_q8();
+    in.expert_stride_bytes = weights_->expert_stride_bytes();
+    in.cpu_shadow_bits = weights_->cpu_shadow_bits();
+    in.vocab_size = cfg.vocab_size;
+    in.num_hidden_layers = cfg.num_hidden_layers;
+    in.max_seq_len = state_.max_seq_len();
+    in.max_chunk_tokens = max_chunk_tokens_;
+    in.span_tokens = opts_.prefix_cache_span;
+    in.kv_int8 = opts_.kv_int8;
+    in.tinker_k4_mask = opts_.tinker_k4_mask;
+    in.tinker_k4_renorm = opts_.tinker_k4_renorm;
+    in.tinker_dynamic_tau = opts_.tinker_dynamic_tau;
+    return compute_prefix_config_fingerprint(in);
+}
+
+double CascadeEngine::capture_mamba_state_to_slab(uint8_t* h_slab_ptr) {
+    if (!prefix_cache_.enabled()) {
+        throw std::runtime_error("capture_mamba_state_to_slab: prefix cache not enabled");
+    }
+    const auto t0 = std::chrono::steady_clock::now();
+    prefix_cache_.build_checkpoint_dma_ptrs(h_slab_ptr, state_, /*d2h=*/true,
+                                              ckpt_dma_dsts_, ckpt_dma_srcs_, ckpt_dma_lens_);
+    CUDA_CHECK(cudaEventRecord(ev_ckpt_ready_, compute_stream_));
+    CUDA_CHECK(cudaStreamWaitEvent(d2h_stream_, ev_ckpt_ready_, 0));
+    memcpy_batch_async(ckpt_dma_dsts_.data(), ckpt_dma_srcs_.data(), ckpt_dma_lens_.data(),
+                       ckpt_dma_dsts_.size(), cudaMemcpyDeviceToHost, d2h_stream_);
+    CUDA_CHECK(cudaStreamSynchronize(d2h_stream_));
+    return elapsed_ms(t0, std::chrono::steady_clock::now());
+}
+
+double CascadeEngine::restore_mamba_state_from_slab(const uint8_t* h_slab_ptr) {
+    if (!prefix_cache_.enabled()) {
+        throw std::runtime_error("restore_mamba_state_from_slab: prefix cache not enabled");
+    }
+    const auto t0 = std::chrono::steady_clock::now();
+    prefix_cache_.build_checkpoint_dma_ptrs(const_cast<uint8_t*>(h_slab_ptr), state_, /*d2h=*/false,
+                                              ckpt_dma_dsts_, ckpt_dma_srcs_, ckpt_dma_lens_);
+    memcpy_batch_async(ckpt_dma_dsts_.data(), ckpt_dma_srcs_.data(), ckpt_dma_lens_.data(),
+                       ckpt_dma_dsts_.size(), cudaMemcpyHostToDevice, h2d_stream_);
+    CUDA_CHECK(cudaStreamSynchronize(h2d_stream_));
+    return elapsed_ms(t0, std::chrono::steady_clock::now());
+}
+
+bool CascadeEngine::capture_span_checkpoint(int span_end_global, const int32_t* span_tokens_ptr,
+                                            int span_len, const std::atomic<bool>* cancel_flag) {
+    if (!prefix_cache_.enabled()) return false;
+    auto is_cancelled = [&]() -> bool {
+        return cancel_flag != nullptr && cancel_flag->load(std::memory_order_acquire);
+    };
+    if (is_cancelled()) return false;
+
+    struct SlotGuard {
+        PrefixCache* cache = nullptr;
+        uint8_t* ptr = nullptr;
+        ~SlotGuard() {
+            if (cache != nullptr && ptr != nullptr) {
+                cache->return_unused_span_slot(ptr);
+            }
+        }
+    } slot_guard{&prefix_cache_, prefix_cache_.reserve_span_slot()};
+
+    (void)capture_mamba_state_to_slab(slot_guard.ptr);
+    if (is_cancelled()) {
+        return false; // slot_guard returns unused slab slot without publishing
+    }
+    prefix_cache_.publish_span_checkpoint(span_end_global, span_tokens_ptr, span_len, slot_guard.ptr);
+    slot_guard.ptr = nullptr;
+    return true;
+}
+
+bool CascadeEngine::capture_exact_checkpoint(const int32_t* full_prompt_ids, int T,
+                                             const std::vector<float>& last_logits,
+                                             const std::atomic<bool>* cancel_flag) {
+    if (!prefix_cache_.enabled() || last_logits.empty()) return false;
+    if (cancel_flag != nullptr && cancel_flag->load(std::memory_order_acquire)) return false;
+
+    uint8_t* exact_ptr = prefix_cache_.exact_slab_ptr();
+    (void)capture_mamba_state_to_slab(exact_ptr);
+    if (cancel_flag != nullptr && cancel_flag->load(std::memory_order_acquire)) return false;
+    prefix_cache_.publish_exact_checkpoint(full_prompt_ids, T, last_logits, exact_ptr);
+    return true;
+}
+
+bool CascadeEngine::restore_prefix_checkpoint(const MambaCheckpoint& ckpt,
+                                              const int32_t* prompt_ids, int T,
+                                              const std::array<uint8_t, 32>& cur_fp,
+                                              double& out_restore_s) {
+    out_restore_s = 0.0;
+    if (!prefix_cache_.enabled()) return false;
+    if (!prefix_cache_.verify_checkpoint(ckpt, prompt_ids, T, cur_fp)) {
+        return false;
+    }
+    const auto t0 = std::chrono::steady_clock::now();
+    // Shared non-state housekeeping without calling state_.reset() or invalidating prefix_cache_.
+    reset_state_housekeeping(/*clear_expert_cache=*/false);
+    const int n_attn = weights_->config().num_attn_layers;
+    for (int aslot = 0; aslot < n_attn; ++aslot) {
+        state_.set_attn_seq_len(aslot, ckpt.pos);
+    }
+    (void)restore_mamba_state_from_slab(ckpt.h_slab_ptr);
+    out_restore_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+    return true;
+}
+
+void CascadeEngine::reset_state_housekeeping(bool clear_expert_cache) {
     CUDA_CHECK(cudaStreamSynchronize(compute_stream_));
     CUDA_CHECK(cudaStreamSynchronize(d2h_stream_));
     CUDA_CHECK(cudaStreamSynchronize(h2d_stream_));
-    state_.reset();
     expert_cache_.reset_prefill_counts();
     expert_cache_.reset_fence_metadata();
     bypass_used_[0] = false;
@@ -319,6 +460,17 @@ void CascadeEngine::reset_state(bool clear_expert_cache) {
         needs_seed_ = !expert_cache_.has_any_cached();
     }
     cpu_miss_credit_ = 0.0f;
+}
+
+void CascadeEngine::reset_state(bool clear_expert_cache) {
+    CUDA_CHECK(cudaStreamSynchronize(compute_stream_));
+    CUDA_CHECK(cudaStreamSynchronize(d2h_stream_));
+    CUDA_CHECK(cudaStreamSynchronize(h2d_stream_));
+    state_.reset();
+    reset_state_housekeeping(clear_expert_cache);
+    if (prefix_cache_.enabled()) {
+        prefix_cache_.invalidate();
+    }
 }
 
 void CascadeEngine::reset_decode_stats() {
@@ -766,6 +918,15 @@ void CascadeEngine::release() {
     if (compute_stream_ != nullptr) cudaStreamSynchronize(compute_stream_);
     if (d2h_stream_ != nullptr) cudaStreamSynchronize(d2h_stream_);
     if (h2d_stream_ != nullptr) cudaStreamSynchronize(h2d_stream_);
+    if (ev_ckpt_ready_ != nullptr) {
+        cudaEventDestroy(ev_ckpt_ready_);
+        ev_ckpt_ready_ = nullptr;
+    }
+    prefix_cache_.release();
+    prefix_config_sha256_ = {};
+    ckpt_dma_dsts_.clear();
+    ckpt_dma_srcs_.clear();
+    ckpt_dma_lens_.clear();
     destroy_decode_graphs();
     cpu_pool_.shutdown();
     if (f32_scratch_aliased_) {
@@ -2528,12 +2689,17 @@ bool CascadeEngine::forward_tokens_spanned(const int32_t* h_token_ids, int T,
                                            double* out_mean_nll,
                                            const std::atomic<bool>* cancel_flag,
                                            const std::function<void(int, int)>& on_prefill_progress,
-                                           bool* out_cancelled) {
+                                           bool* out_cancelled,
+                                           int past_len,
+                                           int total_prompt_tokens,
+                                           bool capture_prefix_spans) {
     if (out_cancelled != nullptr) *out_cancelled = false;
     auto is_cancelled = [&]() -> bool {
         return cancel_flag != nullptr && cancel_flag->load(std::memory_order_acquire);
     };
-    if (opts_.disable_span_prefill || T < 128 || !weights_->experts_are_iq4() || !expert_cache_.enabled()) {
+    // Parity fix #2: evaluate short-prompt bailout against total_prompt_tokens (not suffix T).
+    const int eff_total = (total_prompt_tokens > 0) ? total_prompt_tokens : (past_len + T);
+    if (opts_.disable_span_prefill || eff_total < 128 || !weights_->experts_are_iq4() || !expert_cache_.enabled()) {
         return false;
     }
     if (is_cancelled()) {
@@ -2556,7 +2722,10 @@ bool CascadeEngine::forward_tokens_spanned(const int32_t* h_token_ids, int T,
     auto align256 = [](size_t n) -> size_t { return (n + 255ULL) & ~255ULL; };
     constexpr int kExpTileM = 2048;
     constexpr int kDefaultMaxSpan = 32768;
-    const int span_cap = (opts_.force_span_tokens > 0) ? opts_.force_span_tokens : kDefaultMaxSpan;
+    // Parity fix #1: when prefix cache is enabled, both cold and warm use prefix_cache_span.
+    const int default_max_span = (opts_.prefix_cache && opts_.prefix_cache_span > 0)
+        ? opts_.prefix_cache_span : kDefaultMaxSpan;
+    const int span_cap = (opts_.force_span_tokens > 0) ? opts_.force_span_tokens : default_max_span;
 
     // Single-charge borrow-refusal gate (upstream d85e63059, schlambos/ninfer-nemochonk-3090 / iamwavecut/ninfer-all):
     // Charge ONLY the prefill borrow against (backed_cache - locked - reserved_f32_tail).
@@ -2604,7 +2773,9 @@ bool CascadeEngine::forward_tokens_spanned(const int32_t* h_token_ids, int T,
     }
 
     // Streams-tail without words-tail fallback (upstream 88dbb98c6, schlambos/ninfer-nemochonk-3090 / iamwavecut/ninfer-all)
-    const bool use_words_cache = (mandatory_borrow_bytes(chosen_span) + words_total_bytes <= avail_borrow);
+    // Parity fix #4: evaluate words-tail decision against min(total_prompt_tokens, span_cap) so cold and warm agree.
+    const int words_ref_span = std::min(eff_total, span_cap);
+    const bool use_words_cache = (mandatory_borrow_bytes(words_ref_span) + words_total_bytes <= avail_borrow);
 
     // Drain elastic cache behind its fixed VA (decode CUDA Graphs never reference d_pool_!)
     CUDA_CHECK(cudaStreamSynchronize(compute_stream_));
@@ -2919,13 +3090,15 @@ bool CascadeEngine::forward_tokens_spanned(const int32_t* h_token_ids, int T,
                         }
                     }
                 }
-                if (opts_.track_prefill_counts && T > 1) {
-                    const int tail_start = std::max(0, T - 2048);
-                    const int hot_start = std::max(0, T - 512);
-                    if (span_off + span_T > tail_start) {
-                        const int t0 = std::max(0, tail_start - span_off);
+                // Parity fix #5: use global_pos = past_len + span_off + t against total_prompt_tokens.
+                if (opts_.track_prefill_counts && eff_total > 1) {
+                    const int tail_start = std::max(0, eff_total - 2048);
+                    const int hot_start = std::max(0, eff_total - 512);
+                    if (past_len + span_off + span_T > tail_start) {
+                        const int t0 = std::max(0, tail_start - (past_len + span_off));
                         for (int t = t0; t < span_T; ++t) {
-                            const uint32_t w = ((span_off + t) >= hot_start) ? 4u : 1u;
+                            const int global_pos = past_len + span_off + t;
+                            const uint32_t w = (global_pos >= hot_start) ? 4u : 1u;
                             for (int k = 0; k < K; ++k) {
                                 expert_cache_.record_prefill_use(eslot * E + h_span_topk_idx_[t * K + k], w);
                             }
@@ -3039,8 +3212,8 @@ bool CascadeEngine::forward_tokens_spanned(const int32_t* h_token_ids, int T,
             }
             std::swap(d_cur, d_nxt);
             if (on_prefill_progress && ((lidx & 3) == 3)) {
-                const int est_done = span_off + (span_T * (lidx + 1)) / cfg.num_hidden_layers;
-                on_prefill_progress(est_done, T);
+                const int est_done = past_len + span_off + (span_T * (lidx + 1)) / cfg.num_hidden_layers;
+                on_prefill_progress(est_done, eff_total);
             }
         }
 
@@ -3050,7 +3223,16 @@ bool CascadeEngine::forward_tokens_spanned(const int32_t* h_token_ids, int T,
             return true;
         }
         if (on_prefill_progress) {
-            on_prefill_progress(span_off + span_T, T);
+            on_prefill_progress(past_len + span_off + span_T, eff_total);
+        }
+
+        // Slice P: Capture full aligned span checkpoint after lidx == 51 finishes cleanly (never partial/cancelled).
+        if (capture_prefix_spans && prefix_cache_.enabled()) {
+            const int active_span = prefix_cache_.span_tokens();
+            const int span_end_global = past_len + span_off + span_T;
+            if (active_span > 0 && span_T == active_span && (span_end_global % active_span) == 0 && !is_cancelled()) {
+                capture_span_checkpoint(span_end_global, h_token_ids + span_off, span_T, cancel_flag);
+            }
         }
 
         // Final norm + optional NLL + last logits (d_exp_w_f32_ sits untouched in reserved_tail!)
@@ -3130,7 +3312,10 @@ void CascadeEngine::forward_tokens(const int32_t* h_token_ids, int T,
                                    double* out_mean_nll,
                                    const ForwardHooks* hooks,
                                    const std::atomic<bool>* cancel_flag,
-                                   const std::function<void(int, int)>& on_prefill_progress) {
+                                   const std::function<void(int, int)>& on_prefill_progress,
+                                   int past_len,
+                                   int total_prompt_tokens,
+                                   bool capture_prefix_spans) {
     if (T <= 0) {
         throw std::runtime_error("forward_tokens: T must be positive");
     }
@@ -3142,8 +3327,11 @@ void CascadeEngine::forward_tokens(const int32_t* h_token_ids, int T,
         return;
     }
 
-    // Fast streaming / CUDA-graphed path for T==1 decode in .c3k mode (when no debug hooks or NLL requested)
-    if (T == 1 && hooks == nullptr && out_mean_nll == nullptr && weights_->experts_are_iq4()) {
+    const int eff_total = (total_prompt_tokens > 0) ? total_prompt_tokens : (past_len + T);
+
+    // Parity fix #3: fast streaming / CUDA-graphed path fires only when total_prompt_tokens == 1
+    // (equivalently past_len == 0 && T == 1), never on a T_suffix == 1 continuation.
+    if (eff_total == 1 && hooks == nullptr && out_mean_nll == nullptr && weights_->experts_are_iq4()) {
         decode_step_greedy(h_token_ids[0], &h_last_logits_out);
         if (on_prefill_progress) on_prefill_progress(1, 1);
         return;
@@ -3169,12 +3357,13 @@ void CascadeEngine::forward_tokens(const int32_t* h_token_ids, int T,
     bool spanned_cancelled = false;
     if (hooks == nullptr &&
         forward_tokens_spanned(h_token_ids, T, h_last_logits_out, out_mean_nll,
-                               cancel_flag, on_prefill_progress, &spanned_cancelled)) {
+                               cancel_flag, on_prefill_progress, &spanned_cancelled,
+                               past_len, eff_total, capture_prefix_spans)) {
         if (spanned_cancelled || is_cancelled()) {
             h_last_logits_out.clear();
             return;
         }
-        if (T > 1 && weights_->experts_are_iq4() &&
+        if (eff_total > 1 && weights_->experts_are_iq4() &&
             expert_cache_.enabled() && opts_.auto_seed_cache && needs_seed_) {
             seed_cache_from_prefill();
         }
@@ -3231,7 +3420,7 @@ void CascadeEngine::forward_tokens(const int32_t* h_token_ids, int T,
             } else {
                 MoeDebugOut dbg;
                 const bool want_dbg = (hooks && hooks->on_layer_out && hooks->capture_moe_debug_for_layer[lidx]);
-                forward_moe_layer(lidx, d_cur, cT, d_nxt, want_dbg ? &dbg : nullptr, offset, T);
+                forward_moe_layer(lidx, d_cur, cT, d_nxt, want_dbg ? &dbg : nullptr, past_len + offset, eff_total);
                 if (hooks && hooks->on_layer_out) {
                     CUDA_CHECK(cudaStreamSynchronize(compute_stream_));
                     hooks->on_layer_out(lidx, d_nxt, cT, want_dbg ? &dbg : nullptr);
@@ -3616,34 +3805,154 @@ GenerateResult CascadeEngine::generate(const std::vector<int32_t>& prompt_ids,
         return res;
     }
 
-    reset_state(params.clear_expert_cache);
-    reset_decode_stats();
-    reset_nonfinite_logit_count();
-
-    if (cancel_flag != nullptr && cancel_flag->load(std::memory_order_acquire)) {
-        res.stop_reason = "cancelled";
-        res.completion_tokens = 0;
-        return res;
-    }
-    if (on_prefill_progress) {
-        on_prefill_progress(0, T);
-    }
-
+    const bool prefix_active = opts_.prefix_cache && prefix_cache_.enabled();
+    const bool allow_cache = prefix_active && params.cache_prompt;
     std::vector<float> logits;
-    const auto t_pf0 = std::chrono::steady_clock::now();
-    forward_tokens(prompt_ids.data(), T, logits, nullptr, nullptr, cancel_flag, on_prefill_progress);
-    const double pf_wall_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_pf0).count();
-    res.seed_s = last_seed_s();
-    res.prefill_s = std::max(1e-9, pf_wall_s - res.seed_s);
-    res.prefill_tps = static_cast<double>(T) / res.prefill_s;
 
-    if ((cancel_flag != nullptr && cancel_flag->load(std::memory_order_acquire)) || logits.empty()) {
-        res.stop_reason = "cancelled";
-        res.completion_tokens = 0;
-        return res;
-    }
+    try {
+        reset_decode_stats();
+        reset_nonfinite_logit_count();
 
-    const bool greedy = (params.temperature <= 0.0f);
+        if (!allow_cache) {
+            // Either prefix cache is OFF (unchanged mainline path) or request opted out
+            // (Row 4: mandatory slot eviction via reset_state() and no checkpoint recording).
+            reset_state(params.clear_expert_cache);
+
+            if (cancel_flag != nullptr && cancel_flag->load(std::memory_order_acquire)) {
+                res.stop_reason = "cancelled";
+                res.completion_tokens = 0;
+                return res;
+            }
+            if (on_prefill_progress) {
+                on_prefill_progress(0, T);
+            }
+
+            const auto t_pf0 = std::chrono::steady_clock::now();
+            forward_tokens(prompt_ids.data(), T, logits, nullptr, nullptr, cancel_flag, on_prefill_progress);
+            const double pf_wall_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_pf0).count();
+            res.cached_tokens = 0;
+            res.prefill_tokens_computed = T;
+            res.restore_s = 0.0;
+            res.seed_s = last_seed_s();
+            res.prefill_s = std::max(1e-9, pf_wall_s - res.seed_s);
+            res.prefill_tps = static_cast<double>(res.prefill_tokens_computed) / res.prefill_s;
+
+            if ((cancel_flag != nullptr && cancel_flag->load(std::memory_order_acquire)) || logits.empty()) {
+                res.stop_reason = "cancelled";
+                res.completion_tokens = 0;
+                return res;
+            }
+        } else {
+            // Slice P: prefix cache active for this request.
+            const std::array<uint8_t, 32> cur_fp = build_prefix_config_fingerprint();
+            if (prefix_cache_.slot().config_sha256 != cur_fp) {
+                prefix_cache_.invalidate_with_config(cur_fp);
+            }
+            const PrefixLookupResult hit = prefix_cache_.lookup(prompt_ids.data(), T, cur_fp);
+
+            bool restored = false;
+            PrefixHitKind restored_kind = PrefixHitKind::Miss;
+            int restored_C = 0;
+            double restore_s = 0.0;
+            if (hit.kind != PrefixHitKind::Miss && hit.ckpt != nullptr) {
+                const MambaCheckpoint ckpt_copy = *hit.ckpt;
+                if (restore_prefix_checkpoint(ckpt_copy, prompt_ids.data(), T, cur_fp, restore_s)) {
+                    restored = true;
+                    restored_kind = hit.kind;
+                    restored_C = ckpt_copy.pos;
+                }
+            }
+
+            if (restored && restored_kind == PrefixHitKind::Exact) {
+                // Row 2: exact-repeat hit (suffix == 0) — skip prefill and keep ExpertCache intact.
+                res.cached_tokens = restored_C;
+                res.prefill_tokens_computed = 0;
+                res.restore_s = restore_s;
+                res.seed_s = 0.0;
+                res.prefill_s = 0.0;
+                res.prefill_tps = 0.0;
+                logits = prefix_cache_.slot().exact_ckpt.last_logits;
+                if (cancel_flag != nullptr && cancel_flag->load(std::memory_order_acquire)) {
+                    res.cached_tokens = 0;
+                    res.stop_reason = "cancelled";
+                    res.completion_tokens = 0;
+                    return res;
+                }
+                if (on_prefill_progress) {
+                    on_prefill_progress(T, T);
+                }
+            } else {
+                int past_len = 0;
+                if (restored && restored_kind == PrefixHitKind::Span) {
+                    // Row 1: branch/extension hit at span boundary C < T.
+                    prefix_cache_.prepare_branch_hit(restored_C);
+                    past_len = restored_C;
+                    res.cached_tokens = restored_C;
+                    res.restore_s = restore_s;
+                } else {
+                    // Row 3 (or failed verify fallback): total eviction and cold prefill.
+                    reset_state(params.clear_expert_cache);
+                    past_len = 0;
+                    res.cached_tokens = 0;
+                    res.restore_s = 0.0;
+                }
+
+                if (cancel_flag != nullptr && cancel_flag->load(std::memory_order_acquire)) {
+                    prefix_cache_.on_cancel_at_span_boundary(prefix_cache_.valid_kv_len());
+                    res.cached_tokens = 0;
+                    res.stop_reason = "cancelled";
+                    res.completion_tokens = 0;
+                    return res;
+                }
+                if (on_prefill_progress) {
+                    on_prefill_progress(past_len, T);
+                }
+
+                const int suffix_len = T - past_len;
+                const auto t_pf0 = std::chrono::steady_clock::now();
+                forward_tokens(prompt_ids.data() + past_len, suffix_len, logits, nullptr, nullptr,
+                               cancel_flag, on_prefill_progress,
+                               /*past_len=*/past_len, /*total_prompt_tokens=*/T,
+                               /*capture_prefix_spans=*/true);
+                const double pf_wall_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_pf0).count();
+                res.prefill_tokens_computed = suffix_len;
+                res.seed_s = last_seed_s();
+                res.prefill_s = std::max(1e-9, pf_wall_s - res.seed_s);
+                res.prefill_tps = static_cast<double>(res.prefill_tokens_computed) / res.prefill_s;
+
+                if ((cancel_flag != nullptr && cancel_flag->load(std::memory_order_acquire)) || logits.empty()) {
+                    // Row 5: retain completed span checkpoints <= C_done; clear exact_ckpt.
+                    prefix_cache_.on_cancel_at_span_boundary(prefix_cache_.valid_kv_len());
+                    res.cached_tokens = 0;
+                    res.stop_reason = "cancelled";
+                    res.completion_tokens = 0;
+                    return res;
+                }
+
+                // Never cache non-finite logits (SF-7 / Row 6).
+                bool all_finite = true;
+                for (float v : logits) {
+                    if (!std::isfinite(v)) {
+                        all_finite = false;
+                        break;
+                    }
+                }
+                if (all_finite) {
+                    capture_exact_checkpoint(prompt_ids.data(), T, logits, cancel_flag);
+                    if (cancel_flag != nullptr && cancel_flag->load(std::memory_order_acquire)) {
+                        prefix_cache_.on_cancel_at_span_boundary(prefix_cache_.valid_kv_len());
+                        res.cached_tokens = 0;
+                        res.stop_reason = "cancelled";
+                        res.completion_tokens = 0;
+                        return res;
+                    }
+                } else {
+                    prefix_cache_.invalidate();
+                }
+            }
+        }
+
+        const bool greedy = (params.temperature <= 0.0f);
     const bool has_penalties = (params.frequency_penalty != 0.0f || params.presence_penalty != 0.0f);
     std::mt19937_64 rng;
     if (!greedy) {
@@ -3824,11 +4133,17 @@ GenerateResult CascadeEngine::generate(const std::vector<int32_t>& prompt_ids,
             ? (static_cast<double>(dec_steps) / res.decode_s) : 0.0;
     }
 
-    if (res.stop_reason.empty()) {
-        res.stop_reason = (eff_max < req_max) ? "ctx_limit" : "length";
+        if (res.stop_reason.empty()) {
+            res.stop_reason = (eff_max < req_max) ? "ctx_limit" : "length";
+        }
+        res.completion_tokens = static_cast<int>(res.generated_ids.size());
+        return res;
+    } catch (...) {
+        if (prefix_cache_.enabled()) {
+            prefix_cache_.invalidate();
+        }
+        throw;
     }
-    res.completion_tokens = static_cast<int>(res.generated_ids.size());
-    return res;
 }
 
 } // namespace cascade

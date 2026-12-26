@@ -6,6 +6,7 @@
 #include "model_config.h"
 #include "safetensors_loader.h"
 #include "server_worker.h"
+#include "sha256.h"
 
 #include <algorithm>
 #include <atomic>
@@ -3918,6 +3919,642 @@ int run_test_span_eq(const std::string& c3k_path) {
     return ok ? 0 : 1;
 }
 
+static int run_test_prefix_cache_unit() {
+    int passed = 0;
+    int total = 0;
+    auto check = [&](bool cond, const char* msg) {
+        if (!cond) {
+            std::fprintf(stderr, "[test-prefix-cache-unit] FAIL: %s\n", msg);
+            std::exit(1);
+        }
+    };
+    auto pass = [&](const char* name) {
+        ++passed;
+        ++total;
+        std::printf("[test-prefix-cache-unit] %s: PASS\n", name);
+    };
+
+    // 1. SHA-256 NIST vectors
+    {
+        cascade::Sha256::self_test();
+        pass("Sha256::self_test (NIST vectors)");
+    }
+
+    // Helper config fingerprint input
+    auto base_fp_input = []() -> cascade::PrefixConfigFingerprintInput {
+        cascade::PrefixConfigFingerprintInput in;
+        in.has_c3k_meta = true;
+        in.model_path = "models/cascade3_iq4nl_qcore_mambaq8.c3k";
+        in.c3k_header_bytes.fill(0x42u);
+        in.manifest_sha256.fill(0x7Au);
+        in.core_quant_profile = "iq4nl_q8lm_mambaq8_dtbf16";
+        in.experts_are_iq4 = true;
+        in.lm_head_is_q8 = true;
+        in.expert_stride_bytes = 5612544ULL;
+        in.cpu_shadow_bits = 0;
+        in.vocab_size = 131072;
+        in.num_hidden_layers = 52;
+        in.max_seq_len = 262144;
+        in.max_chunk_tokens = 512;
+        in.span_tokens = 8192;
+        in.kv_int8 = false;
+        in.tinker_k4_mask = 0;
+        in.tinker_k4_renorm = false;
+        in.tinker_dynamic_tau = 0.0f;
+        return in;
+    };
+
+    const int S = 16; // compact logical span for unit testing
+    const int T_full = 3 * S + 7;
+    std::vector<int32_t> tok(static_cast<size_t>(T_full));
+    for (int i = 0; i < T_full; ++i) tok[i] = 1000 + i;
+
+    // 2. Exact int32 LCP edge cases
+    {
+        check(cascade::compute_token_lcp(nullptr, 0, nullptr, 0) == 0, "empty/empty LCP must be 0");
+        check(cascade::compute_token_lcp(tok.data(), 0, tok.data(), T_full) == 0, "empty/nonempty LCP must be 0");
+        check(cascade::compute_token_lcp(tok.data(), T_full, tok.data(), 0) == 0, "nonempty/empty LCP must be 0");
+        check(cascade::compute_token_lcp(tok.data(), T_full, tok.data(), T_full) == T_full, "identical LCP must be T");
+        check(cascade::compute_token_lcp(tok.data(), 10, tok.data(), T_full) == 10, "shorter prefix LCP must be 10");
+        check(cascade::compute_token_lcp(tok.data(), T_full, tok.data(), 12) == 12, "shorter query LCP must be 12");
+
+        for (int idx : {0, S - 1, S, T_full - 1}) {
+            auto alt = tok;
+            alt[idx] += 9999;
+            const int got = cascade::compute_token_lcp(tok.data(), T_full, alt.data(), T_full);
+            check(got == idx, "1-token diff LCP mismatch");
+        }
+        pass("LCP edge cases (empty, identical, prefix, diffs at 0, S-1, S, T-1)");
+    }
+
+    // 3. Config fingerprint mismatch rejection
+    {
+        const auto fp0 = cascade::compute_prefix_config_fingerprint(base_fp_input());
+        check(fp0 == cascade::compute_prefix_config_fingerprint(base_fp_input()), "fingerprint must be deterministic");
+
+        auto f_kv = base_fp_input(); f_kv.kv_int8 = true;
+        check(cascade::compute_prefix_config_fingerprint(f_kv) != fp0, "kv_int8 change must alter fingerprint");
+
+        auto f_span = base_fp_input(); f_span.span_tokens = 4096;
+        check(cascade::compute_prefix_config_fingerprint(f_span) != fp0, "span change must alter fingerprint");
+
+        auto f_chunk = base_fp_input(); f_chunk.max_chunk_tokens = 1024;
+        check(cascade::compute_prefix_config_fingerprint(f_chunk) != fp0, "chunk change must alter fingerprint");
+
+        auto f_man = base_fp_input(); f_man.manifest_sha256[0] ^= 1u;
+        check(cascade::compute_prefix_config_fingerprint(f_man) != fp0, "manifest change must alter fingerprint");
+
+        auto f_hdr = base_fp_input(); f_hdr.c3k_header_bytes[8] ^= 1u;
+        check(cascade::compute_prefix_config_fingerprint(f_hdr) != fp0, "c3k header change must alter fingerprint");
+
+        auto f_path = base_fp_input(); f_path.model_path += ".alt";
+        check(cascade::compute_prefix_config_fingerprint(f_path) != fp0, "model path change must alter fingerprint");
+
+        auto f_ctx = base_fp_input(); f_ctx.max_seq_len = 131072;
+        check(cascade::compute_prefix_config_fingerprint(f_ctx) != fp0, "max_seq_len change must alter fingerprint");
+
+        auto f_k4 = base_fp_input(); f_k4.tinker_k4_mask = 1u;
+        check(cascade::compute_prefix_config_fingerprint(f_k4) != fp0, "tinker_k4_mask change must alter fingerprint");
+
+        auto f_tau = base_fp_input(); f_tau.tinker_dynamic_tau = 0.05f;
+        check(cascade::compute_prefix_config_fingerprint(f_tau) != fp0, "tinker_dynamic_tau change must alter fingerprint");
+
+        auto f_neg0 = base_fp_input(); f_neg0.tinker_dynamic_tau = -0.0f;
+        check(cascade::compute_prefix_config_fingerprint(f_neg0) == fp0, "-0.0f tau must normalize to +0.0f");
+
+        pass("Config fingerprint determinism & mismatch rejection");
+    }
+
+    // 4. Chained SHA-256 determinism & tamper detection
+    {
+        const auto fp0 = cascade::compute_prefix_config_fingerprint(base_fp_input());
+        const auto h0 = cascade::sha256_chain_root(fp0);
+        const auto h1 = cascade::sha256_chain_step(h0, tok.data(), S);
+        const auto h2 = cascade::sha256_chain_step(h1, tok.data() + S, S);
+        const auto h3 = cascade::sha256_chain_step(h2, tok.data() + 2 * S, S);
+        const auto hexact = cascade::sha256_chain_step(h3, tok.data() + 3 * S, T_full - 3 * S);
+
+        check(cascade::verify_chain_sha256(fp0, S, tok.data(), S, h1), "span 1 hash verify failed");
+        check(cascade::verify_chain_sha256(fp0, S, tok.data(), 2 * S, h2), "span 2 hash verify failed");
+        check(cascade::verify_chain_sha256(fp0, S, tok.data(), 3 * S, h3), "span 3 hash verify failed");
+        check(cascade::verify_chain_sha256(fp0, S, tok.data(), T_full, hexact), "exact tail hash verify failed");
+
+        auto bad_tok = tok;
+        bad_tok[S - 1] ^= 1;
+        check(!cascade::verify_chain_sha256(fp0, S, bad_tok.data(), T_full, hexact), "token tamper must fail verify");
+        auto bad_h = hexact;
+        bad_h[31] ^= 1u;
+        check(!cascade::verify_chain_sha256(fp0, S, tok.data(), T_full, bad_h), "digest tamper must fail verify");
+        auto fp_other = base_fp_input(); fp_other.kv_int8 = true;
+        check(!cascade::verify_chain_sha256(cascade::compute_prefix_config_fingerprint(fp_other), S, tok.data(), S, h1),
+              "config mismatch must fail chain verify");
+        pass("Chained SHA-256 determinism & tamper detection");
+    }
+
+    // 5. Checkpoint byte-size invariant (Cascade-3: 23 conv [6144,4] + 23 ssm [64,64,128] FP32 = 50,495,488 B)
+    {
+        const auto fp0 = cascade::compute_prefix_config_fingerprint(base_fp_input());
+        cascade::PrefixCache pc;
+        pc.configure_for_unit_test(/*max_checkpoints=*/32, S, fp0);
+        check(pc.conv_bytes_per_layer() == 98304ULL, "conv_bytes_per_layer must be 98,304 B");
+        check(pc.ssm_bytes_per_layer() == 2097152ULL, "ssm_bytes_per_layer must be 2,097,152 B");
+        check(pc.checkpoint_bytes() == 50495488ULL, "checkpoint_bytes must be 50,495,488 B");
+        check(pc.free_span_slots() == 32, "initial free span slots must equal max_checkpoints");
+        check(pc.total_slab_bytes() == 0ULL && !pc.is_cuda_registered(), "unit-test mode must allocate 0 CUDA bytes");
+        pass("Checkpoint geometry (50,495,488 B / 48.156 MiB) & 0-VRAM virtual pool");
+    }
+
+    // 6. Checkpoint selection rules (exact-repeat, span floor, strict < T, below-threshold miss, config mismatch)
+    {
+        const auto fp0 = cascade::compute_prefix_config_fingerprint(base_fp_input());
+        auto fp_alt_in = base_fp_input(); fp_alt_in.manifest_sha256[31] ^= 0xFFu;
+        const auto fp_alt = cascade::compute_prefix_config_fingerprint(fp_alt_in);
+
+        cascade::PrefixCache pc;
+        pc.configure_for_unit_test(/*max_checkpoints=*/8, S, fp0);
+        std::vector<float> dummy_logits(4, 1.0f);
+
+        for (int k = 1; k <= 3; ++k) {
+            uint8_t* ptr = pc.reserve_span_slot();
+            pc.publish_span_checkpoint(k * S, tok.data() + (k - 1) * S, S, ptr);
+        }
+        pc.publish_exact_checkpoint(tok.data(), T_full, dummy_logits, pc.exact_slab_ptr());
+        check(pc.check_invariants(), "invariants failed after 3 spans + exact");
+
+        // Exact repeat
+        {
+            const auto r = pc.lookup(tok.data(), T_full, fp0);
+            check(r.kind == cascade::PrefixHitKind::Exact && r.cached_tokens == T_full && r.lcp == T_full,
+                  "expected exact-repeat hit");
+            check(pc.verify_checkpoint(*r.ckpt, tok.data(), T_full, fp0), "exact verify failed");
+        }
+        // Config mismatch rejected
+        {
+            const auto r = pc.lookup(tok.data(), T_full, fp_alt);
+            check(r.kind == cascade::PrefixHitKind::Miss && r.cached_tokens == 0,
+                  "config mismatch must miss");
+        }
+        // Strict < T rule: query length == 2*S (exact matches T_full, not 2*S) -> must select S, NOT 2*S!
+        {
+            const auto r = pc.lookup(tok.data(), 2 * S, fp0);
+            check(r.kind == cascade::PrefixHitKind::Span && r.cached_tokens == S && r.lcp == 2 * S,
+                  "strict < T must select S when query length == 2*S");
+        }
+        // Span-aligned floor: diff at 2*S + 3 -> LCP = 2*S + 3 -> hit 2*S
+        {
+            auto q = tok;
+            q[2 * S + 3] += 77;
+            const auto r = pc.lookup(q.data(), T_full, fp0);
+            check(r.kind == cascade::PrefixHitKind::Span && r.cached_tokens == 2 * S && r.lcp == 2 * S + 3,
+                  "span floor must select 2*S");
+            check(pc.verify_checkpoint(*r.ckpt, q.data(), T_full, fp0), "span 2*S verify failed");
+        }
+        // Diff at S - 1 -> LCP = S - 1 < S -> miss
+        {
+            auto q = tok;
+            q[S - 1] += 77;
+            const auto r = pc.lookup(q.data(), T_full, fp0);
+            check(r.kind == cascade::PrefixHitKind::Miss && r.cached_tokens == 0 && r.lcp == S - 1,
+                  "LCP == S-1 must miss");
+        }
+        // Diff at 0 -> LCP = 0 -> miss
+        {
+            auto q = tok;
+            q[0] += 77;
+            const auto r = pc.lookup(q.data(), T_full, fp0);
+            check(r.kind == cascade::PrefixHitKind::Miss && r.cached_tokens == 0 && r.lcp == 0,
+                  "LCP == 0 must miss");
+        }
+        // Diff at S -> LCP = S -> hit S
+        {
+            auto q = tok;
+            q[S] += 77;
+            const auto r = pc.lookup(q.data(), T_full, fp0);
+            check(r.kind == cascade::PrefixHitKind::Span && r.cached_tokens == S && r.lcp == S,
+                  "LCP == S must hit S");
+        }
+        // Diff at T - 1 -> LCP = T - 1 -> hit 3*S (not exact)
+        {
+            auto q = tok;
+            q[T_full - 1] += 77;
+            const auto r = pc.lookup(q.data(), T_full, fp0);
+            check(r.kind == cascade::PrefixHitKind::Span && r.cached_tokens == 3 * S && r.lcp == T_full - 1,
+                  "LCP == T-1 must hit 3*S");
+        }
+        pass("Checkpoint selection rules (exact, strict < T, floor, below-threshold miss, config reject)");
+    }
+
+    // 7. Single-slot supersession state machine (§4.1 rows 1-6)
+    {
+        const auto fp0 = cascade::compute_prefix_config_fingerprint(base_fp_input());
+        auto fp_new_in = base_fp_input(); fp_new_in.kv_int8 = true;
+        const auto fp_new = cascade::compute_prefix_config_fingerprint(fp_new_in);
+
+        cascade::PrefixCache pc;
+        pc.configure_for_unit_test(/*max_checkpoints=*/8, S, fp0);
+        std::vector<float> dummy_logits(4, 2.0f);
+
+        auto seed_3_plus_exact = [&]() {
+            for (int k = 1; k <= 3; ++k) {
+                uint8_t* ptr = pc.reserve_span_slot();
+                pc.publish_span_checkpoint(k * S, tok.data() + (k - 1) * S, S, ptr);
+            }
+            pc.publish_exact_checkpoint(tok.data(), T_full, dummy_logits, pc.exact_slab_ptr());
+        };
+
+        // Row 1: branch prune > C preserves lineage_id, frees slots, clears exact
+        seed_3_plus_exact();
+        const uint64_t lin0 = pc.lineage_id();
+        pc.prepare_branch_hit(S);
+        check(pc.lineage_id() == lin0, "row 1 must preserve lineage_id");
+        check(pc.num_span_checkpoints() == 1 && pc.free_span_slots() == 7, "row 1 must drop 2*S, 3*S");
+        check(pc.valid_kv_len() == S && !pc.slot().exact_ckpt.valid, "row 1 must truncate ledger & clear exact");
+        check(pc.check_invariants(), "invariants failed after row 1");
+
+        // Row 5 (C_done > 0): cancel retains <= C_done, clears exact, preserves lineage_id
+        {
+            uint8_t* ptr = pc.reserve_span_slot();
+            pc.publish_span_checkpoint(2 * S, tok.data() + S, S, ptr);
+            pc.on_cancel_at_span_boundary(S);
+            check(pc.lineage_id() == lin0, "row 5 (C_done>0) must preserve lineage_id");
+            check(pc.num_span_checkpoints() == 1 && pc.valid_kv_len() == S && !pc.slot().exact_ckpt.valid,
+                  "row 5 (C_done>0) must retain <= C_done");
+            check(pc.check_invariants(), "invariants failed after row 5 (C_done>0)");
+        }
+
+        // Row 5 (C_done == 0): cold cancel invalidates & increments lineage_id
+        pc.on_cancel_at_span_boundary(0);
+        check(pc.lineage_id() == lin0 + 1, "row 5 (C_done==0) must increment lineage_id");
+        check(pc.num_span_checkpoints() == 0 && pc.free_span_slots() == 8 && pc.valid_kv_len() == 0,
+              "row 5 (C_done==0) must empty slot");
+        check(pc.check_invariants(), "invariants failed after row 5 (C_done==0)");
+
+        // Row 3/4: divergent / opt-out invalidate increments lineage_id & frees all slots
+        seed_3_plus_exact();
+        const uint64_t lin1 = pc.lineage_id();
+        pc.invalidate();
+        check(pc.lineage_id() == lin1 + 1, "row 3/4 invalidate must increment lineage_id");
+        check(pc.num_span_checkpoints() == 0 && pc.free_span_slots() == 8 && !pc.slot().exact_ckpt.valid,
+              "row 3/4 invalidate must clear all checkpoints");
+        check(pc.check_invariants(), "invariants failed after row 3/4");
+
+        // Row 6: config change rebinds & increments lineage_id
+        seed_3_plus_exact();
+        const uint64_t lin2 = pc.lineage_id();
+        pc.invalidate_with_config(fp_new);
+        check(pc.lineage_id() == lin2 + 1 && pc.slot().config_sha256 == fp_new,
+              "row 6 must increment lineage_id & rebind config");
+        check(pc.num_span_checkpoints() == 0 && pc.free_span_slots() == 8 && pc.valid_kv_len() == 0,
+              "row 6 must empty slot");
+        check(pc.check_invariants(), "invariants failed after row 6");
+
+        pass("Supersession state machine (rows 1, 3, 4, 5, 6)");
+    }
+
+    // 8. Pool thinning (§4.2 item 4)
+    {
+        const auto fp0 = cascade::compute_prefix_config_fingerprint(base_fp_input());
+        const int max_ck = 8;
+        const int n_spans = 16;
+        std::vector<int32_t> long_tok(static_cast<size_t>(n_spans * S));
+        for (int i = 0; i < n_spans * S; ++i) long_tok[i] = 5000 + i;
+
+        cascade::PrefixCache pc;
+        pc.configure_for_unit_test(max_ck, S, fp0);
+        for (int k = 1; k <= 9; ++k) {
+            uint8_t* ptr = pc.reserve_span_slot();
+            pc.publish_span_checkpoint(k * S, long_tok.data() + (k - 1) * S, S, ptr);
+            check(pc.check_invariants(), "thinning invariants failed during insert 1..9");
+        }
+        // After inserting span 9 into max_ck=8: older [1,2,3,4] thinned -> [1,3], tail [5,6,7,8] + 9 kept.
+        const std::vector<int> exp_pos_9 = {1 * S, 3 * S, 5 * S, 6 * S, 7 * S, 8 * S, 9 * S};
+        check(pc.num_span_checkpoints() == static_cast<int>(exp_pos_9.size()) && pc.free_span_slots() == 1,
+              "thinning after span 9 unexpected count");
+        for (size_t i = 0; i < exp_pos_9.size(); ++i) {
+            check(pc.slot().span_ckpts[i].pos == exp_pos_9[i], "thinning after span 9 unexpected pos");
+        }
+
+        for (int k = 10; k <= n_spans; ++k) {
+            uint8_t* ptr = pc.reserve_span_slot();
+            pc.publish_span_checkpoint(k * S, long_tok.data() + (k - 1) * S, S, ptr);
+            check(pc.check_invariants(), "thinning invariants failed during insert 10..16");
+            check(pc.num_span_checkpoints() <= max_ck, "span_ckpts exceeded max_checkpoints");
+            // Verify newest max_ck/2 trailing spans remain contiguous
+            const int n_live = pc.num_span_checkpoints();
+            const int tail = std::min(max_ck / 2, n_live);
+            for (int j = 0; j < tail; ++j) {
+                check(pc.slot().span_ckpts[n_live - 1 - j].pos == (k - j) * S,
+                      "newest trailing spans must stay contiguous");
+            }
+            // Verify surviving SHA-256 chain hashes still pass full verification
+            const auto& back_ck = pc.slot().span_ckpts.back();
+            check(pc.verify_checkpoint(back_ck, long_tok.data(), k * S, fp0),
+                  "latest checkpoint chain hash must remain valid after thinning");
+        }
+
+        // Edge case: max_checkpoints == 2 must still make forward progress
+        cascade::PrefixCache pc2;
+        pc2.configure_for_unit_test(/*max_checkpoints=*/2, S, fp0);
+        for (int k = 1; k <= 6; ++k) {
+            uint8_t* ptr = pc2.reserve_span_slot();
+            pc2.publish_span_checkpoint(k * S, long_tok.data() + (k - 1) * S, S, ptr);
+            check(pc2.check_invariants(), "pc2 invariants failed");
+            check(pc2.slot().span_ckpts.back().pos == k * S, "pc2 latest span mismatch");
+        }
+        pass("Checkpoint-pool thinning (max=8 2x stride + contiguous tail, max=2 edge case)");
+    }
+
+    std::printf("[test-prefix-cache-unit] ALL PASS (%d/%d)\n", passed, total);
+    return 0;
+}
+
+static int run_test_prefix_cache(const std::string& c3k_path) {
+    auto read_rss_mib = []() -> double {
+        std::ifstream ifs("/proc/self/statm");
+        long total_pages = 0, rss_pages = 0;
+        if (!(ifs >> total_pages >> rss_pages)) return 0.0;
+        const long page_sz = ::sysconf(_SC_PAGESIZE);
+        return static_cast<double>(rss_pages) * static_cast<double>(page_sz) / (1024.0 * 1024.0);
+    };
+    auto read_vram_used_mib = []() -> double {
+        size_t free_b = 0, total_b = 0;
+        CUDA_CHECK(cudaMemGetInfo(&free_b, &total_b));
+        return static_cast<double>(total_b - free_b) / (1024.0 * 1024.0);
+    };
+    auto max_abs_diff = [](const std::vector<float>& a, const std::vector<float>& b) -> double {
+        if (a.size() != b.size() || a.empty()) return 1e30;
+        double mx = 0.0;
+        for (size_t i = 0; i < a.size(); ++i) {
+            const double d = std::abs(static_cast<double>(a[i]) - static_cast<double>(b[i]));
+            if (d > mx) mx = d;
+        }
+        return mx;
+    };
+
+    // Load real 9,888-token prompt (long_02_needle_8k) from tests/golden_prompts.json
+    const cascade::JsonValue gp = cascade::parse_json_file("tests/golden_prompts.json");
+    std::vector<int32_t> tokens;
+    for (const auto& p : gp.at("prompts").arr_val) {
+        if (p.at("id").str_val == "long_02_needle_8k") {
+            const auto& arr = p.at("input_ids").arr_val;
+            tokens.reserve(arr.size());
+            for (const auto& v : arr) tokens.push_back(static_cast<int32_t>(v.int_val));
+            break;
+        }
+    }
+    if (static_cast<int>(tokens.size()) < 8192 + 513) {
+        throw std::runtime_error("run_test_prefix_cache: long_02_needle_8k missing or < 8705 tokens");
+    }
+    std::printf("[test-prefix-cache] Loaded long_02_needle_8k (%zu tokens) | model=%s\n",
+                tokens.size(), c3k_path.c_str());
+
+    cascade::ModelWeights weights;
+    cascade::LoadOptions lopts;
+    lopts.load_embeddings = true;
+    lopts.load_lm_head = true;
+    lopts.load_all_layers = true;
+    lopts.pin_experts_host = true;
+    lopts.pin_embeddings_host = true;
+    weights.load_c3k(c3k_path, lopts, /*verify_core_checksums=*/false);
+
+    const int ctx_len = 16384;
+    const int chunk_len = 512;
+    const int span_len = 8192;
+    const int max_ckpts = 32;
+
+    cascade::EngineOptions eopts_off;
+    eopts_off.moe_cache_mib = -1;
+    eopts_off.cpu_miss_share = 1.0f;
+    eopts_off.cpu_threads = 8;
+    eopts_off.use_cuda_graphs = true;
+    eopts_off.auto_seed_cache = true;
+    eopts_off.kv_int8 = false;
+    eopts_off.prefix_cache = false;
+
+    bool all_ok = true;
+
+    // 1. Resource guard: compare expert cache_slots, VRAM, and RSS with prefix cache OFF vs ON.
+    int slots_off = 0, slots_on = 0;
+    double rss_off_mib = 0.0, rss_on_mib = 0.0;
+    double vram_off_mib = 0.0, vram_on_mib = 0.0;
+    {
+        cascade::CascadeEngine eng_off;
+        eng_off.init(weights, ctx_len, chunk_len, eopts_off);
+        slots_off = eng_off.expert_cache().num_slots();
+        vram_off_mib = read_vram_used_mib();
+        rss_off_mib = read_rss_mib();
+        if (eng_off.prefix_cache().enabled() || eng_off.prefix_cache().total_slab_bytes() != 0ULL) {
+            std::fprintf(stderr, "[test-prefix-cache] FAIL: prefix_cache must be disabled/0B when OFF\n");
+            return 1;
+        }
+        eng_off.release();
+    }
+
+    cascade::EngineOptions eopts_on = eopts_off;
+    eopts_on.prefix_cache = true;
+    eopts_on.prefix_cache_span = span_len;
+    eopts_on.prefix_cache_max_checkpoints = max_ckpts;
+
+    {
+        cascade::CascadeEngine eng_on;
+        eng_on.init(weights, ctx_len, chunk_len, eopts_on);
+        slots_on = eng_on.expert_cache().num_slots();
+        vram_on_mib = read_vram_used_mib();
+        rss_on_mib = read_rss_mib();
+        const double slab_mib = static_cast<double>(eng_on.prefix_cache().total_slab_bytes()) / (1024.0 * 1024.0);
+        const bool slots_ok = (slots_on == slots_off);
+        all_ok = all_ok && slots_ok;
+        std::printf("[test-prefix-cache] Resource guard (ctx=%d, chunk=%d, span=%d, max_ck=%d):\n",
+                    ctx_len, chunk_len, span_len, max_ckpts);
+        std::printf("  cache_slots: OFF=%d ON=%d (%s) | slab=%.2f MiB (hugepage=%d, registered=%d)\n",
+                    slots_off, slots_on, slots_ok ? "IDENTICAL" : "MISMATCH",
+                    slab_mib,
+                    eng_on.prefix_cache().uses_hugepage_mmap() ? 1 : 0,
+                    eng_on.prefix_cache().is_cuda_registered() ? 1 : 0);
+        std::printf("  VRAM used:   OFF=%.1f MiB ON=%.1f MiB (delta=%+.1f MiB)\n",
+                    vram_off_mib, vram_on_mib, vram_on_mib - vram_off_mib);
+        std::printf("  Host RSS:    OFF=%.1f MiB ON=%.1f MiB (delta=%+.1f MiB)\n",
+                    rss_off_mib, rss_on_mib, rss_on_mib - rss_off_mib);
+
+        // 2. Batched D2H capture + H2D restore round-trip across all 46 Mamba buffers (memcmp == 0)
+        const int n_mamba = weights.config().num_mamba_layers;
+        const size_t conv_b = eng_on.prefix_cache().conv_bytes_per_layer();
+        const size_t ssm_b = eng_on.prefix_cache().ssm_bytes_per_layer();
+        std::vector<float> logits_8k;
+        eng_on.reset_state(true);
+        eng_on.forward_tokens(tokens.data(), span_len, logits_8k, nullptr, nullptr, nullptr, nullptr,
+                              /*past_len=*/0, /*total_prompt_tokens=*/span_len, /*capture_prefix_spans=*/true);
+        if (eng_on.prefix_cache().num_span_checkpoints() != 1 || eng_on.prefix_cache().valid_kv_len() != span_len) {
+            std::fprintf(stderr, "[test-prefix-cache] FAIL: expected 1 span checkpoint at %d\n", span_len);
+            return 1;
+        }
+
+        std::vector<std::vector<uint8_t>> ref_conv(n_mamba, std::vector<uint8_t>(conv_b));
+        std::vector<std::vector<uint8_t>> ref_ssm(n_mamba, std::vector<uint8_t>(ssm_b));
+        for (int m = 0; m < n_mamba; ++m) {
+            CUDA_CHECK(cudaMemcpy(ref_conv[m].data(), eng_on.state().d_conv_state[m], conv_b, cudaMemcpyDeviceToHost));
+            CUDA_CHECK(cudaMemcpy(ref_ssm[m].data(), eng_on.state().d_ssm_state[m], ssm_b, cudaMemcpyDeviceToHost));
+        }
+
+        uint8_t* test_slot = eng_on.prefix_cache().exact_slab_ptr();
+        const double cap_ms = eng_on.capture_mamba_state_to_slab(test_slot);
+        eng_on.state().reset(); // clobber device state WITHOUT invalidating prefix cache
+        const double rst_ms = eng_on.restore_mamba_state_from_slab(test_slot);
+
+        int nonzero_diffs = 0;
+        std::vector<uint8_t> tmp_conv(conv_b), tmp_ssm(ssm_b);
+        for (int m = 0; m < n_mamba; ++m) {
+            CUDA_CHECK(cudaMemcpy(tmp_conv.data(), eng_on.state().d_conv_state[m], conv_b, cudaMemcpyDeviceToHost));
+            CUDA_CHECK(cudaMemcpy(tmp_ssm.data(), eng_on.state().d_ssm_state[m], ssm_b, cudaMemcpyDeviceToHost));
+            if (std::memcmp(ref_conv[m].data(), tmp_conv.data(), conv_b) != 0) ++nonzero_diffs;
+            if (std::memcmp(ref_ssm[m].data(), tmp_ssm.data(), ssm_b) != 0) ++nonzero_diffs;
+        }
+        const bool rt_ok = (nonzero_diffs == 0);
+        all_ok = all_ok && rt_ok;
+        std::printf("[test-prefix-cache] Capture/restore round-trip (46 buffers, %.3f MiB): diffs=%d capture=%.3f ms restore=%.3f ms -> %s\n",
+                    static_cast<double>(eng_on.prefix_cache().checkpoint_bytes()) / (1024.0 * 1024.0),
+                    nonzero_diffs, cap_ms, rst_ms, rt_ok ? "PASS" : "FAIL");
+
+        // Snapshot f16 KV [0..8191] across all 6 attention layers for post-rewind bit-exactness check
+        const int n_attn = weights.config().num_attn_layers;
+        const int n_kv_h = weights.config().num_key_value_heads;
+        const int h_dim = weights.config().head_dim;
+        const int max_s = eng_on.state().max_seq_len();
+        const size_t head_slice_b = static_cast<size_t>(span_len) * h_dim * sizeof(cascade::bf16_t);
+        std::vector<std::vector<uint8_t>> ref_kv(static_cast<size_t>(n_attn) * 2ULL * n_kv_h,
+                                                 std::vector<uint8_t>(head_slice_b));
+        auto read_f16_kv_prefix = [&](std::vector<std::vector<uint8_t>>& out) {
+            for (int a = 0; a < n_attn; ++a) {
+                for (int h = 0; h < n_kv_h; ++h) {
+                    const size_t off_elems = static_cast<size_t>(h) * max_s * h_dim;
+                    CUDA_CHECK(cudaMemcpy(out[(2 * a) * n_kv_h + h].data(),
+                                          eng_on.state().d_k_cache[a] + off_elems, head_slice_b, cudaMemcpyDeviceToHost));
+                    CUDA_CHECK(cudaMemcpy(out[(2 * a + 1) * n_kv_h + h].data(),
+                                          eng_on.state().d_v_cache[a] + off_elems, head_slice_b, cudaMemcpyDeviceToHost));
+                }
+            }
+        };
+        read_f16_kv_prefix(ref_kv);
+
+        // 3. End-to-end generate() exact-repeat + KV rewind & suffix overwrite (f16)
+        cascade::GenerateParams gparams;
+        gparams.max_tokens = 4;
+        gparams.temperature = 0.0f;
+        gparams.cache_prompt = true;
+        gparams.clear_expert_cache = true;
+
+        const auto gen_cold = eng_on.generate(tokens, gparams);
+        const auto gen_exact = eng_on.generate(tokens, gparams);
+        const bool exact_ok = (gen_cold.cached_tokens == 0 &&
+                               gen_cold.prefill_tokens_computed == static_cast<int>(tokens.size()) &&
+                               gen_exact.cached_tokens == static_cast<int>(tokens.size()) &&
+                               gen_exact.prefill_tokens_computed == 0 &&
+                               gen_cold.generated_ids == gen_exact.generated_ids);
+        all_ok = all_ok && exact_ok;
+        std::printf("[test-prefix-cache] generate() exact-repeat (%zu tok): cold_cached=%d exact_cached=%d restore=%.3f ms ids_match=%d -> %s\n",
+                    tokens.size(), gen_cold.cached_tokens, gen_exact.cached_tokens,
+                    gen_exact.restore_s * 1000.0,
+                    (gen_cold.generated_ids == gen_exact.generated_ids) ? 1 : 0,
+                    exact_ok ? "PASS" : "FAIL");
+
+        // Rewind from 9,888 (+4 decoded) back to 8,192 and overwrite suffix 513 via generate()
+        const int rw_T = span_len + 513;
+        std::vector<int32_t> rw_prompt(tokens.begin(), tokens.begin() + rw_T);
+        const auto gen_rw_warm = eng_on.generate(rw_prompt, gparams);
+        const std::vector<float> rw_logits_warm = eng_on.prefix_cache().slot().exact_ckpt.last_logits;
+
+        std::vector<std::vector<uint8_t>> got_kv(ref_kv.size(), std::vector<uint8_t>(head_slice_b));
+        read_f16_kv_prefix(got_kv);
+        int kv_prefix_diffs = 0;
+        for (size_t i = 0; i < ref_kv.size(); ++i) {
+            if (std::memcmp(ref_kv[i].data(), got_kv[i].data(), head_slice_b) != 0) ++kv_prefix_diffs;
+        }
+
+        eng_on.reset_state(true);
+        std::vector<float> rw_logits_cold;
+        eng_on.forward_tokens(rw_prompt.data(), rw_T, rw_logits_cold, nullptr, nullptr, nullptr, nullptr,
+                              /*past_len=*/0, /*total_prompt_tokens=*/rw_T, /*capture_prefix_spans=*/false);
+        const double rw_max_diff = max_abs_diff(rw_logits_cold, rw_logits_warm);
+        const bool rw_ok = (gen_rw_warm.cached_tokens == span_len &&
+                            gen_rw_warm.prefill_tokens_computed == 513 &&
+                            kv_prefix_diffs == 0 &&
+                            rw_max_diff == 0.0);
+        all_ok = all_ok && rw_ok;
+        std::printf("[test-prefix-cache] KV rewind + overwrite (f16, %d->%d+%d): kv_prefix_diffs=%d cached=%d max_abs=%.6e -> %s\n",
+                    static_cast<int>(tokens.size()), span_len, 513, kv_prefix_diffs,
+                    gen_rw_warm.cached_tokens, rw_max_diff, rw_ok ? "PASS" : "FAIL");
+
+        // 4. Short-suffix boundary sweep from C = 8192 (f16 KV)
+        const std::vector<int> suffixes = {1, 31, 32, 64, 127, 128, 512, 513};
+        std::printf("[test-prefix-cache] Short-suffix sweep (f16 KV, C=%d):\n", span_len);
+        for (int ts : suffixes) {
+            const int tot = span_len + ts;
+            std::vector<int32_t> prompt(tokens.begin(), tokens.begin() + tot);
+
+            // Cold full prefill (also captures span checkpoint at 8192)
+            eng_on.reset_state(true);
+            std::vector<float> l_cold;
+            eng_on.forward_tokens(prompt.data(), tot, l_cold, nullptr, nullptr, nullptr, nullptr,
+                                  /*past_len=*/0, /*total_prompt_tokens=*/tot, /*capture_prefix_spans=*/true);
+
+            // Warm restore 8192 + suffix overwrite via generate()
+            cascade::GenerateParams sp;
+            sp.max_tokens = 1;
+            sp.temperature = 0.0f;
+            sp.cache_prompt = true;
+            sp.clear_expert_cache = true;
+            const auto g_warm = eng_on.generate(prompt, sp);
+            const std::vector<float>& l_warm = eng_on.prefix_cache().slot().exact_ckpt.last_logits;
+            const double diff = max_abs_diff(l_cold, l_warm);
+            const bool ok = (g_warm.cached_tokens == span_len &&
+                             g_warm.prefill_tokens_computed == ts &&
+                             diff == 0.0);
+            all_ok = all_ok && ok;
+            std::printf("  T_suffix=%3d (T=%d): cached=%d computed=%3d max_logit_diff=%.6e -> %s\n",
+                        ts, tot, g_warm.cached_tokens, g_warm.prefill_tokens_computed, diff, ok ? "PASS" : "FAIL");
+        }
+        eng_on.release();
+    }
+
+    // 5. KV rewind + suffix overwrite (kv-int8 variant)
+    {
+        cascade::EngineOptions eopts_q8 = eopts_on;
+        eopts_q8.kv_int8 = true;
+        cascade::CascadeEngine eng_q8;
+        eng_q8.init(weights, ctx_len, chunk_len, eopts_q8);
+
+        cascade::GenerateParams gparams;
+        gparams.max_tokens = 4;
+        gparams.temperature = 0.0f;
+        gparams.cache_prompt = true;
+        gparams.clear_expert_cache = true;
+
+        const auto gen_cold = eng_q8.generate(tokens, gparams);
+        const int rw_T = span_len + 513;
+        std::vector<int32_t> rw_prompt(tokens.begin(), tokens.begin() + rw_T);
+        const auto gen_rw_warm = eng_q8.generate(rw_prompt, gparams);
+        const std::vector<float> rw_logits_warm = eng_q8.prefix_cache().slot().exact_ckpt.last_logits;
+
+        eng_q8.reset_state(true);
+        std::vector<float> rw_logits_cold;
+        eng_q8.forward_tokens(rw_prompt.data(), rw_T, rw_logits_cold, nullptr, nullptr, nullptr, nullptr,
+                              /*past_len=*/0, /*total_prompt_tokens=*/rw_T, /*capture_prefix_spans=*/false);
+        const double rw_max_diff = max_abs_diff(rw_logits_cold, rw_logits_warm);
+        const bool ok = (gen_cold.cached_tokens == 0 &&
+                         gen_rw_warm.cached_tokens == span_len &&
+                         gen_rw_warm.prefill_tokens_computed == 513 &&
+                         rw_max_diff == 0.0);
+        all_ok = all_ok && ok;
+        std::printf("[test-prefix-cache] KV rewind + overwrite (kv-int8, %d->%d+%d): cached=%d max_abs=%.6e -> %s\n",
+                    static_cast<int>(tokens.size()), span_len, 513,
+                    gen_rw_warm.cached_tokens, rw_max_diff, ok ? "PASS" : "FAIL");
+        eng_q8.release();
+    }
+
+    std::printf("[test-prefix-cache] %s\n", all_ok ? "ALL PASS" : "FAIL");
+    return all_ok ? 0 : 1;
+}
+
 // HARD GATE for Slice C item 3: verify chunkwise Tensor-Core Mamba-2 prefill scan (sm_86 m16n8k16)
 // outputs AND FP32 carry states directly against sequential T=1 decode on real captured Cascade-3 layers
 // (L0, L2, L24, L50) over multi-chunk (3 x 1024 + 277 tail = 3,349 tokens) INCLUDING nonzero initial carry!
@@ -4820,6 +5457,12 @@ int main(int argc, char** argv) {
         if (argc >= 2 && std::strcmp(argv[1], "--test-guardrails") == 0) {
             return cascade::run_test_guardrails();
         }
+        if (argc >= 2 && std::strcmp(argv[1], "--test-prefix-cache-unit") == 0) {
+            return run_test_prefix_cache_unit();
+        }
+        if (argc >= 3 && std::strcmp(argv[1], "--test-prefix-cache") == 0) {
+            return run_test_prefix_cache(argv[2]);
+        }
         std::printf("cascade_engine (Cascade-Mabel Phase 3 sm_86 engine)\n");
         std::printf("Usage:\n");
         std::printf("  %s --self-test-empty\n", argv[0]);
@@ -4833,6 +5476,8 @@ int main(int argc, char** argv) {
         std::printf("  %s --eval-golden <model_dir> <tasks_json> <out_dir>\n", argv[0]);
         std::printf("  %s --eval-teacher-forced <model_dir> <tasks_json> <out_dir>\n", argv[0]);
         std::printf("  %s --trace-steps <model_dir> <spec_json> <out_dir>\n", argv[0]);
+        std::printf("  %s --test-prefix-cache-unit\n", argv[0]);
+        std::printf("  %s --test-prefix-cache <model.c3k>\n", argv[0]);
         return 0;
     } catch (const std::exception& e) {
         std::fprintf(stderr, "FATAL: %s\n", e.what());

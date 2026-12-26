@@ -1,6 +1,7 @@
 #include "c3k_format.h"
 #include "json_min.h"
 #include "pinned_slab.h"
+#include "prefix_cache.h"
 #include "safetensors_loader.h"
 #include "sha256.h"
 
@@ -557,6 +558,10 @@ void ModelWeights::load_c3k(const std::string& c3k_path, const LoadOptions& opts
             layers[moe_lidx[mslot]].h_expert_shadow[e] = dst_slab;
         }
     }
+
+    // Record .c3k header + raw manifest bytes for prefix-cache config fingerprinting.
+    record_model_c3k_fingerprint_inputs(this, c3k_path, base,
+                                        manifest_str.data(), manifest_str.size());
 
     // Release file mmap once all core tensors are in VRAM and routed experts are in pinned host RAM
     // so process RSS does not double-count file-backed pages alongside pinned host RAM.

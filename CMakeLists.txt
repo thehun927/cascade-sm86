@@ -44,6 +44,7 @@ add_library(cascade_core STATIC
     src/safetensors_loader.cpp
     src/c3k_loader.cpp
     src/expert_cache.cpp
+    src/prefix_cache.cpp
     src/cpu_iq4_worker.cpp
     src/runtime_state.cpp
     src/engine.cpp

@@ -251,7 +251,8 @@ public:
                             const GenerateParams& params,
                             const std::function<bool(int32_t, int)>& on_token = nullptr,
                             const std::atomic<bool>* cancel_flag = nullptr,
-                            const std::function<void(int, int)>& on_prefill_progress = nullptr);
+                            const std::function<void(int, int)>& on_prefill_progress = nullptr,
+                            const std::function<void(int, double)>& on_cache_event = nullptr);
 
     // Prefill-frequency cache seeding (populates VRAM SLRU cache from recency-weighted prefill routing counts)
     int seed_cache_from_prefill();

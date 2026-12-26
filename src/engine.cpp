@@ -3766,7 +3766,8 @@ GenerateResult CascadeEngine::generate(const std::vector<int32_t>& prompt_ids,
                                        const GenerateParams& params,
                                        const std::function<bool(int32_t, int)>& on_token,
                                        const std::atomic<bool>* cancel_flag,
-                                       const std::function<void(int, int)>& on_prefill_progress) {
+                                       const std::function<void(int, int)>& on_prefill_progress,
+                                       const std::function<void(int, double)>& on_cache_event) {
     if (weights_ == nullptr) {
         throw std::runtime_error("generate: engine not initialized");
     }
@@ -3980,6 +3981,9 @@ GenerateResult CascadeEngine::generate(const std::vector<int32_t>& prompt_ids,
 
     res.generated_ids.reserve(static_cast<size_t>(eff_max));
     int32_t next_tok = sample_next_token_f32(logits, params.temperature, params.top_p, rng);
+    if (on_cache_event) {
+        on_cache_event(res.cached_tokens, res.restore_s);
+    }
     res.generated_ids.push_back(next_tok);
     record_seen(next_tok);
     repeat_det.push_and_check(res.generated_ids);

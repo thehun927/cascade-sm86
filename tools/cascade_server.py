@@ -364,6 +364,38 @@ def parse_stop_param(stop_val: Any) -> list[str]:
     raise ValueError("stop must be a string or list of strings")
 
 
+def parse_cache_prompt_param(body: dict[str, Any]) -> bool:
+    if "cache_prompt" not in body:
+        return True
+    val = body["cache_prompt"]
+    if not isinstance(val, bool):
+        raise ValueError("cache_prompt must be a boolean")
+    return val
+
+
+def _confirmed_cached_tokens(item: WorkItem, prompt_n: int, res: dict[str, Any] | None = None) -> int:
+    if res is not None and "cached_tokens" in res:
+        raw: Any = res["cached_tokens"]
+    else:
+        with item._cache_lock:
+            raw = item.cached_tokens if item.cache_event_seen else 0
+    if not isinstance(raw, int) or isinstance(raw, bool) or raw < 0:
+        return 0
+    return min(raw, max(0, prompt_n))
+
+
+def _confirmed_restore_s(item: WorkItem, res: dict[str, Any] | None = None) -> float:
+    if res is not None and "restore_s" in res:
+        raw: Any = res["restore_s"]
+    else:
+        with item._cache_lock:
+            raw = item.restore_s if item.cache_event_seen else 0.0
+    if not isinstance(raw, (int, float)) or isinstance(raw, bool):
+        return 0.0
+    val = float(raw)
+    return val if (math.isfinite(val) and val >= 0.0) else 0.0
+
+
 def is_socket_disconnected(sock: socket.socket | None) -> bool:
     """Non-blocking Linux check for whether the peer closed/reset this TCP socket."""
     if sock is None:
@@ -408,6 +440,10 @@ class WorkItem:
     cancel_reason: str = ""
     dequeued: bool = False
     cancelled_while_queued: bool = False
+    cached_tokens: int = 0
+    restore_s: float = 0.0
+    cache_event_seen: bool = False
+    _cache_lock: threading.Lock = field(default_factory=threading.Lock)
     result: dict[str, Any] | None = None
     error: str | None = None
 
@@ -430,6 +466,8 @@ class EngineWorkerManager:
         self.queued_count = 0
         self.requests_served = 0
         self.ready_info: dict[str, Any] = {}
+        self.prefix_cache_tokens = 0
+        self.prefix_cache_checkpoints = 0
         self.startup_error: str | None = None
         self._current: dict[str, Any] | None = None
         self._active_req_id: str | None = None
@@ -448,6 +486,8 @@ class EngineWorkerManager:
             "--max-bg-promos", str(self.args.max_bg_promos),
             "--cpu-share", str(self.args.cpu_share),
             "--cpu-threads", str(self.args.cpu_threads),
+            "--prefix-cache-span", str(self.args.prefix_cache_span),
+            "--prefix-cache-max-checkpoints", str(self.args.prefix_cache_max_checkpoints),
         ]
         if self.args.no_graphs:
             cmd.append("--no-graphs")
@@ -457,6 +497,8 @@ class EngineWorkerManager:
                 cmd.extend(["--spec-ngram-n", str(self.args.spec_ngram_n)])
         if self.args.kv_int8:
             cmd.append("--kv-int8")
+        if self.args.prefix_cache:
+            cmd.append("--prefix-cache")
 
         print(f"[cascade-server] Starting engine worker: {' '.join(cmd)}", file=sys.stderr, flush=True)
         self._proc = subprocess.Popen(
@@ -506,6 +548,8 @@ class EngineWorkerManager:
                 "requests_served": self.requests_served,
                 "worker_alive": alive,
                 "info": dict(self.ready_info),
+                "prefix_cache_tokens": self.prefix_cache_tokens,
+                "prefix_cache_checkpoints": self.prefix_cache_checkpoints,
                 "current": cur,
             }
 
@@ -659,8 +703,47 @@ class EngineWorkerManager:
                                     self._current["phase"] = "decode"
                                     self._current["prefill_tokens_done"] = self._current["prompt_tokens"]
                                     self._current["completion_tokens_so_far"] = done_n
+                    elif ev == "cache":
+                        ct_raw = msg.get("cached_tokens", 0)
+                        rs_raw = msg.get("restore_s", 0.0)
+                        with item._cache_lock:
+                            if isinstance(ct_raw, int) and not isinstance(ct_raw, bool) and ct_raw >= 0:
+                                item.cached_tokens = ct_raw
+                            if (
+                                isinstance(rs_raw, (int, float))
+                                and not isinstance(rs_raw, bool)
+                                and math.isfinite(float(rs_raw))
+                                and float(rs_raw) >= 0.0
+                            ):
+                                item.restore_s = float(rs_raw)
+                            item.cache_event_seen = True
                     elif ev == "done":
                         item.result = msg
+                        if "cached_tokens" in msg or "restore_s" in msg:
+                            with item._cache_lock:
+                                if "cached_tokens" in msg:
+                                    ct_raw = msg["cached_tokens"]
+                                    if isinstance(ct_raw, int) and not isinstance(ct_raw, bool) and ct_raw >= 0:
+                                        item.cached_tokens = ct_raw
+                                        item.cache_event_seen = True
+                                if "restore_s" in msg:
+                                    rs_raw = msg["restore_s"]
+                                    if (
+                                        isinstance(rs_raw, (int, float))
+                                        and not isinstance(rs_raw, bool)
+                                        and math.isfinite(float(rs_raw))
+                                        and float(rs_raw) >= 0.0
+                                    ):
+                                        item.restore_s = float(rs_raw)
+                        with self._lock:
+                            if "prefix_cache_tokens" in msg:
+                                pct = msg["prefix_cache_tokens"]
+                                if isinstance(pct, int) and not isinstance(pct, bool) and pct >= 0:
+                                    self.prefix_cache_tokens = pct
+                            if "prefix_cache_checkpoints" in msg:
+                                pcc = msg["prefix_cache_checkpoints"]
+                                if isinstance(pcc, int) and not isinstance(pcc, bool) and pcc >= 0:
+                                    self.prefix_cache_checkpoints = pcc
                         if msg.get("cancelled") or msg.get("stop_reason") == "cancelled":
                             tag = (
                                 "cancelled_stop_sequence"
@@ -941,6 +1024,10 @@ class CascadeRequestHandler(BaseHTTPRequestHandler):
                 "max_bg_promos": st["info"].get("max_bg_promos", ctx.args.max_bg_promos),
                 "spec_ngram": st["info"].get("spec_ngram", ctx.args.spec_ngram),
                 "kv_int8": st["info"].get("kv_int8", ctx.args.kv_int8),
+                "prefix_cache": st["info"].get("prefix_cache", ctx.args.prefix_cache),
+                "prefix_cache_span": st["info"].get("prefix_cache_span", ctx.args.prefix_cache_span),
+                "prefix_cache_tokens": st["prefix_cache_tokens"],
+                "prefix_cache_checkpoints": st["prefix_cache_checkpoints"],
                 "busy": st["busy"],
                 "queue_depth": st["queue_depth"],
                 "requests_served": st["requests_served"],
@@ -1110,6 +1197,7 @@ class CascadeRequestHandler(BaseHTTPRequestHandler):
 
             input_ids = ctx.encode_chat(messages, tools, enable_thinking, ct_kwargs)
             gparams, cap_source = self._extract_gen_params(body, len(input_ids))
+            cache_prompt = parse_cache_prompt_param(body)
             stop_seqs = parse_stop_param(body.get("stop"))
             stream = bool(body.get("stream", False))
             return_token_ids = bool(body.get("return_token_ids", False))
@@ -1143,6 +1231,7 @@ class CascadeRequestHandler(BaseHTTPRequestHandler):
             "id": req_id,
             "input_ids": input_ids,
             "stream": worker_stream,
+            "cache_prompt": cache_prompt,
             **gparams,
         }
 
@@ -1231,6 +1320,10 @@ class CascadeRequestHandler(BaseHTTPRequestHandler):
                     "repeats": res.get("repeat_count"),
                 }
 
+        prompt_n = int(res["prompt_tokens"])
+        comp_n = int(res["completion_tokens"])
+        cached_n = _confirmed_cached_tokens(item, prompt_n, res)
+        restore_s = _confirmed_restore_s(item, res)
         resp: dict[str, Any] = {
             "id": req_id,
             "object": "chat.completion",
@@ -1238,9 +1331,12 @@ class CascadeRequestHandler(BaseHTTPRequestHandler):
             "model": ctx.model_id,
             "choices": [choice],
             "usage": {
-                "prompt_tokens": int(res["prompt_tokens"]),
-                "completion_tokens": int(res["completion_tokens"]),
-                "total_tokens": int(res["prompt_tokens"]) + int(res["completion_tokens"]),
+                "prompt_tokens": prompt_n,
+                "completion_tokens": comp_n,
+                "total_tokens": prompt_n + comp_n,
+                "prompt_tokens_details": {
+                    "cached_tokens": cached_n,
+                },
             },
             "timings": {
                 "prefill_s": res["prefill_s"],
@@ -1248,6 +1344,8 @@ class CascadeRequestHandler(BaseHTTPRequestHandler):
                 "decode_s": res["decode_s"],
                 "prefill_tok_per_s": res["prefill_tps"],
                 "decode_tok_per_s": res["decode_tps"],
+                "cached_tokens": cached_n,
+                "restore_s": restore_s,
             },
         }
         if return_token_ids:
@@ -1516,10 +1614,14 @@ class CascadeRequestHandler(BaseHTTPRequestHandler):
         if include_usage and (res or stop_triggered):
             comp_n = len(so_far) if stop_triggered else int(res.get("completion_tokens", len(so_far)))
             prompt_n = int(res.get("prompt_tokens", prompt_tokens)) if res else prompt_tokens
+            cached_n = _confirmed_cached_tokens(item, prompt_n, res if res else None)
             u = {
                 "prompt_tokens": prompt_n,
                 "completion_tokens": comp_n,
                 "total_tokens": prompt_n + comp_n,
+                "prompt_tokens_details": {
+                    "cached_tokens": cached_n,
+                },
             }
             self._write_sse(
                 {
@@ -1542,10 +1644,13 @@ class CascadeRequestHandler(BaseHTTPRequestHandler):
             add_special = bool(body.get("add_special_tokens", True))
             input_ids = ctx.encode_raw(body["prompt"], add_special_tokens=add_special)
             gparams, cap_source = self._extract_gen_params(body, len(input_ids))
+            cache_prompt = parse_cache_prompt_param(body)
             stop_seqs = parse_stop_param(body.get("stop"))
             stream = bool(body.get("stream", False))
             echo = bool(body.get("echo", False))
             return_token_ids = bool(body.get("return_token_ids", False))
+            stream_options = body.get("stream_options") if isinstance(body.get("stream_options"), dict) else {}
+            include_usage = bool(stream_options.get("include_usage", False))
         except PayloadTooLargeError as exc:
             self._send_error_json(413, str(exc))
             return
@@ -1574,6 +1679,7 @@ class CascadeRequestHandler(BaseHTTPRequestHandler):
             "id": req_id,
             "input_ids": input_ids,
             "stream": worker_stream,
+            "cache_prompt": cache_prompt,
             **gparams,
         }
 
@@ -1589,7 +1695,7 @@ class CascadeRequestHandler(BaseHTTPRequestHandler):
             return
 
         if stream:
-            self._stream_completion_response(item, req_id, created, stop_seqs)
+            self._stream_completion_response(item, req_id, created, len(input_ids), stop_seqs, include_usage)
             return
 
         disconnected, stop_hit_early = self._wait_non_streaming_item(item, stop_seqs)
@@ -1633,6 +1739,10 @@ class CascadeRequestHandler(BaseHTTPRequestHandler):
                     "repeats": res.get("repeat_count"),
                 }
 
+        prompt_n = int(res["prompt_tokens"])
+        comp_n = int(res["completion_tokens"])
+        cached_n = _confirmed_cached_tokens(item, prompt_n, res)
+        restore_s = _confirmed_restore_s(item, res)
         resp: dict[str, Any] = {
             "id": req_id,
             "object": "text_completion",
@@ -1640,9 +1750,12 @@ class CascadeRequestHandler(BaseHTTPRequestHandler):
             "model": ctx.model_id,
             "choices": [choice],
             "usage": {
-                "prompt_tokens": int(res["prompt_tokens"]),
-                "completion_tokens": int(res["completion_tokens"]),
-                "total_tokens": int(res["prompt_tokens"]) + int(res["completion_tokens"]),
+                "prompt_tokens": prompt_n,
+                "completion_tokens": comp_n,
+                "total_tokens": prompt_n + comp_n,
+                "prompt_tokens_details": {
+                    "cached_tokens": cached_n,
+                },
             },
             "timings": {
                 "prefill_s": res["prefill_s"],
@@ -1650,6 +1763,8 @@ class CascadeRequestHandler(BaseHTTPRequestHandler):
                 "decode_s": res["decode_s"],
                 "prefill_tok_per_s": res["prefill_tps"],
                 "decode_tok_per_s": res["decode_tps"],
+                "cached_tokens": cached_n,
+                "restore_s": restore_s,
             },
         }
         if return_token_ids:
@@ -1657,7 +1772,13 @@ class CascadeRequestHandler(BaseHTTPRequestHandler):
         self._send_json(200, resp)
 
     def _stream_completion_response(
-        self, item: WorkItem, req_id: str, created: int, stop_seqs: list[str]
+        self,
+        item: WorkItem,
+        req_id: str,
+        created: int,
+        prompt_tokens: int,
+        stop_seqs: list[str],
+        include_usage: bool = False,
     ) -> None:
         ctx: CascadeServerContext = self.server.ctx  # type: ignore[attr-defined]
         self.send_response(200)
@@ -1756,6 +1877,28 @@ class CascadeRequestHandler(BaseHTTPRequestHandler):
             )
         finish_reason = "stop" if (stop_triggered or w_stop in ("eos", "stop", "repeat_breaker")) else "length"
         self._write_sse(make_chunk("", finish_reason=finish_reason))
+        if include_usage and (res or stop_triggered):
+            comp_n = len(so_far) if stop_triggered else int(res.get("completion_tokens", len(so_far)))
+            prompt_n = int(res.get("prompt_tokens", prompt_tokens)) if res else prompt_tokens
+            cached_n = _confirmed_cached_tokens(item, prompt_n, res if res else None)
+            u = {
+                "prompt_tokens": prompt_n,
+                "completion_tokens": comp_n,
+                "total_tokens": prompt_n + comp_n,
+                "prompt_tokens_details": {
+                    "cached_tokens": cached_n,
+                },
+            }
+            self._write_sse(
+                {
+                    "id": req_id,
+                    "object": "text_completion",
+                    "created": created,
+                    "model": ctx.model_id,
+                    "choices": [],
+                    "usage": u,
+                }
+            )
         self._write_sse("[DONE]")
 
 
@@ -1782,7 +1925,24 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--spec-ngram", action="store_true", help="Enable lossless in-engine n-gram speculative decoding")
     p.add_argument("--spec-ngram-n", type=int, default=0, help="Override minimum n-gram match length (0 = auto)")
     p.add_argument("--kv-int8", action="store_true", help="Enable opt-in INT8 + per-token-head FP16 scale KV cache (default: f16 KV)")
-    return p.parse_args()
+    p.add_argument("--prefix-cache", action="store_true", help="Enable opt-in single-slot cross-request prefix cache (default: off)")
+    p.add_argument("--prefix-cache-span", type=int, default=8192, help="Checkpoint-aligned outer span size in [chunk, 32768], multiple of --chunk (default: 8192)")
+    p.add_argument("--prefix-cache-max-checkpoints", type=int, default=32, help="Maximum host span checkpoint slots (default: 32)")
+    args = p.parse_args()
+    if args.chunk <= 0:
+        p.error("--chunk must be >= 1")
+    if (
+        args.prefix_cache_span < args.chunk
+        or (args.prefix_cache_span % args.chunk) != 0
+        or args.prefix_cache_span > 32768
+    ):
+        p.error(
+            f"--prefix-cache-span ({args.prefix_cache_span}) must be a multiple of --chunk ({args.chunk}) "
+            f"in [{args.chunk}, 32768]"
+        )
+    if args.prefix_cache_max_checkpoints < 1:
+        p.error(f"--prefix-cache-max-checkpoints ({args.prefix_cache_max_checkpoints}) must be >= 1")
+    return args
 
 
 def main() -> int:

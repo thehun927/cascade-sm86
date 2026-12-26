@@ -43,7 +43,7 @@ def log_event(obj):
     with open(EVENTS_LOG, "a", encoding="utf-8") as f:
         f.write(json.dumps(obj) + "\n")
 
-sys.stdout.write(json.dumps({
+_ready_event = {
     "event": "ready",
     "ctx": 262144,
     "chunk": 512,
@@ -53,7 +53,11 @@ sys.stdout.write(json.dumps({
     "load_s": 0.01,
     "vram_free_mib": 310.0,
     "vram_total_mib": 8192.0,
-}) + "\n")
+}
+_ready_extra = os.environ.get("MOCK_READY_EXTRA_JSON", "")
+if _ready_extra:
+    _ready_event.update(json.loads(_ready_extra))
+sys.stdout.write(json.dumps(_ready_event) + "\n")
 sys.stdout.flush()
 
 mtx = threading.Lock()
@@ -1463,7 +1467,70 @@ def main() -> int:
         assert all(it.payload == {} for it in submitted_items)
         print("[unit] 25. Round 2 F3 stalled dispatcher 10 submit+cancel cycles -> physical queue len=0 & payloads released: PASS")
 
-        print("[unit] ALL 25 GUARDRAIL & ROBUSTNESS UNIT TESTS PASS")
+        # Helpers for SF-8 /health spec_ngram & kv_int8 checks (tests 26 and 27)
+        def check_health_spec_kv(cli_flags: list[str], ready_extra: dict | None, exp_spec: bool, exp_kv: bool) -> None:
+            hp = find_free_port()
+            hb = f"http://127.0.0.1:{hp}"
+            henv = os.environ.copy()
+            henv["MOCK_EVENTS_LOG"] = str(events_log)
+            if ready_extra is not None:
+                henv["MOCK_READY_EXTRA_JSON"] = json.dumps(ready_extra)
+            else:
+                henv.pop("MOCK_READY_EXTRA_JSON", None)
+            hproc = subprocess.Popen(
+                [
+                    str(PY_BIN),
+                    str(SERVER_PY),
+                    "--engine", str(mock_bin),
+                    "--model", "mock.c3k",
+                    "--host", "127.0.0.1",
+                    "--port", str(hp),
+                    *cli_flags,
+                ],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                text=True,
+                env=henv,
+            )
+            try:
+                dl = time.monotonic() + 20.0
+                while time.monotonic() < dl:
+                    try:
+                        hh = get_json(hb, "/health")
+                        if hh.get("status") == "ok":
+                            break
+                    except Exception:
+                        time.sleep(0.05)
+                else:
+                    raise RuntimeError(f"SF-8 mock server failed to start for flags={cli_flags} extra={ready_extra}")
+                assert "spec_ngram" in hh and "kv_int8" in hh, f"Missing spec/kv fields in /health: {hh}"
+                assert hh["spec_ngram"] is exp_spec, (
+                    f"flags={cli_flags} extra={ready_extra}: spec_ngram={hh['spec_ngram']!r} expected={exp_spec!r}"
+                )
+                assert hh["kv_int8"] is exp_kv, (
+                    f"flags={cli_flags} extra={ready_extra}: kv_int8={hh['kv_int8']!r} expected={exp_kv!r}"
+                )
+            finally:
+                hproc.send_signal(signal.SIGTERM)
+                hproc.wait(timeout=5)
+
+        # 26. SF-8: /health reports spec_ngram & kv_int8 from worker ready event (on & off, overriding CLI args)
+        check_health_spec_kv([], {"spec_ngram": False, "kv_int8": False}, False, False)
+        check_health_spec_kv(["--spec-ngram"], {"spec_ngram": True, "kv_int8": False}, True, False)
+        check_health_spec_kv(["--kv-int8"], {"spec_ngram": False, "kv_int8": True}, False, True)
+        check_health_spec_kv([], {"spec_ngram": True, "kv_int8": True}, True, True)
+        # Falsy False from ready event must not be overwritten by truthy CLI fallback
+        check_health_spec_kv(["--spec-ngram", "--kv-int8"], {"spec_ngram": False, "kv_int8": False}, False, False)
+        print("[unit] 26. SF-8 /health spec_ngram & kv_int8 from ready event (on/off + precedence): PASS")
+
+        # 27. SF-8: /health falls back to ctx.args.{spec_ngram,kv_int8} when ready event omits them
+        check_health_spec_kv([], None, False, False)
+        check_health_spec_kv(["--spec-ngram"], None, True, False)
+        check_health_spec_kv(["--kv-int8"], None, False, True)
+        check_health_spec_kv(["--spec-ngram", "--kv-int8"], None, True, True)
+        print("[unit] 27. SF-8 /health spec_ngram & kv_int8 fallback to ctx.args (on/off): PASS")
+
+        print("[unit] ALL 27 GUARDRAIL & ROBUSTNESS UNIT TESTS PASS")
     return 0
 
 

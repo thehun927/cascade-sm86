@@ -432,16 +432,26 @@ int run_serve_worker(int argc, char** argv) {
     eopts.use_cuda_graphs = true;
     // max_bg_promos_per_tok defaults to 1 (Slice C default)
 
+    auto require_value = [&](int& i) -> const char* {
+        if (i + 1 >= argc) {
+            throw std::runtime_error(std::string("Missing value for --serve-worker flag: ") + argv[i]);
+        }
+        return argv[++i];
+    };
+
     for (int i = 3; i < argc; ++i) {
-        if (std::strcmp(argv[i], "--ctx") == 0 && i + 1 < argc) max_seq_len = std::atoi(argv[++i]);
-        else if (std::strcmp(argv[i], "--chunk") == 0 && i + 1 < argc) max_chunk = std::atoi(argv[++i]);
-        else if (std::strcmp(argv[i], "--max-bg-promos") == 0 && i + 1 < argc) eopts.max_bg_promos_per_tok = std::atoi(argv[++i]);
-        else if (std::strcmp(argv[i], "--cpu-share") == 0 && i + 1 < argc) eopts.cpu_miss_share = std::strtof(argv[++i], nullptr);
-        else if (std::strcmp(argv[i], "--cpu-threads") == 0 && i + 1 < argc) eopts.cpu_threads = std::atoi(argv[++i]);
+        if (std::strcmp(argv[i], "--ctx") == 0) max_seq_len = std::atoi(require_value(i));
+        else if (std::strcmp(argv[i], "--chunk") == 0) max_chunk = std::atoi(require_value(i));
+        else if (std::strcmp(argv[i], "--max-bg-promos") == 0) eopts.max_bg_promos_per_tok = std::atoi(require_value(i));
+        else if (std::strcmp(argv[i], "--cpu-share") == 0) eopts.cpu_miss_share = std::strtof(require_value(i), nullptr);
+        else if (std::strcmp(argv[i], "--cpu-threads") == 0) eopts.cpu_threads = std::atoi(require_value(i));
         else if (std::strcmp(argv[i], "--no-graphs") == 0) eopts.use_cuda_graphs = false;
         else if (std::strcmp(argv[i], "--spec-ngram") == 0) eopts.spec_ngram = true;
-        else if (std::strcmp(argv[i], "--spec-ngram-n") == 0 && i + 1 < argc) eopts.spec_ngram_min = std::atoi(argv[++i]);
+        else if (std::strcmp(argv[i], "--spec-ngram-n") == 0) eopts.spec_ngram_min = std::atoi(require_value(i));
         else if (std::strcmp(argv[i], "--kv-int8") == 0) eopts.kv_int8 = true;
+        else {
+            throw std::runtime_error(std::string("Unknown --serve-worker argument: ") + argv[i]);
+        }
     }
 
     const auto t_load0 = std::chrono::steady_clock::now();
@@ -473,11 +483,12 @@ int run_serve_worker(int argc, char** argv) {
 
     std::fprintf(proto_fp,
                  "{\"event\":\"ready\",\"ctx\":%d,\"chunk\":%d,\"vocab_size\":%d,"
-                 "\"cache_slots\":%d,\"max_bg_promos\":%d,\"load_s\":%.4f,"
-                 "\"vram_free_mib\":%.1f,\"vram_total_mib\":%.1f}\n",
+                 "\"cache_slots\":%d,\"max_bg_promos\":%d,\"spec_ngram\":%s,\"kv_int8\":%s,"
+                 "\"load_s\":%.4f,\"vram_free_mib\":%.1f,\"vram_total_mib\":%.1f}\n",
                  max_seq_len, max_chunk, cfg.vocab_size,
-                 engine.expert_cache().num_slots(), eopts.max_bg_promos_per_tok, load_s,
-                 free_mib, total_mib);
+                 engine.expert_cache().num_slots(), eopts.max_bg_promos_per_tok,
+                 eopts.spec_ngram ? "true" : "false", eopts.kv_int8 ? "true" : "false",
+                 load_s, free_mib, total_mib);
     std::fflush(proto_fp);
 
     // Background stdin reader so {"cmd":"cancel","id":"..."} interrupts an in-flight generation promptly (~1 token).

@@ -939,6 +939,8 @@ class CascadeRequestHandler(BaseHTTPRequestHandler):
                 "ctx": st["info"].get("ctx", ctx.args.ctx),
                 "cache_slots": st["info"].get("cache_slots"),
                 "max_bg_promos": st["info"].get("max_bg_promos", ctx.args.max_bg_promos),
+                "spec_ngram": st["info"].get("spec_ngram", ctx.args.spec_ngram),
+                "kv_int8": st["info"].get("kv_int8", ctx.args.kv_int8),
                 "busy": st["busy"],
                 "queue_depth": st["queue_depth"],
                 "requests_served": st["requests_served"],

@@ -127,6 +127,7 @@ def main() -> int:
     ap.add_argument("--followup-prompt-id", default="chat_02_think_logic")
     ap.add_argument("--followup-max-tokens", type=int, default=256)
     ap.add_argument("--spec-ngram", action="store_true")
+    ap.add_argument("--keep-expert-cache", action="store_true")
     ap.add_argument("--out", default=str(DEFAULT_OUT))
     args = ap.parse_args()
 
@@ -150,6 +151,8 @@ def main() -> int:
     ]
     if args.spec_ngram:
         srv_cmd.append("--spec-ngram")
+    if args.keep_expert_cache:
+        srv_cmd.append("--keep-expert-cache")
 
     followup_body: dict[str, Any] = {
         "model": "cascade-3",

@@ -153,6 +153,7 @@ def main() -> int:
     ap.add_argument("--engine", default=str(ENGINE), help="Path to cascade_engine binary")
     ap.add_argument("--port", type=int, default=PORT, help="Local port for gate server")
     ap.add_argument("--out", default=str(GATE_OUT), help="Output JSON report path")
+    ap.add_argument("--keep-expert-cache", action="store_true", help="Pass --keep-expert-cache to server")
     args = ap.parse_args()
     ENGINE = Path(args.engine)
     PORT = int(args.port)
@@ -198,6 +199,8 @@ def main() -> int:
         "--cpu-share", "1.0",
         "--cpu-threads", "8",
     ]
+    if args.keep_expert_cache:
+        srv_cmd.append("--keep-expert-cache")
     print(f"[gate] Stage 2 Server: {' '.join(srv_cmd)}", flush=True)
     srv_proc = subprocess.Popen(srv_cmd, env=env_cuda(), stdout=sys.stderr, stderr=sys.stderr, text=True)
 

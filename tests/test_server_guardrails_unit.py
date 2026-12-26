@@ -292,7 +292,7 @@ while True:
         stop_reason = "eos"
     else:
         stop_reason = "length"
-    log_event({"id": req_id, "seed": seed, "steps": len(gen_ids), "cancelled": cancelled, "stop_reason": stop_reason})
+    log_event({"id": req_id, "seed": seed, "steps": len(gen_ids), "cancelled": cancelled, "stop_reason": stop_reason, "clear_expert_cache": req.get("clear_expert_cache")})
     sys.stdout.write(json.dumps({
         "event": "done",
         "id": req_id,
@@ -1530,7 +1530,81 @@ def main() -> int:
         check_health_spec_kv(["--spec-ngram", "--kv-int8"], None, True, True)
         print("[unit] 27. SF-8 /health spec_ngram & kv_int8 fallback to ctx.args (on/off): PASS")
 
-        print("[unit] ALL 27 GUARDRAIL & ROBUSTNESS UNIT TESTS PASS")
+        # Helper for Slice P0 --keep-expert-cache forwarding and /health checks (tests 28 and 29)
+        def check_keep_expert_cache(cli_flags: list[str], exp_keep: bool, exp_clear: bool) -> None:
+            kp = find_free_port()
+            kb = f"http://127.0.0.1:{kp}"
+            kenv = os.environ.copy()
+            kenv["MOCK_EVENTS_LOG"] = str(events_log)
+            kenv.pop("MOCK_READY_EXTRA_JSON", None)
+            kproc = subprocess.Popen(
+                [
+                    str(PY_BIN),
+                    str(SERVER_PY),
+                    "--engine", str(mock_bin),
+                    "--model", "mock.c3k",
+                    "--host", "127.0.0.1",
+                    "--port", str(kp),
+                    *cli_flags,
+                ],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                text=True,
+                env=kenv,
+            )
+            try:
+                dl = time.monotonic() + 20.0
+                while time.monotonic() < dl:
+                    try:
+                        kh = get_json(kb, "/health")
+                        if kh.get("status") == "ok":
+                            break
+                    except Exception:
+                        time.sleep(0.05)
+                else:
+                    raise RuntimeError(f"P0 mock server failed to start for flags={cli_flags}")
+                assert "keep_expert_cache" in kh, f"Missing keep_expert_cache in /health: {kh}"
+                assert kh["keep_expert_cache"] is exp_keep, (
+                    f"flags={cli_flags}: /health keep_expert_cache={kh['keep_expert_cache']!r} expected={exp_keep!r}"
+                )
+                ev_before = len(read_mock_events(events_log))
+                r_chat = post_json(
+                    kb,
+                    "/v1/chat/completions",
+                    {
+                        "model": "cascade-3",
+                        "messages": [{"role": "user", "content": "p0 chat check"}],
+                        "max_tokens": 4,
+                        "temperature": 0.0,
+                        "chat_template_kwargs": {"enable_thinking": False},
+                    },
+                )
+                assert r_chat["usage"]["completion_tokens"] == 4
+                r_cmpl = post_json(
+                    kb,
+                    "/v1/completions",
+                    {"model": "cascade-3", "prompt": "p0 cmpl check", "max_tokens": 4, "temperature": 0.0},
+                )
+                assert r_cmpl["usage"]["completion_tokens"] == 4
+                evs = read_mock_events(events_log)[ev_before:]
+                assert len(evs) == 2, f"Expected 2 worker events for flags={cli_flags}, got {evs}"
+                for ev in evs:
+                    assert ev.get("clear_expert_cache") is exp_clear, (
+                        f"flags={cli_flags}: forwarded clear_expert_cache={ev.get('clear_expert_cache')!r} expected={exp_clear!r}"
+                    )
+            finally:
+                kproc.send_signal(signal.SIGTERM)
+                kproc.wait(timeout=5)
+
+        # 28. Slice P0: default forwards clear_expert_cache=true and /health reports keep_expert_cache=false
+        check_keep_expert_cache([], False, True)
+        print("[unit] 28. Slice P0 default clear_expert_cache=true & /health keep_expert_cache=false: PASS")
+
+        # 29. Slice P0: --keep-expert-cache forwards clear_expert_cache=false and /health reports keep_expert_cache=true
+        check_keep_expert_cache(["--keep-expert-cache"], True, False)
+        print("[unit] 29. Slice P0 --keep-expert-cache clear_expert_cache=false & /health keep_expert_cache=true: PASS")
+
+        print("[unit] ALL 29 GUARDRAIL & ROBUSTNESS UNIT TESTS PASS")
     return 0
 
 

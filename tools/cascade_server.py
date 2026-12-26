@@ -941,6 +941,7 @@ class CascadeRequestHandler(BaseHTTPRequestHandler):
                 "max_bg_promos": st["info"].get("max_bg_promos", ctx.args.max_bg_promos),
                 "spec_ngram": st["info"].get("spec_ngram", ctx.args.spec_ngram),
                 "kv_int8": st["info"].get("kv_int8", ctx.args.kv_int8),
+                "keep_expert_cache": bool(ctx.args.keep_expert_cache),
                 "busy": st["busy"],
                 "queue_depth": st["queue_depth"],
                 "requests_served": st["requests_served"],
@@ -1063,7 +1064,7 @@ class CascadeRequestHandler(BaseHTTPRequestHandler):
             "has_seed": has_seed,
             "seed": seed,
             "eos_ids": DEFAULT_EOS_IDS,
-            "clear_expert_cache": True,
+            "clear_expert_cache": not ctx.args.keep_expert_cache,
         }
         if body.get("repeat_window") is not None:
             params_out["repeat_window"] = _parse_int_param(body["repeat_window"], "repeat_window", 0, REPEAT_WINDOW_MAX)
@@ -1782,6 +1783,7 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--spec-ngram", action="store_true", help="Enable lossless in-engine n-gram speculative decoding")
     p.add_argument("--spec-ngram-n", type=int, default=0, help="Override minimum n-gram match length (0 = auto)")
     p.add_argument("--kv-int8", action="store_true", help="Enable opt-in INT8 + per-token-head FP16 scale KV cache (default: f16 KV)")
+    p.add_argument("--keep-expert-cache", action="store_true", help="Keep the VRAM expert cache warm across requests (default: flush per request)")
     return p.parse_args()
 
 

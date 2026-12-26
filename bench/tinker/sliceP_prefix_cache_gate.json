@@ -1,0 +1,2917 @@
+{
+  "evaluated_at": "2026-12-26T06:07:40.800328+00:00",
+  "engine": "/home/attila/Projects/cascade-sm86/build/cascade_engine",
+  "model": "/home/attila/Projects/cascade-sm86/models/cascade3_iq4nl_qcore_mambaq8.c3k",
+  "tokenizer": "/home/attila/Projects/cascade-sm86/models/Nemotron-Labs-Cascade-3-30B-A3B",
+  "config": {
+    "host": "127.0.0.1",
+    "port": 8091,
+    "ctx": 262144,
+    "chunk": 512,
+    "max_bg_promos": 1,
+    "cpu_share": 1.0,
+    "cpu_threads": 8,
+    "temperature": 0.0,
+    "return_token_ids": true,
+    "default_kv": "f16",
+    "prefix_cache_span_default": 8192,
+    "prefix_cache_span_large": 32768
+  },
+  "matrix_d_stream": "constructed-in-gate",
+  "disclosures": {
+    "matrix_d_stream": "prompt_128k.bin is absent on this machine; Matrix D constructs a deterministic telemetry-filler token stream in-gate using models/Nemotron-Labs-Cascade-3-30B-A3B AutoTokenizer (style of tests/prepare_gate3_inputs.py).",
+    "neg6_adaptation": "Negative test 6 adapts plan \u00a78.4.6 (worker error/non-finite injection) to a mid-suffix TCP disconnect cancel on WARM-8192 using the cancel-parity technique."
+  },
+  "fixtures": {
+    "matrix_d_lines": 968,
+    "matrix_d_constructed_len": 69072,
+    "matrix_d_constructed_sha256_le32": "efd9c6e7a46214ec8422d9c9dbfd9416e828adb69cff97b9bada3177b5bb8d11",
+    "matrix_d_slice_69012_sha256_le32": "625e0864dea59f449016f8fecaca1041f05e7b7a637a81becc687af1fe5e3ce8",
+    "alt_stream_lines": 261,
+    "alt_stream_len": 12522,
+    "alt_stream_sha256_le32": "1cabdfd61ac910141bfeb3c6692227f441279c76d789e4aa36906b164b4fe7d0",
+    "matrix_c_preamble_repeats": 115
+  },
+  "gpu_start": {
+    "gpu": "NVIDIA GeForce RTX 3070, 8192 MiB, 751 MiB, 7104 MiB, 0 %, 52.72",
+    "compute_apps": [
+      "1038, /home/attila/llama.cpp/build/bin/llama-server, 212 MiB",
+      "3591, /usr/bin/kwin_wayland, 103 MiB"
+    ]
+  },
+  "servers": {
+    "WARM-8192": {
+      "cmd": "/home/attila/Projects/cascade-sm86/build/cascade_engine --serve /home/attila/Projects/cascade-sm86/models/cascade3_iq4nl_qcore_mambaq8.c3k --ctx 262144 --chunk 512 --host 127.0.0.1 --port 8091 --max-bg-promos 1 --cpu-share 1.0 --cpu-threads 8 --prefix-cache --prefix-cache-span 8192",
+      "health_startup": {
+        "status": "ok",
+        "model": "cascade-3",
+        "ctx": 262144,
+        "cache_slots": 592,
+        "max_bg_promos": 1,
+        "spec_ngram": false,
+        "kv_int8": false,
+        "prefix_cache": true,
+        "prefix_cache_span": 8192,
+        "prefix_cache_tokens": 0,
+        "prefix_cache_checkpoints": 0,
+        "busy": false,
+        "queue_depth": 0,
+        "requests_served": 0
+      },
+      "resources_startup": {
+        "server_rss_mib": 713.86,
+        "worker_pid": 465331,
+        "worker_rss_mib": 18796.78,
+        "gpu": {
+          "gpu": "NVIDIA GeForce RTX 3070, 8192 MiB, 7548 MiB, 307 MiB, 2 %, 54.59",
+          "compute_apps": [
+            "1038, /home/attila/llama.cpp/build/bin/llama-server, 212 MiB",
+            "3591, /usr/bin/kwin_wayland, 103 MiB",
+            "465331, /home/attila/Projects/cascade-sm86/build/cascade_engine, 6760 MiB"
+          ]
+        }
+      },
+      "health_after_matrix_d": {
+        "status": "ok",
+        "model": "cascade-3",
+        "ctx": 262144,
+        "cache_slots": 592,
+        "max_bg_promos": 1,
+        "spec_ngram": false,
+        "kv_int8": false,
+        "prefix_cache": true,
+        "prefix_cache_span": 8192,
+        "prefix_cache_tokens": 69012,
+        "prefix_cache_checkpoints": 8,
+        "busy": false,
+        "queue_depth": 0,
+        "requests_served": 101
+      },
+      "resources_after_matrix_d": {
+        "server_rss_mib": 726.04,
+        "worker_pid": 465331,
+        "worker_rss_mib": 18900.73,
+        "gpu": {
+          "gpu": "NVIDIA GeForce RTX 3070, 8192 MiB, 7548 MiB, 307 MiB, 84 %, 73.00",
+          "compute_apps": [
+            "1038, /home/attila/llama.cpp/build/bin/llama-server, 212 MiB",
+            "3591, /usr/bin/kwin_wayland, 103 MiB",
+            "465331, /home/attila/Projects/cascade-sm86/build/cascade_engine, 6760 MiB"
+          ]
+        }
+      }
+    },
+    "WARM-KV8": {
+      "cmd": "/home/attila/Projects/cascade-sm86/build/cascade_engine --serve /home/attila/Projects/cascade-sm86/models/cascade3_iq4nl_qcore_mambaq8.c3k --ctx 262144 --chunk 512 --host 127.0.0.1 --port 8091 --max-bg-promos 1 --cpu-share 1.0 --cpu-threads 8 --prefix-cache --kv-int8",
+      "health_startup": {
+        "status": "ok",
+        "model": "cascade-3",
+        "ctx": 262144,
+        "cache_slots": 686,
+        "max_bg_promos": 1,
+        "spec_ngram": false,
+        "kv_int8": true,
+        "prefix_cache": true,
+        "prefix_cache_span": 8192,
+        "prefix_cache_tokens": 0,
+        "prefix_cache_checkpoints": 0,
+        "busy": false,
+        "queue_depth": 0,
+        "requests_served": 0
+      },
+      "resources_startup": {
+        "server_rss_mib": 713.66,
+        "worker_pid": 475367,
+        "worker_rss_mib": 18795.72,
+        "gpu": {
+          "gpu": "NVIDIA GeForce RTX 3070, 8192 MiB, 7532 MiB, 322 MiB, 11 %, 64.97",
+          "compute_apps": [
+            "1038, /home/attila/llama.cpp/build/bin/llama-server, 212 MiB",
+            "3591, /usr/bin/kwin_wayland, 78 MiB",
+            "475367, /home/attila/Projects/cascade-sm86/build/cascade_engine, 6506 MiB"
+          ]
+        }
+      }
+    },
+    "WARM-SPEC": {
+      "cmd": "/home/attila/Projects/cascade-sm86/build/cascade_engine --serve /home/attila/Projects/cascade-sm86/models/cascade3_iq4nl_qcore_mambaq8.c3k --ctx 262144 --chunk 512 --host 127.0.0.1 --port 8091 --max-bg-promos 1 --cpu-share 1.0 --cpu-threads 8 --prefix-cache --spec-ngram",
+      "health_startup": {
+        "status": "ok",
+        "model": "cascade-3",
+        "ctx": 262144,
+        "cache_slots": 530,
+        "max_bg_promos": 1,
+        "spec_ngram": true,
+        "kv_int8": false,
+        "prefix_cache": true,
+        "prefix_cache_span": 8192,
+        "prefix_cache_tokens": 0,
+        "prefix_cache_checkpoints": 0,
+        "busy": false,
+        "queue_depth": 0,
+        "requests_served": 0
+      },
+      "resources_startup": {
+        "server_rss_mib": 713.71,
+        "worker_pid": 478516,
+        "worker_rss_mib": 18800.12,
+        "gpu": {
+          "gpu": "NVIDIA GeForce RTX 3070, 8192 MiB, 7551 MiB, 304 MiB, 2 %, 63.72",
+          "compute_apps": [
+            "1038, /home/attila/llama.cpp/build/bin/llama-server, 212 MiB",
+            "3591, /usr/bin/kwin_wayland, 78 MiB",
+            "476379, S:\\steamapps\\common\\DayZ\\DayZLauncher.exe, 129 MiB",
+            "478516, /home/attila/Projects/cascade-sm86/build/cascade_engine, 6444 MiB"
+          ]
+        }
+      }
+    },
+    "OFF": {
+      "cmd": "/home/attila/Projects/cascade-sm86/build/cascade_engine --serve /home/attila/Projects/cascade-sm86/models/cascade3_iq4nl_qcore_mambaq8.c3k --ctx 262144 --chunk 512 --host 127.0.0.1 --port 8091 --max-bg-promos 1 --cpu-share 1.0 --cpu-threads 8",
+      "health_startup": {
+        "status": "ok",
+        "model": "cascade-3",
+        "ctx": 262144,
+        "cache_slots": 531,
+        "max_bg_promos": 1,
+        "spec_ngram": false,
+        "kv_int8": false,
+        "prefix_cache": false,
+        "prefix_cache_span": 8192,
+        "prefix_cache_tokens": 0,
+        "prefix_cache_checkpoints": 0,
+        "busy": false,
+        "queue_depth": 0,
+        "requests_served": 0
+      },
+      "resources_startup": {
+        "server_rss_mib": 713.87,
+        "worker_pid": 480138,
+        "worker_rss_mib": 17206.66,
+        "gpu": {
+          "gpu": "NVIDIA GeForce RTX 3070, 8192 MiB, 7545 MiB, 310 MiB, 0 %, 67.00",
+          "compute_apps": [
+            "1038, /home/attila/llama.cpp/build/bin/llama-server, 212 MiB",
+            "3591, /usr/bin/kwin_wayland, 79 MiB",
+            "476379, S:\\steamapps\\common\\DayZ\\DayZLauncher.exe, 129 MiB",
+            "480138, /home/attila/Projects/cascade-sm86/build/cascade_engine, 6434 MiB"
+          ]
+        }
+      },
+      "matrix_d_cold_wall_s": 27.384,
+      "matrix_d_cold_timings": {
+        "prefill_s": 23.755335,
+        "seed_s": 0.112085,
+        "decode_s": 3.480361,
+        "prefill_tok_per_s": 2905.116,
+        "decode_tok_per_s": 73.268,
+        "cached_tokens": 0,
+        "restore_s": 0.0
+      },
+      "matrix_d_cold_cached_tokens": 0,
+      "resources_after_matrix_d": {
+        "server_rss_mib": 719.48,
+        "worker_pid": 480138,
+        "worker_rss_mib": 17270.48,
+        "gpu": {
+          "gpu": "NVIDIA GeForce RTX 3070, 8192 MiB, 7535 MiB, 320 MiB, 86 %, 73.53",
+          "compute_apps": [
+            "1038, /home/attila/llama.cpp/build/bin/llama-server, 212 MiB",
+            "3591, /usr/bin/kwin_wayland, 40 MiB",
+            "476379, S:\\steamapps\\common\\DayZ\\DayZLauncher.exe, 205 MiB",
+            "480138, /home/attila/Projects/cascade-sm86/build/cascade_engine, 6434 MiB"
+          ]
+        }
+      }
+    },
+    "WARM-32768": {
+      "cmd": "/home/attila/Projects/cascade-sm86/build/cascade_engine --serve /home/attila/Projects/cascade-sm86/models/cascade3_iq4nl_qcore_mambaq8.c3k --ctx 262144 --chunk 512 --host 127.0.0.1 --port 8091 --max-bg-promos 1 --cpu-share 1.0 --cpu-threads 8 --prefix-cache --prefix-cache-span 32768",
+      "health_startup": {
+        "status": "ok",
+        "model": "cascade-3",
+        "ctx": 262144,
+        "cache_slots": 544,
+        "max_bg_promos": 1,
+        "spec_ngram": false,
+        "kv_int8": false,
+        "prefix_cache": true,
+        "prefix_cache_span": 32768,
+        "prefix_cache_tokens": 0,
+        "prefix_cache_checkpoints": 0,
+        "busy": false,
+        "queue_depth": 0,
+        "requests_served": 0
+      },
+      "resources_startup": {
+        "server_rss_mib": 713.97,
+        "worker_pid": 480380,
+        "worker_rss_mib": 18795.71,
+        "gpu": {
+          "gpu": "NVIDIA GeForce RTX 3070, 8192 MiB, 7541 MiB, 314 MiB, 0 %, 66.00",
+          "compute_apps": [
+            "1038, /home/attila/llama.cpp/build/bin/llama-server, 212 MiB",
+            "3591, /usr/bin/kwin_wayland, 40 MiB",
+            "476379, S:\\steamapps\\common\\DayZ\\DayZLauncher.exe, 205 MiB",
+            "480380, /home/attila/Projects/cascade-sm86/build/cascade_engine, 6502 MiB"
+          ]
+        }
+      }
+    }
+  },
+  "matrices": {
+    "A_exact_repeat_golden20": {
+      "summary": {
+        "cases": 20,
+        "cases_passed": 20,
+        "tokens_compared": 4166,
+        "matched_tokens": 4166,
+        "divergences": 0,
+        "cached_tokens_assertions_passed": 20,
+        "pass": true
+      },
+      "cases": [
+        {
+          "id": "raw_01_micro",
+          "mode": "raw",
+          "prompt_tokens": 6,
+          "prompt_ids_exact": true,
+          "cold_cached_tokens": 0,
+          "cold_cached_ok": true,
+          "cold_cached_error": "",
+          "warm_t1": {
+            "expected_cached_tokens": 0,
+            "actual_cached_tokens": 0,
+            "cached_tokens_ok": true,
+            "gen_ids_exact": true,
+            "first_diff_step": -1,
+            "wall_s": 1.152,
+            "timings": {
+              "prefill_s": 0.132927,
+              "seed_s": 0.11413,
+              "decode_s": 0.89794,
+              "prefill_tok_per_s": 45.137,
+              "decode_tok_per_s": 91.32,
+              "cached_tokens": 0,
+              "restore_s": 0.0
+            }
+          },
+          "warm_t2": {
+            "expected_cached_tokens": 6,
+            "actual_cached_tokens": 6,
+            "cached_tokens_ok": true,
+            "cached_tokens_error": "",
+            "tokens_compared": 83,
+            "actual_gen_tokens": 83,
+            "matched_tokens": 83,
+            "divergences": 0,
+            "gen_ids_exact": true,
+            "first_diff_step": -1,
+            "pass": true,
+            "finish_reason_exact": true,
+            "payload_exact": true,
+            "wall_s": 0.871,
+            "timings": {
+              "prefill_s": 0.0,
+              "seed_s": 0.0,
+              "decode_s": 0.868181,
+              "prefill_tok_per_s": 0.0,
+              "decode_tok_per_s": 94.45,
+              "cached_tokens": 6,
+              "restore_s": 0.001938
+            },
+            "usage": {
+              "prompt_tokens": 6,
+              "completion_tokens": 83,
+              "total_tokens": 89,
+              "prompt_tokens_details": {
+                "cached_tokens": 6
+              }
+            }
+          },
+          "cold_wall_s": 1.157,
+          "tokens_compared": 83,
+          "matched_tokens": 83,
+          "divergences": 0,
+          "cached_tokens_ok": true,
+          "pass": true
+        },
+        {
+          "id": "raw_02_code_cont",
+          "mode": "raw",
+          "prompt_tokens": 37,
+          "prompt_ids_exact": true,
+          "cold_cached_tokens": 0,
+          "cold_cached_ok": true,
+          "cold_cached_error": "",
+          "warm_t1": {
+            "expected_cached_tokens": 0,
+            "actual_cached_tokens": 0,
+            "cached_tokens_ok": true,
+            "gen_ids_exact": true,
+            "first_diff_step": -1,
+            "wall_s": 5.329,
+            "timings": {
+              "prefill_s": 0.360677,
+              "seed_s": 0.124239,
+              "decode_s": 4.836236,
+              "prefill_tok_per_s": 102.585,
+              "decode_tok_per_s": 90.773,
+              "cached_tokens": 0,
+              "restore_s": 0.0
+            }
+          },
+          "warm_t2": {
+            "expected_cached_tokens": 37,
+            "actual_cached_tokens": 37,
+            "cached_tokens_ok": true,
+            "cached_tokens_error": "",
+            "tokens_compared": 440,
+            "actual_gen_tokens": 440,
+            "matched_tokens": 440,
+            "divergences": 0,
+            "gen_ids_exact": true,
+            "first_diff_step": -1,
+            "pass": true,
+            "finish_reason_exact": true,
+            "payload_exact": true,
+            "wall_s": 4.862,
+            "timings": {
+              "prefill_s": 0.0,
+              "seed_s": 0.0,
+              "decode_s": 4.859017,
+              "prefill_tok_per_s": 0.0,
+              "decode_tok_per_s": 90.347,
+              "cached_tokens": 37,
+              "restore_s": 0.001929
+            },
+            "usage": {
+              "prompt_tokens": 37,
+              "completion_tokens": 440,
+              "total_tokens": 477,
+              "prompt_tokens_details": {
+                "cached_tokens": 37
+              }
+            }
+          },
+          "cold_wall_s": 5.33,
+          "tokens_compared": 440,
+          "matched_tokens": 440,
+          "divergences": 0,
+          "cached_tokens_ok": true,
+          "pass": true
+        },
+        {
+          "id": "raw_03_mamba_multichunk",
+          "mode": "raw",
+          "prompt_tokens": 210,
+          "prompt_ids_exact": true,
+          "cold_cached_tokens": 0,
+          "cold_cached_ok": true,
+          "cold_cached_error": "",
+          "warm_t1": {
+            "expected_cached_tokens": 0,
+            "actual_cached_tokens": 0,
+            "cached_tokens_ok": true,
+            "gen_ids_exact": true,
+            "first_diff_step": -1,
+            "wall_s": 6.456,
+            "timings": {
+              "prefill_s": 0.934874,
+              "seed_s": 0.124252,
+              "decode_s": 5.38929,
+              "prefill_tok_per_s": 224.629,
+              "decode_tok_per_s": 94.818,
+              "cached_tokens": 0,
+              "restore_s": 0.0
+            }
+          },
+          "warm_t2": {
+            "expected_cached_tokens": 210,
+            "actual_cached_tokens": 210,
+            "cached_tokens_ok": true,
+            "cached_tokens_error": "",
+            "tokens_compared": 512,
+            "actual_gen_tokens": 512,
+            "matched_tokens": 512,
+            "divergences": 0,
+            "gen_ids_exact": true,
+            "first_diff_step": -1,
+            "pass": true,
+            "finish_reason_exact": true,
+            "payload_exact": true,
+            "wall_s": 5.382,
+            "timings": {
+              "prefill_s": 0.0,
+              "seed_s": 0.0,
+              "decode_s": 5.378305,
+              "prefill_tok_per_s": 0.0,
+              "decode_tok_per_s": 95.011,
+              "cached_tokens": 210,
+              "restore_s": 0.001925
+            },
+            "usage": {
+              "prompt_tokens": 210,
+              "completion_tokens": 512,
+              "total_tokens": 722,
+              "prompt_tokens_details": {
+                "cached_tokens": 210
+              }
+            }
+          },
+          "cold_wall_s": 6.448,
+          "tokens_compared": 512,
+          "matched_tokens": 512,
+          "divergences": 0,
+          "cached_tokens_ok": true,
+          "pass": true
+        },
+        {
+          "id": "chat_01_instruct_short",
+          "mode": "chat",
+          "prompt_tokens": 40,
+          "prompt_ids_exact": true,
+          "cold_cached_tokens": 0,
+          "cold_cached_ok": true,
+          "cold_cached_error": "",
+          "warm_t1": {
+            "expected_cached_tokens": 0,
+            "actual_cached_tokens": 0,
+            "cached_tokens_ok": true,
+            "gen_ids_exact": true,
+            "first_diff_step": -1,
+            "wall_s": 1.361,
+            "timings": {
+              "prefill_s": 0.367977,
+              "seed_s": 0.124247,
+              "decode_s": 0.861537,
+              "prefill_tok_per_s": 108.702,
+              "decode_tok_per_s": 95.179,
+              "cached_tokens": 0,
+              "restore_s": 0.0
+            }
+          },
+          "warm_t2": {
+            "expected_cached_tokens": 40,
+            "actual_cached_tokens": 40,
+            "cached_tokens_ok": true,
+            "cached_tokens_error": "",
+            "tokens_compared": 83,
+            "actual_gen_tokens": 83,
+            "matched_tokens": 83,
+            "divergences": 0,
+            "gen_ids_exact": true,
+            "first_diff_step": -1,
+            "pass": true,
+            "finish_reason_exact": true,
+            "payload_exact": true,
+            "wall_s": 0.828,
+            "timings": {
+              "prefill_s": 0.0,
+              "seed_s": 0.0,
+              "decode_s": 0.824547,
+              "prefill_tok_per_s": 0.0,
+              "decode_tok_per_s": 99.449,
+              "cached_tokens": 40,
+              "restore_s": 0.001928
+            },
+            "usage": {
+              "prompt_tokens": 40,
+              "completion_tokens": 83,
+              "total_tokens": 123,
+              "prompt_tokens_details": {
+                "cached_tokens": 40
+              }
+            }
+          },
+          "cold_wall_s": 1.383,
+          "tokens_compared": 83,
+          "matched_tokens": 83,
+          "divergences": 0,
+          "cached_tokens_ok": true,
+          "pass": true
+        },
+        {
+          "id": "chat_02_think_logic",
+          "mode": "chat",
+          "prompt_tokens": 67,
+          "prompt_ids_exact": true,
+          "cold_cached_tokens": 0,
+          "cold_cached_ok": true,
+          "cold_cached_error": "",
+          "warm_t1": {
+            "expected_cached_tokens": 0,
+            "actual_cached_tokens": 0,
+            "cached_tokens_ok": true,
+            "gen_ids_exact": true,
+            "first_diff_step": -1,
+            "wall_s": 5.842,
+            "timings": {
+              "prefill_s": 0.430808,
+              "seed_s": 0.124247,
+              "decode_s": 5.279161,
+              "prefill_tok_per_s": 155.522,
+              "decode_tok_per_s": 96.796,
+              "cached_tokens": 0,
+              "restore_s": 0.0
+            }
+          },
+          "warm_t2": {
+            "expected_cached_tokens": 67,
+            "actual_cached_tokens": 67,
+            "cached_tokens_ok": true,
+            "cached_tokens_error": "",
+            "tokens_compared": 512,
+            "actual_gen_tokens": 512,
+            "matched_tokens": 512,
+            "divergences": 0,
+            "gen_ids_exact": true,
+            "first_diff_step": -1,
+            "pass": true,
+            "finish_reason_exact": true,
+            "payload_exact": true,
+            "wall_s": 5.279,
+            "timings": {
+              "prefill_s": 0.0,
+              "seed_s": 0.0,
+              "decode_s": 5.275252,
+              "prefill_tok_per_s": 0.0,
+              "decode_tok_per_s": 96.867,
+              "cached_tokens": 67,
+              "restore_s": 0.001927
+            },
+            "usage": {
+              "prompt_tokens": 67,
+              "completion_tokens": 512,
+              "total_tokens": 579,
+              "prompt_tokens_details": {
+                "cached_tokens": 67
+              }
+            }
+          },
+          "cold_wall_s": 5.846,
+          "tokens_compared": 512,
+          "matched_tokens": 512,
+          "divergences": 0,
+          "cached_tokens_ok": true,
+          "pass": true
+        },
+        {
+          "id": "chat_03_multiturn_instruct",
+          "mode": "chat",
+          "prompt_tokens": 87,
+          "prompt_ids_exact": true,
+          "cold_cached_tokens": 0,
+          "cold_cached_ok": true,
+          "cold_cached_error": "",
+          "warm_t1": {
+            "expected_cached_tokens": 0,
+            "actual_cached_tokens": 0,
+            "cached_tokens_ok": true,
+            "gen_ids_exact": true,
+            "first_diff_step": -1,
+            "wall_s": 0.9,
+            "timings": {
+              "prefill_s": 0.47502,
+              "seed_s": 0.12424,
+              "decode_s": 0.293076,
+              "prefill_tok_per_s": 183.15,
+              "decode_tok_per_s": 92.126,
+              "cached_tokens": 0,
+              "restore_s": 0.0
+            }
+          },
+          "warm_t2": {
+            "expected_cached_tokens": 87,
+            "actual_cached_tokens": 87,
+            "cached_tokens_ok": true,
+            "cached_tokens_error": "",
+            "tokens_compared": 28,
+            "actual_gen_tokens": 28,
+            "matched_tokens": 28,
+            "divergences": 0,
+            "gen_ids_exact": true,
+            "first_diff_step": -1,
+            "pass": true,
+            "finish_reason_exact": true,
+            "payload_exact": true,
+            "wall_s": 0.248,
+            "timings": {
+              "prefill_s": 0.0,
+              "seed_s": 0.0,
+              "decode_s": 0.244666,
+              "prefill_tok_per_s": 0.0,
+              "decode_tok_per_s": 110.354,
+              "cached_tokens": 87,
+              "restore_s": 0.001926
+            },
+            "usage": {
+              "prompt_tokens": 87,
+              "completion_tokens": 28,
+              "total_tokens": 115,
+              "prompt_tokens_details": {
+                "cached_tokens": 87
+              }
+            }
+          },
+          "cold_wall_s": 0.895,
+          "tokens_compared": 28,
+          "matched_tokens": 28,
+          "divergences": 0,
+          "cached_tokens_ok": true,
+          "pass": true
+        },
+        {
+          "id": "chat_04_json_structured",
+          "mode": "chat",
+          "prompt_tokens": 79,
+          "prompt_ids_exact": true,
+          "cold_cached_tokens": 0,
+          "cold_cached_ok": true,
+          "cold_cached_error": "",
+          "warm_t1": {
+            "expected_cached_tokens": 0,
+            "actual_cached_tokens": 0,
+            "cached_tokens_ok": true,
+            "gen_ids_exact": true,
+            "first_diff_step": -1,
+            "wall_s": 0.933,
+            "timings": {
+              "prefill_s": 0.46169,
+              "seed_s": 0.124263,
+              "decode_s": 0.339495,
+              "prefill_tok_per_s": 171.11,
+              "decode_tok_per_s": 94.258,
+              "cached_tokens": 0,
+              "restore_s": 0.0
+            }
+          },
+          "warm_t2": {
+            "expected_cached_tokens": 79,
+            "actual_cached_tokens": 79,
+            "cached_tokens_ok": true,
+            "cached_tokens_error": "",
+            "tokens_compared": 33,
+            "actual_gen_tokens": 33,
+            "matched_tokens": 33,
+            "divergences": 0,
+            "gen_ids_exact": true,
+            "first_diff_step": -1,
+            "pass": true,
+            "finish_reason_exact": true,
+            "payload_exact": true,
+            "wall_s": 0.305,
+            "timings": {
+              "prefill_s": 0.0,
+              "seed_s": 0.0,
+              "decode_s": 0.301589,
+              "prefill_tok_per_s": 0.0,
+              "decode_tok_per_s": 106.105,
+              "cached_tokens": 79,
+              "restore_s": 0.001923
+            },
+            "usage": {
+              "prompt_tokens": 79,
+              "completion_tokens": 33,
+              "total_tokens": 112,
+              "prompt_tokens_details": {
+                "cached_tokens": 79
+              }
+            }
+          },
+          "cold_wall_s": 0.931,
+          "tokens_compared": 33,
+          "matched_tokens": 33,
+          "divergences": 0,
+          "cached_tokens_ok": true,
+          "pass": true
+        },
+        {
+          "id": "chat_05_tool_call",
+          "mode": "chat",
+          "prompt_tokens": 381,
+          "prompt_ids_exact": true,
+          "cold_cached_tokens": 0,
+          "cold_cached_ok": true,
+          "cold_cached_error": "",
+          "warm_t1": {
+            "expected_cached_tokens": 0,
+            "actual_cached_tokens": 0,
+            "cached_tokens_ok": true,
+            "gen_ids_exact": true,
+            "first_diff_step": -1,
+            "wall_s": 1.647,
+            "timings": {
+              "prefill_s": 0.974037,
+              "seed_s": 0.124265,
+              "decode_s": 0.54033,
+              "prefill_tok_per_s": 391.155,
+              "decode_tok_per_s": 94.387,
+              "cached_tokens": 0,
+              "restore_s": 0.0
+            }
+          },
+          "warm_t2": {
+            "expected_cached_tokens": 381,
+            "actual_cached_tokens": 381,
+            "cached_tokens_ok": true,
+            "cached_tokens_error": "",
+            "tokens_compared": 52,
+            "actual_gen_tokens": 52,
+            "matched_tokens": 52,
+            "divergences": 0,
+            "gen_ids_exact": true,
+            "first_diff_step": -1,
+            "pass": true,
+            "finish_reason_exact": true,
+            "payload_exact": true,
+            "wall_s": 0.512,
+            "timings": {
+              "prefill_s": 0.0,
+              "seed_s": 0.0,
+              "decode_s": 0.507687,
+              "prefill_tok_per_s": 0.0,
+              "decode_tok_per_s": 100.456,
+              "cached_tokens": 381,
+              "restore_s": 0.001931
+            },
+            "usage": {
+              "prompt_tokens": 381,
+              "completion_tokens": 52,
+              "total_tokens": 433,
+              "prompt_tokens_details": {
+                "cached_tokens": 381
+              }
+            }
+          },
+          "cold_wall_s": 1.64,
+          "tokens_compared": 52,
+          "matched_tokens": 52,
+          "divergences": 0,
+          "cached_tokens_ok": true,
+          "pass": true
+        },
+        {
+          "id": "code_01_python_bugfix",
+          "mode": "chat",
+          "prompt_tokens": 89,
+          "prompt_ids_exact": true,
+          "cold_cached_tokens": 0,
+          "cold_cached_ok": true,
+          "cold_cached_error": "",
+          "warm_t1": {
+            "expected_cached_tokens": 0,
+            "actual_cached_tokens": 0,
+            "cached_tokens_ok": true,
+            "gen_ids_exact": true,
+            "first_diff_step": -1,
+            "wall_s": 3.712,
+            "timings": {
+              "prefill_s": 0.510268,
+              "seed_s": 0.124248,
+              "decode_s": 3.069955,
+              "prefill_tok_per_s": 174.418,
+              "decode_tok_per_s": 87.949,
+              "cached_tokens": 0,
+              "restore_s": 0.0
+            }
+          },
+          "warm_t2": {
+            "expected_cached_tokens": 89,
+            "actual_cached_tokens": 89,
+            "cached_tokens_ok": true,
+            "cached_tokens_error": "",
+            "tokens_compared": 271,
+            "actual_gen_tokens": 271,
+            "matched_tokens": 271,
+            "divergences": 0,
+            "gen_ids_exact": true,
+            "first_diff_step": -1,
+            "pass": true,
+            "finish_reason_exact": true,
+            "payload_exact": true,
+            "wall_s": 3.068,
+            "timings": {
+              "prefill_s": 0.0,
+              "seed_s": 0.0,
+              "decode_s": 3.064311,
+              "prefill_tok_per_s": 0.0,
+              "decode_tok_per_s": 88.111,
+              "cached_tokens": 89,
+              "restore_s": 0.001934
+            },
+            "usage": {
+              "prompt_tokens": 89,
+              "completion_tokens": 271,
+              "total_tokens": 360,
+              "prompt_tokens_details": {
+                "cached_tokens": 89
+              }
+            }
+          },
+          "cold_wall_s": 3.708,
+          "tokens_compared": 271,
+          "matched_tokens": 271,
+          "divergences": 0,
+          "cached_tokens_ok": true,
+          "pass": true
+        },
+        {
+          "id": "code_02_cuda_sm86",
+          "mode": "chat",
+          "prompt_tokens": 62,
+          "prompt_ids_exact": true,
+          "cold_cached_tokens": 0,
+          "cold_cached_ok": true,
+          "cold_cached_error": "",
+          "warm_t1": {
+            "expected_cached_tokens": 0,
+            "actual_cached_tokens": 0,
+            "cached_tokens_ok": true,
+            "gen_ids_exact": true,
+            "first_diff_step": -1,
+            "wall_s": 1.32,
+            "timings": {
+              "prefill_s": 0.431154,
+              "seed_s": 0.124244,
+              "decode_s": 0.757198,
+              "prefill_tok_per_s": 143.8,
+              "decode_tok_per_s": 92.446,
+              "cached_tokens": 0,
+              "restore_s": 0.0
+            }
+          },
+          "warm_t2": {
+            "expected_cached_tokens": 62,
+            "actual_cached_tokens": 62,
+            "cached_tokens_ok": true,
+            "cached_tokens_error": "",
+            "tokens_compared": 71,
+            "actual_gen_tokens": 71,
+            "matched_tokens": 71,
+            "divergences": 0,
+            "gen_ids_exact": true,
+            "first_diff_step": -1,
+            "pass": true,
+            "finish_reason_exact": true,
+            "payload_exact": true,
+            "wall_s": 0.744,
+            "timings": {
+              "prefill_s": 0.0,
+              "seed_s": 0.0,
+              "decode_s": 0.74069,
+              "prefill_tok_per_s": 0.0,
+              "decode_tok_per_s": 94.506,
+              "cached_tokens": 62,
+              "restore_s": 0.001928
+            },
+            "usage": {
+              "prompt_tokens": 62,
+              "completion_tokens": 71,
+              "total_tokens": 133,
+              "prompt_tokens_details": {
+                "cached_tokens": 62
+              }
+            }
+          },
+          "cold_wall_s": 1.32,
+          "tokens_compared": 71,
+          "matched_tokens": 71,
+          "divergences": 0,
+          "cached_tokens_ok": true,
+          "pass": true
+        },
+        {
+          "id": "code_03_git_diff",
+          "mode": "chat",
+          "prompt_tokens": 118,
+          "prompt_ids_exact": true,
+          "cold_cached_tokens": 0,
+          "cold_cached_ok": true,
+          "cold_cached_error": "",
+          "warm_t1": {
+            "expected_cached_tokens": 0,
+            "actual_cached_tokens": 0,
+            "cached_tokens_ok": true,
+            "gen_ids_exact": true,
+            "first_diff_step": -1,
+            "wall_s": 2.18,
+            "timings": {
+              "prefill_s": 0.540657,
+              "seed_s": 0.124265,
+              "decode_s": 1.508015,
+              "prefill_tok_per_s": 218.253,
+              "decode_tok_per_s": 92.837,
+              "cached_tokens": 0,
+              "restore_s": 0.0
+            }
+          },
+          "warm_t2": {
+            "expected_cached_tokens": 118,
+            "actual_cached_tokens": 118,
+            "cached_tokens_ok": true,
+            "cached_tokens_error": "",
+            "tokens_compared": 141,
+            "actual_gen_tokens": 141,
+            "matched_tokens": 141,
+            "divergences": 0,
+            "gen_ids_exact": true,
+            "first_diff_step": -1,
+            "pass": true,
+            "finish_reason_exact": true,
+            "payload_exact": true,
+            "wall_s": 1.505,
+            "timings": {
+              "prefill_s": 0.0,
+              "seed_s": 0.0,
+              "decode_s": 1.501334,
+              "prefill_tok_per_s": 0.0,
+              "decode_tok_per_s": 93.25,
+              "cached_tokens": 118,
+              "restore_s": 0.00193
+            },
+            "usage": {
+              "prompt_tokens": 118,
+              "completion_tokens": 141,
+              "total_tokens": 259,
+              "prompt_tokens_details": {
+                "cached_tokens": 118
+              }
+            }
+          },
+          "cold_wall_s": 2.182,
+          "tokens_compared": 141,
+          "matched_tokens": 141,
+          "divergences": 0,
+          "cached_tokens_ok": true,
+          "pass": true
+        },
+        {
+          "id": "code_04_think_algo",
+          "mode": "chat",
+          "prompt_tokens": 50,
+          "prompt_ids_exact": true,
+          "cold_cached_tokens": 0,
+          "cold_cached_ok": true,
+          "cold_cached_error": "",
+          "warm_t1": {
+            "expected_cached_tokens": 0,
+            "actual_cached_tokens": 0,
+            "cached_tokens_ok": true,
+            "gen_ids_exact": true,
+            "first_diff_step": -1,
+            "wall_s": 6.042,
+            "timings": {
+              "prefill_s": 0.41717,
+              "seed_s": 0.124242,
+              "decode_s": 5.492549,
+              "prefill_tok_per_s": 119.855,
+              "decode_tok_per_s": 93.035,
+              "cached_tokens": 0,
+              "restore_s": 0.0
+            }
+          },
+          "warm_t2": {
+            "expected_cached_tokens": 50,
+            "actual_cached_tokens": 50,
+            "cached_tokens_ok": true,
+            "cached_tokens_error": "",
+            "tokens_compared": 512,
+            "actual_gen_tokens": 512,
+            "matched_tokens": 512,
+            "divergences": 0,
+            "gen_ids_exact": true,
+            "first_diff_step": -1,
+            "pass": true,
+            "finish_reason_exact": true,
+            "payload_exact": true,
+            "wall_s": 5.512,
+            "timings": {
+              "prefill_s": 0.0,
+              "seed_s": 0.0,
+              "decode_s": 5.508411,
+              "prefill_tok_per_s": 0.0,
+              "decode_tok_per_s": 92.767,
+              "cached_tokens": 50,
+              "restore_s": 0.001925
+            },
+            "usage": {
+              "prompt_tokens": 50,
+              "completion_tokens": 512,
+              "total_tokens": 562,
+              "prompt_tokens_details": {
+                "cached_tokens": 50
+              }
+            }
+          },
+          "cold_wall_s": 6.044,
+          "tokens_compared": 512,
+          "matched_tokens": 512,
+          "divergences": 0,
+          "cached_tokens_ok": true,
+          "pass": true
+        },
+        {
+          "id": "term_01_systemd_debug",
+          "mode": "chat",
+          "prompt_tokens": 76,
+          "prompt_ids_exact": true,
+          "cold_cached_tokens": 0,
+          "cold_cached_ok": true,
+          "cold_cached_error": "",
+          "warm_t1": {
+            "expected_cached_tokens": 0,
+            "actual_cached_tokens": 0,
+            "cached_tokens_ok": true,
+            "gen_ids_exact": true,
+            "first_diff_step": -1,
+            "wall_s": 1.391,
+            "timings": {
+              "prefill_s": 0.475328,
+              "seed_s": 0.124264,
+              "decode_s": 0.783593,
+              "prefill_tok_per_s": 159.89,
+              "decode_tok_per_s": 93.161,
+              "cached_tokens": 0,
+              "restore_s": 0.0
+            }
+          },
+          "warm_t2": {
+            "expected_cached_tokens": 76,
+            "actual_cached_tokens": 76,
+            "cached_tokens_ok": true,
+            "cached_tokens_error": "",
+            "tokens_compared": 74,
+            "actual_gen_tokens": 74,
+            "matched_tokens": 74,
+            "divergences": 0,
+            "gen_ids_exact": true,
+            "first_diff_step": -1,
+            "pass": true,
+            "finish_reason_exact": true,
+            "payload_exact": true,
+            "wall_s": 0.752,
+            "timings": {
+              "prefill_s": 0.0,
+              "seed_s": 0.0,
+              "decode_s": 0.748512,
+              "prefill_tok_per_s": 0.0,
+              "decode_tok_per_s": 97.527,
+              "cached_tokens": 76,
+              "restore_s": 0.001925
+            },
+            "usage": {
+              "prompt_tokens": 76,
+              "completion_tokens": 74,
+              "total_tokens": 150,
+              "prompt_tokens_details": {
+                "cached_tokens": 76
+              }
+            }
+          },
+          "cold_wall_s": 1.388,
+          "tokens_compared": 74,
+          "matched_tokens": 74,
+          "divergences": 0,
+          "cached_tokens_ok": true,
+          "pass": true
+        },
+        {
+          "id": "term_02_bash_pipeline",
+          "mode": "chat",
+          "prompt_tokens": 53,
+          "prompt_ids_exact": true,
+          "cold_cached_tokens": 0,
+          "cold_cached_ok": true,
+          "cold_cached_error": "",
+          "warm_t1": {
+            "expected_cached_tokens": 0,
+            "actual_cached_tokens": 0,
+            "cached_tokens_ok": true,
+            "gen_ids_exact": true,
+            "first_diff_step": -1,
+            "wall_s": 0.992,
+            "timings": {
+              "prefill_s": 0.413166,
+              "seed_s": 0.124239,
+              "decode_s": 0.447669,
+              "prefill_tok_per_s": 128.278,
+              "decode_tok_per_s": 93.819,
+              "cached_tokens": 0,
+              "restore_s": 0.0
+            }
+          },
+          "warm_t2": {
+            "expected_cached_tokens": 53,
+            "actual_cached_tokens": 53,
+            "cached_tokens_ok": true,
+            "cached_tokens_error": "",
+            "tokens_compared": 43,
+            "actual_gen_tokens": 43,
+            "matched_tokens": 43,
+            "divergences": 0,
+            "gen_ids_exact": true,
+            "first_diff_step": -1,
+            "pass": true,
+            "finish_reason_exact": true,
+            "payload_exact": true,
+            "wall_s": 0.407,
+            "timings": {
+              "prefill_s": 0.0,
+              "seed_s": 0.0,
+              "decode_s": 0.403916,
+              "prefill_tok_per_s": 0.0,
+              "decode_tok_per_s": 103.982,
+              "cached_tokens": 53,
+              "restore_s": 0.001934
+            },
+            "usage": {
+              "prompt_tokens": 53,
+              "completion_tokens": 43,
+              "total_tokens": 96,
+              "prompt_tokens_details": {
+                "cached_tokens": 53
+              }
+            }
+          },
+          "cold_wall_s": 0.99,
+          "tokens_compared": 43,
+          "matched_tokens": 43,
+          "divergences": 0,
+          "cached_tokens_ok": true,
+          "pass": true
+        },
+        {
+          "id": "term_03_git_recovery",
+          "mode": "chat",
+          "prompt_tokens": 66,
+          "prompt_ids_exact": true,
+          "cold_cached_tokens": 0,
+          "cold_cached_ok": true,
+          "cold_cached_error": "",
+          "warm_t1": {
+            "expected_cached_tokens": 0,
+            "actual_cached_tokens": 0,
+            "cached_tokens_ok": true,
+            "gen_ids_exact": true,
+            "first_diff_step": -1,
+            "wall_s": 3.365,
+            "timings": {
+              "prefill_s": 0.456124,
+              "seed_s": 0.124251,
+              "decode_s": 2.777403,
+              "prefill_tok_per_s": 144.698,
+              "decode_tok_per_s": 91.812,
+              "cached_tokens": 0,
+              "restore_s": 0.0
+            }
+          },
+          "warm_t2": {
+            "expected_cached_tokens": 66,
+            "actual_cached_tokens": 66,
+            "cached_tokens_ok": true,
+            "cached_tokens_error": "",
+            "tokens_compared": 256,
+            "actual_gen_tokens": 256,
+            "matched_tokens": 256,
+            "divergences": 0,
+            "gen_ids_exact": true,
+            "first_diff_step": -1,
+            "pass": true,
+            "finish_reason_exact": true,
+            "payload_exact": true,
+            "wall_s": 2.783,
+            "timings": {
+              "prefill_s": 0.0,
+              "seed_s": 0.0,
+              "decode_s": 2.779099,
+              "prefill_tok_per_s": 0.0,
+              "decode_tok_per_s": 91.756,
+              "cached_tokens": 66,
+              "restore_s": 0.001921
+            },
+            "usage": {
+              "prompt_tokens": 66,
+              "completion_tokens": 256,
+              "total_tokens": 322,
+              "prompt_tokens_details": {
+                "cached_tokens": 66
+              }
+            }
+          },
+          "cold_wall_s": 3.371,
+          "tokens_compared": 256,
+          "matched_tokens": 256,
+          "divergences": 0,
+          "cached_tokens_ok": true,
+          "pass": true
+        },
+        {
+          "id": "state_01_registers",
+          "mode": "chat",
+          "prompt_tokens": 155,
+          "prompt_ids_exact": true,
+          "cold_cached_tokens": 0,
+          "cold_cached_ok": true,
+          "cold_cached_error": "",
+          "warm_t1": {
+            "expected_cached_tokens": 0,
+            "actual_cached_tokens": 0,
+            "cached_tokens_ok": true,
+            "gen_ids_exact": true,
+            "first_diff_step": -1,
+            "wall_s": 5.253,
+            "timings": {
+              "prefill_s": 0.882559,
+              "seed_s": 0.124257,
+              "decode_s": 4.239113,
+              "prefill_tok_per_s": 175.626,
+              "decode_tok_per_s": 97.426,
+              "cached_tokens": 0,
+              "restore_s": 0.0
+            }
+          },
+          "warm_t2": {
+            "expected_cached_tokens": 155,
+            "actual_cached_tokens": 155,
+            "cached_tokens_ok": true,
+            "cached_tokens_error": "",
+            "tokens_compared": 414,
+            "actual_gen_tokens": 414,
+            "matched_tokens": 414,
+            "divergences": 0,
+            "gen_ids_exact": true,
+            "first_diff_step": -1,
+            "pass": true,
+            "finish_reason_exact": true,
+            "payload_exact": true,
+            "wall_s": 4.224,
+            "timings": {
+              "prefill_s": 0.0,
+              "seed_s": 0.0,
+              "decode_s": 4.220755,
+              "prefill_tok_per_s": 0.0,
+              "decode_tok_per_s": 97.85,
+              "cached_tokens": 155,
+              "restore_s": 0.001926
+            },
+            "usage": {
+              "prompt_tokens": 155,
+              "completion_tokens": 414,
+              "total_tokens": 569,
+              "prompt_tokens_details": {
+                "cached_tokens": 155
+              }
+            }
+          },
+          "cold_wall_s": 5.254,
+          "tokens_compared": 414,
+          "matched_tokens": 414,
+          "divergences": 0,
+          "cached_tokens_ok": true,
+          "pass": true
+        },
+        {
+          "id": "state_02_arithmetic_think",
+          "mode": "chat",
+          "prompt_tokens": 84,
+          "prompt_ids_exact": true,
+          "cold_cached_tokens": 0,
+          "cold_cached_ok": true,
+          "cold_cached_error": "",
+          "warm_t1": {
+            "expected_cached_tokens": 0,
+            "actual_cached_tokens": 0,
+            "cached_tokens_ok": true,
+            "gen_ids_exact": true,
+            "first_diff_step": -1,
+            "wall_s": 5.862,
+            "timings": {
+              "prefill_s": 0.466683,
+              "seed_s": 0.124245,
+              "decode_s": 5.26304,
+              "prefill_tok_per_s": 179.994,
+              "decode_tok_per_s": 97.092,
+              "cached_tokens": 0,
+              "restore_s": 0.0
+            }
+          },
+          "warm_t2": {
+            "expected_cached_tokens": 84,
+            "actual_cached_tokens": 84,
+            "cached_tokens_ok": true,
+            "cached_tokens_error": "",
+            "tokens_compared": 512,
+            "actual_gen_tokens": 512,
+            "matched_tokens": 512,
+            "divergences": 0,
+            "gen_ids_exact": true,
+            "first_diff_step": -1,
+            "pass": true,
+            "finish_reason_exact": true,
+            "payload_exact": true,
+            "wall_s": 5.248,
+            "timings": {
+              "prefill_s": 0.0,
+              "seed_s": 0.0,
+              "decode_s": 5.244606,
+              "prefill_tok_per_s": 0.0,
+              "decode_tok_per_s": 97.433,
+              "cached_tokens": 84,
+              "restore_s": 0.001938
+            },
+            "usage": {
+              "prompt_tokens": 84,
+              "completion_tokens": 512,
+              "total_tokens": 596,
+              "prompt_tokens_details": {
+                "cached_tokens": 84
+              }
+            }
+          },
+          "cold_wall_s": 5.856,
+          "tokens_compared": 512,
+          "matched_tokens": 512,
+          "divergences": 0,
+          "cached_tokens_ok": true,
+          "pass": true
+        },
+        {
+          "id": "state_03_kv_mutations",
+          "mode": "chat",
+          "prompt_tokens": 85,
+          "prompt_ids_exact": true,
+          "cold_cached_tokens": 0,
+          "cold_cached_ok": true,
+          "cold_cached_error": "",
+          "warm_t1": {
+            "expected_cached_tokens": 0,
+            "actual_cached_tokens": 0,
+            "cached_tokens_ok": true,
+            "gen_ids_exact": true,
+            "first_diff_step": -1,
+            "wall_s": 0.99,
+            "timings": {
+              "prefill_s": 0.45335,
+              "seed_s": 0.124255,
+              "decode_s": 0.404723,
+              "prefill_tok_per_s": 187.493,
+              "decode_tok_per_s": 91.42,
+              "cached_tokens": 0,
+              "restore_s": 0.0
+            }
+          },
+          "warm_t2": {
+            "expected_cached_tokens": 85,
+            "actual_cached_tokens": 85,
+            "cached_tokens_ok": true,
+            "cached_tokens_error": "",
+            "tokens_compared": 38,
+            "actual_gen_tokens": 38,
+            "matched_tokens": 38,
+            "divergences": 0,
+            "gen_ids_exact": true,
+            "first_diff_step": -1,
+            "pass": true,
+            "finish_reason_exact": true,
+            "payload_exact": true,
+            "wall_s": 0.362,
+            "timings": {
+              "prefill_s": 0.0,
+              "seed_s": 0.0,
+              "decode_s": 0.358996,
+              "prefill_tok_per_s": 0.0,
+              "decode_tok_per_s": 103.065,
+              "cached_tokens": 85,
+              "restore_s": 0.001926
+            },
+            "usage": {
+              "prompt_tokens": 85,
+              "completion_tokens": 38,
+              "total_tokens": 123,
+              "prompt_tokens_details": {
+                "cached_tokens": 85
+              }
+            }
+          },
+          "cold_wall_s": 0.989,
+          "tokens_compared": 38,
+          "matched_tokens": 38,
+          "divergences": 0,
+          "cached_tokens_ok": true,
+          "pass": true
+        },
+        {
+          "id": "long_01_needle_2k",
+          "mode": "chat",
+          "prompt_tokens": 2466,
+          "prompt_ids_exact": true,
+          "cold_cached_tokens": 0,
+          "cold_cached_ok": true,
+          "cold_cached_error": "",
+          "warm_t1": {
+            "expected_cached_tokens": 0,
+            "actual_cached_tokens": 0,
+            "cached_tokens_ok": true,
+            "gen_ids_exact": true,
+            "first_diff_step": -1,
+            "wall_s": 1.649,
+            "timings": {
+              "prefill_s": 1.181462,
+              "seed_s": 0.124298,
+              "decode_s": 0.333191,
+              "prefill_tok_per_s": 2087.244,
+              "decode_tok_per_s": 90.038,
+              "cached_tokens": 0,
+              "restore_s": 0.0
+            }
+          },
+          "warm_t2": {
+            "expected_cached_tokens": 2466,
+            "actual_cached_tokens": 2466,
+            "cached_tokens_ok": true,
+            "cached_tokens_error": "",
+            "tokens_compared": 31,
+            "actual_gen_tokens": 31,
+            "matched_tokens": 31,
+            "divergences": 0,
+            "gen_ids_exact": true,
+            "first_diff_step": -1,
+            "pass": true,
+            "finish_reason_exact": true,
+            "payload_exact": true,
+            "wall_s": 0.288,
+            "timings": {
+              "prefill_s": 0.0,
+              "seed_s": 0.0,
+              "decode_s": 0.282793,
+              "prefill_tok_per_s": 0.0,
+              "decode_tok_per_s": 106.085,
+              "cached_tokens": 2466,
+              "restore_s": 0.001922
+            },
+            "usage": {
+              "prompt_tokens": 2466,
+              "completion_tokens": 31,
+              "total_tokens": 2497,
+              "prompt_tokens_details": {
+                "cached_tokens": 2466
+              }
+            }
+          },
+          "cold_wall_s": 1.653,
+          "tokens_compared": 31,
+          "matched_tokens": 31,
+          "divergences": 0,
+          "cached_tokens_ok": true,
+          "pass": true
+        },
+        {
+          "id": "long_02_needle_8k",
+          "mode": "chat",
+          "prompt_tokens": 9888,
+          "prompt_ids_exact": true,
+          "cold_cached_tokens": 0,
+          "cold_cached_ok": true,
+          "cold_cached_error": "",
+          "warm_t1": {
+            "expected_cached_tokens": 0,
+            "actual_cached_tokens": 0,
+            "cached_tokens_ok": true,
+            "gen_ids_exact": true,
+            "first_diff_step": -1,
+            "wall_s": 4.087,
+            "timings": {
+              "prefill_s": 3.305045,
+              "seed_s": 0.124289,
+              "decode_s": 0.641025,
+              "prefill_tok_per_s": 2991.79,
+              "decode_tok_per_s": 92.04,
+              "cached_tokens": 0,
+              "restore_s": 0.0
+            }
+          },
+          "warm_t2": {
+            "expected_cached_tokens": 9888,
+            "actual_cached_tokens": 9888,
+            "cached_tokens_ok": true,
+            "cached_tokens_error": "",
+            "tokens_compared": 60,
+            "actual_gen_tokens": 60,
+            "matched_tokens": 60,
+            "divergences": 0,
+            "gen_ids_exact": true,
+            "first_diff_step": -1,
+            "pass": true,
+            "finish_reason_exact": true,
+            "payload_exact": true,
+            "wall_s": 0.611,
+            "timings": {
+              "prefill_s": 0.0,
+              "seed_s": 0.0,
+              "decode_s": 0.598172,
+              "prefill_tok_per_s": 0.0,
+              "decode_tok_per_s": 98.634,
+              "cached_tokens": 9888,
+              "restore_s": 0.001923
+            },
+            "usage": {
+              "prompt_tokens": 9888,
+              "completion_tokens": 60,
+              "total_tokens": 9948,
+              "prompt_tokens_details": {
+                "cached_tokens": 9888
+              }
+            }
+          },
+          "cold_wall_s": 4.086,
+          "tokens_compared": 60,
+          "matched_tokens": 60,
+          "divergences": 0,
+          "cached_tokens_ok": true,
+          "pass": true
+        }
+      ]
+    },
+    "B_long02_suffix_8192": {
+      "summary": {
+        "cases": 2,
+        "cases_passed": 2,
+        "tokens_compared": 74,
+        "matched_tokens": 74,
+        "divergences": 0,
+        "cached_tokens_assertions_passed": 2,
+        "pass": true
+      },
+      "cases": [
+        {
+          "id": "long_02_needle_8k_turn1",
+          "prompt_tokens": 9888,
+          "prime_tokens": 8500,
+          "prime_cached_tokens": 0,
+          "cold_cached_tokens": 0,
+          "prompt_ids_exact": true,
+          "msg_and_finish_exact": true,
+          "cold_wall_s": 4.082,
+          "warm_wall_s": 1.882,
+          "prime_wall_s": 3.283,
+          "warm_timings": {
+            "prefill_s": 1.101623,
+            "seed_s": 0.124278,
+            "decode_s": 0.641656,
+            "prefill_tok_per_s": 1539.546,
+            "decode_tok_per_s": 91.95,
+            "cached_tokens": 8192,
+            "restore_s": 0.001916
+          },
+          "cold_timings": {
+            "prefill_s": 3.302529,
+            "seed_s": 0.124287,
+            "decode_s": 0.641457,
+            "prefill_tok_per_s": 2994.07,
+            "decode_tok_per_s": 91.978,
+            "cached_tokens": 0,
+            "restore_s": 0.0
+          },
+          "expected_cached_tokens": 8192,
+          "actual_cached_tokens": 8192,
+          "cached_tokens_ok": true,
+          "cached_tokens_error": "",
+          "tokens_compared": 60,
+          "actual_gen_tokens": 60,
+          "matched_tokens": 60,
+          "divergences": 0,
+          "gen_ids_exact": true,
+          "first_diff_step": -1,
+          "pass": true
+        },
+        {
+          "id": "long_02_needle_8k_turn2",
+          "prompt_tokens": 9975,
+          "cold_cached_tokens": 0,
+          "prompt_ids_exact": true,
+          "msg_and_finish_exact": true,
+          "cold_reply_text": "There was no passkey found in the provided telemetry log.",
+          "cold_wall_s": 3.609,
+          "warm_wall_s": 1.408,
+          "warm_timings": {
+            "prefill_s": 1.114823,
+            "seed_s": 0.124282,
+            "decode_s": 0.15372,
+            "prefill_tok_per_s": 1599.357,
+            "decode_tok_per_s": 84.569,
+            "cached_tokens": 8192,
+            "restore_s": 0.001926
+          },
+          "cold_timings": {
+            "prefill_s": 3.315913,
+            "seed_s": 0.124367,
+            "decode_s": 0.153709,
+            "prefill_tok_per_s": 3008.222,
+            "decode_tok_per_s": 84.575,
+            "cached_tokens": 0,
+            "restore_s": 0.0
+          },
+          "expected_cached_tokens": 8192,
+          "actual_cached_tokens": 8192,
+          "cached_tokens_ok": true,
+          "cached_tokens_error": "",
+          "tokens_compared": 14,
+          "actual_gen_tokens": 14,
+          "matched_tokens": 14,
+          "divergences": 0,
+          "gen_ids_exact": true,
+          "first_diff_step": -1,
+          "pass": true
+        }
+      ]
+    },
+    "C_shared_preamble_and_short": {
+      "preamble_repeats": 115,
+      "shared_prefix_8192_identical": true,
+      "summary": {
+        "cases": 11,
+        "cases_passed": 11,
+        "tokens_compared": 1100,
+        "matched_tokens": 1100,
+        "divergences": 0,
+        "cached_tokens_assertions_passed": 11,
+        "pass": true,
+        "shared_prefix_8192_identical": true
+      },
+      "cases": [
+        {
+          "id": "preamble_chat_01_instruct_short",
+          "kind": "chat_preamble",
+          "prompt_tokens": 8895,
+          "suffix_tokens": 703,
+          "cold_cached_tokens": 0,
+          "prime_cached_tokens": 0,
+          "prompt_ids_exact": true,
+          "msg_and_finish_exact": true,
+          "cold_wall_s": 4.36,
+          "prime_wall_s": 2.349,
+          "warm_wall_s": 2.174,
+          "warm_timings": {
+            "prefill_s": 0.974133,
+            "seed_s": 0.12428,
+            "decode_s": 1.060638,
+            "prefill_tok_per_s": 721.667,
+            "decode_tok_per_s": 94.283,
+            "cached_tokens": 8192,
+            "restore_s": 0.001912
+          },
+          "expected_cached_tokens": 8192,
+          "actual_cached_tokens": 8192,
+          "cached_tokens_ok": true,
+          "cached_tokens_error": "",
+          "tokens_compared": 101,
+          "actual_gen_tokens": 101,
+          "matched_tokens": 101,
+          "divergences": 0,
+          "gen_ids_exact": true,
+          "first_diff_step": -1,
+          "pass": true
+        },
+        {
+          "id": "preamble_chat_02_think_logic",
+          "kind": "chat_preamble",
+          "prompt_tokens": 8922,
+          "suffix_tokens": 730,
+          "cold_cached_tokens": 0,
+          "prime_cached_tokens": 0,
+          "prompt_ids_exact": true,
+          "msg_and_finish_exact": true,
+          "cold_wall_s": 8.787,
+          "prime_wall_s": 2.349,
+          "warm_wall_s": 6.607,
+          "warm_timings": {
+            "prefill_s": 0.985032,
+            "seed_s": 0.124282,
+            "decode_s": 5.48268,
+            "prefill_tok_per_s": 741.092,
+            "decode_tok_per_s": 93.203,
+            "cached_tokens": 8192,
+            "restore_s": 0.001907
+          },
+          "expected_cached_tokens": 8192,
+          "actual_cached_tokens": 8192,
+          "cached_tokens_ok": true,
+          "cached_tokens_error": "",
+          "tokens_compared": 512,
+          "actual_gen_tokens": 512,
+          "matched_tokens": 512,
+          "divergences": 0,
+          "gen_ids_exact": true,
+          "first_diff_step": -1,
+          "pass": true
+        },
+        {
+          "id": "preamble_chat_03_multiturn_instruct",
+          "kind": "chat_preamble",
+          "prompt_tokens": 8942,
+          "suffix_tokens": 750,
+          "cold_cached_tokens": 0,
+          "prime_cached_tokens": 0,
+          "prompt_ids_exact": true,
+          "msg_and_finish_exact": true,
+          "cold_wall_s": 3.876,
+          "prime_wall_s": 2.349,
+          "warm_wall_s": 1.69,
+          "warm_timings": {
+            "prefill_s": 0.99636,
+            "seed_s": 0.124275,
+            "decode_s": 0.554871,
+            "prefill_tok_per_s": 752.74,
+            "decode_tok_per_s": 90.111,
+            "cached_tokens": 8192,
+            "restore_s": 0.001911
+          },
+          "expected_cached_tokens": 8192,
+          "actual_cached_tokens": 8192,
+          "cached_tokens_ok": true,
+          "cached_tokens_error": "",
+          "tokens_compared": 51,
+          "actual_gen_tokens": 51,
+          "matched_tokens": 51,
+          "divergences": 0,
+          "gen_ids_exact": true,
+          "first_diff_step": -1,
+          "pass": true
+        },
+        {
+          "id": "preamble_chat_04_json_structured",
+          "kind": "chat_preamble",
+          "prompt_tokens": 8934,
+          "suffix_tokens": 742,
+          "cold_cached_tokens": 0,
+          "prime_cached_tokens": 0,
+          "prompt_ids_exact": true,
+          "msg_and_finish_exact": true,
+          "cold_wall_s": 3.688,
+          "prime_wall_s": 2.35,
+          "warm_wall_s": 1.502,
+          "warm_timings": {
+            "prefill_s": 0.994182,
+            "seed_s": 0.124273,
+            "decode_s": 0.369322,
+            "prefill_tok_per_s": 746.342,
+            "decode_tok_per_s": 86.645,
+            "cached_tokens": 8192,
+            "restore_s": 0.001907
+          },
+          "expected_cached_tokens": 8192,
+          "actual_cached_tokens": 8192,
+          "cached_tokens_ok": true,
+          "cached_tokens_error": "",
+          "tokens_compared": 33,
+          "actual_gen_tokens": 33,
+          "matched_tokens": 33,
+          "divergences": 0,
+          "gen_ids_exact": true,
+          "first_diff_step": -1,
+          "pass": true
+        },
+        {
+          "id": "preamble_chat_05_tool_call",
+          "kind": "chat_preamble",
+          "prompt_tokens": 9236,
+          "suffix_tokens": 1044,
+          "cold_cached_tokens": 0,
+          "prime_cached_tokens": 0,
+          "prompt_ids_exact": true,
+          "msg_and_finish_exact": true,
+          "cold_wall_s": 3.953,
+          "prime_wall_s": 2.35,
+          "warm_wall_s": 1.756,
+          "warm_timings": {
+            "prefill_s": 1.049314,
+            "seed_s": 0.124286,
+            "decode_s": 0.567405,
+            "prefill_tok_per_s": 994.936,
+            "decode_tok_per_s": 91.645,
+            "cached_tokens": 8192,
+            "restore_s": 0.001912
+          },
+          "expected_cached_tokens": 8192,
+          "actual_cached_tokens": 8192,
+          "cached_tokens_ok": true,
+          "cached_tokens_error": "",
+          "tokens_compared": 53,
+          "actual_gen_tokens": 53,
+          "matched_tokens": 53,
+          "divergences": 0,
+          "gen_ids_exact": true,
+          "first_diff_step": -1,
+          "pass": true
+        },
+        {
+          "id": "preamble_code_02_cuda_sm86",
+          "kind": "chat_preamble",
+          "prompt_tokens": 8917,
+          "suffix_tokens": 725,
+          "cold_cached_tokens": 0,
+          "prime_cached_tokens": 0,
+          "prompt_ids_exact": true,
+          "msg_and_finish_exact": true,
+          "cold_wall_s": 4.119,
+          "prime_wall_s": 2.349,
+          "warm_wall_s": 1.927,
+          "warm_timings": {
+            "prefill_s": 0.990266,
+            "seed_s": 0.124281,
+            "decode_s": 0.797201,
+            "prefill_tok_per_s": 732.127,
+            "decode_tok_per_s": 87.807,
+            "cached_tokens": 8192,
+            "restore_s": 0.001908
+          },
+          "expected_cached_tokens": 8192,
+          "actual_cached_tokens": 8192,
+          "cached_tokens_ok": true,
+          "cached_tokens_error": "",
+          "tokens_compared": 71,
+          "actual_gen_tokens": 71,
+          "matched_tokens": 71,
+          "divergences": 0,
+          "gen_ids_exact": true,
+          "first_diff_step": -1,
+          "pass": true
+        },
+        {
+          "id": "preamble_state_01_registers",
+          "kind": "chat_preamble",
+          "prompt_tokens": 9010,
+          "suffix_tokens": 818,
+          "cold_cached_tokens": 0,
+          "prime_cached_tokens": 0,
+          "prompt_ids_exact": true,
+          "msg_and_finish_exact": true,
+          "cold_wall_s": 3.591,
+          "prime_wall_s": 2.351,
+          "warm_wall_s": 1.414,
+          "warm_timings": {
+            "prefill_s": 1.021161,
+            "seed_s": 0.124288,
+            "decode_s": 0.253763,
+            "prefill_tok_per_s": 801.049,
+            "decode_tok_per_s": 86.695,
+            "cached_tokens": 8192,
+            "restore_s": 0.001937
+          },
+          "expected_cached_tokens": 8192,
+          "actual_cached_tokens": 8192,
+          "cached_tokens_ok": true,
+          "cached_tokens_error": "",
+          "tokens_compared": 23,
+          "actual_gen_tokens": 23,
+          "matched_tokens": 23,
+          "divergences": 0,
+          "gen_ids_exact": true,
+          "first_diff_step": -1,
+          "pass": true
+        },
+        {
+          "id": "synth_suffix_k1",
+          "kind": "synthetic_short_suffix",
+          "prompt_tokens": 8193,
+          "suffix_tokens": 1,
+          "cold_cached_tokens": 0,
+          "prime_cached_tokens": 0,
+          "cold_wall_s": 3.679,
+          "prime_wall_s": 2.366,
+          "warm_wall_s": 1.418,
+          "warm_timings": {
+            "prefill_s": 0.616786,
+            "seed_s": 0.028984,
+            "decode_s": 0.763788,
+            "prefill_tok_per_s": 1.621,
+            "decode_tok_per_s": 82.484,
+            "cached_tokens": 8192,
+            "restore_s": 0.00191
+          },
+          "expected_cached_tokens": 8192,
+          "actual_cached_tokens": 8192,
+          "cached_tokens_ok": true,
+          "cached_tokens_error": "",
+          "tokens_compared": 64,
+          "actual_gen_tokens": 64,
+          "matched_tokens": 64,
+          "divergences": 0,
+          "gen_ids_exact": true,
+          "first_diff_step": -1,
+          "pass": true
+        },
+        {
+          "id": "synth_suffix_k31",
+          "kind": "synthetic_short_suffix",
+          "prompt_tokens": 8223,
+          "suffix_tokens": 31,
+          "cold_cached_tokens": 0,
+          "prime_cached_tokens": 0,
+          "cold_wall_s": 3.681,
+          "prime_wall_s": 2.366,
+          "warm_wall_s": 1.491,
+          "warm_timings": {
+            "prefill_s": 0.626099,
+            "seed_s": 0.12422,
+            "decode_s": 0.732227,
+            "prefill_tok_per_s": 49.513,
+            "decode_tok_per_s": 86.039,
+            "cached_tokens": 8192,
+            "restore_s": 0.001915
+          },
+          "expected_cached_tokens": 8192,
+          "actual_cached_tokens": 8192,
+          "cached_tokens_ok": true,
+          "cached_tokens_error": "",
+          "tokens_compared": 64,
+          "actual_gen_tokens": 64,
+          "matched_tokens": 64,
+          "divergences": 0,
+          "gen_ids_exact": true,
+          "first_diff_step": -1,
+          "pass": true
+        },
+        {
+          "id": "synth_suffix_k32",
+          "kind": "synthetic_short_suffix",
+          "prompt_tokens": 8224,
+          "suffix_tokens": 32,
+          "cold_cached_tokens": 0,
+          "prime_cached_tokens": 0,
+          "cold_wall_s": 3.672,
+          "prime_wall_s": 2.366,
+          "warm_wall_s": 1.484,
+          "warm_timings": {
+            "prefill_s": 0.626434,
+            "seed_s": 0.124229,
+            "decode_s": 0.725506,
+            "prefill_tok_per_s": 51.083,
+            "decode_tok_per_s": 86.836,
+            "cached_tokens": 8192,
+            "restore_s": 0.001911
+          },
+          "expected_cached_tokens": 8192,
+          "actual_cached_tokens": 8192,
+          "cached_tokens_ok": true,
+          "cached_tokens_error": "",
+          "tokens_compared": 64,
+          "actual_gen_tokens": 64,
+          "matched_tokens": 64,
+          "divergences": 0,
+          "gen_ids_exact": true,
+          "first_diff_step": -1,
+          "pass": true
+        },
+        {
+          "id": "synth_suffix_k64",
+          "kind": "synthetic_short_suffix",
+          "prompt_tokens": 8256,
+          "suffix_tokens": 64,
+          "cold_cached_tokens": 0,
+          "prime_cached_tokens": 0,
+          "cold_wall_s": 3.89,
+          "prime_wall_s": 2.367,
+          "warm_wall_s": 1.694,
+          "warm_timings": {
+            "prefill_s": 0.840102,
+            "seed_s": 0.124237,
+            "decode_s": 0.72103,
+            "prefill_tok_per_s": 76.181,
+            "decode_tok_per_s": 87.375,
+            "cached_tokens": 8192,
+            "restore_s": 0.001912
+          },
+          "expected_cached_tokens": 8192,
+          "actual_cached_tokens": 8192,
+          "cached_tokens_ok": true,
+          "cached_tokens_error": "",
+          "tokens_compared": 64,
+          "actual_gen_tokens": 64,
+          "matched_tokens": 64,
+          "divergences": 0,
+          "gen_ids_exact": true,
+          "first_diff_step": -1,
+          "pass": true
+        }
+      ]
+    },
+    "D_68k_constructed_8192": {
+      "summary": {
+        "cases": 1,
+        "cases_passed": 1,
+        "tokens_compared": 256,
+        "matched_tokens": 256,
+        "divergences": 0,
+        "cached_tokens_assertions_passed": 1,
+        "pass": true
+      },
+      "cases": [
+        {
+          "id": "matrix_d_WARM-8192",
+          "prompt_tokens": 69012,
+          "prime_tokens": 68500,
+          "cold_source": "same server (cache_prompt=false)",
+          "cold_cached_tokens": 0,
+          "warm_t1_cached_tokens": 0,
+          "cold_wall_s": 28.512,
+          "warm_t1_wall_s": 25.316,
+          "warm_t2_wall_s": 5.252,
+          "cold_timings": {
+            "prefill_s": 25.2592,
+            "seed_s": 0.12427,
+            "decode_s": 3.093298,
+            "prefill_tok_per_s": 2732.153,
+            "decode_tok_per_s": 82.436,
+            "cached_tokens": 0,
+            "restore_s": 0.0
+          },
+          "warm_t1_timings": {
+            "prefill_s": 25.156175,
+            "seed_s": 0.12428,
+            "decode_s": 0.0,
+            "prefill_tok_per_s": 2722.989,
+            "decode_tok_per_s": 0.0,
+            "cached_tokens": 0,
+            "restore_s": 0.0
+          },
+          "warm_t2_timings": {
+            "prefill_s": 1.994255,
+            "seed_s": 0.124286,
+            "decode_s": 3.10063,
+            "prefill_tok_per_s": 1743.007,
+            "decode_tok_per_s": 82.241,
+            "cached_tokens": 65536,
+            "restore_s": 0.001912
+          },
+          "warm_t2_usage": {
+            "prompt_tokens": 69012,
+            "completion_tokens": 256,
+            "total_tokens": 69268,
+            "prompt_tokens_details": {
+              "cached_tokens": 65536
+            }
+          },
+          "cold_prefill_plus_seed_s": 25.3835,
+          "warm_prefill_plus_seed_plus_restore_s": 2.1205,
+          "ttft_speedup_x": 11.97,
+          "wall_speedup_x": 5.43,
+          "expected_cached_tokens": 65536,
+          "actual_cached_tokens": 65536,
+          "cached_tokens_ok": true,
+          "cached_tokens_error": "",
+          "tokens_compared": 256,
+          "actual_gen_tokens": 256,
+          "matched_tokens": 256,
+          "divergences": 0,
+          "gen_ids_exact": true,
+          "first_diff_step": -1,
+          "pass": true
+        }
+      ]
+    },
+    "E_kv_int8_B": {
+      "summary": {
+        "cases": 2,
+        "cases_passed": 2,
+        "tokens_compared": 74,
+        "matched_tokens": 74,
+        "divergences": 0,
+        "cached_tokens_assertions_passed": 2,
+        "pass": true
+      },
+      "cases": [
+        {
+          "id": "long_02_needle_8k_turn1",
+          "prompt_tokens": 9888,
+          "prime_tokens": 8500,
+          "prime_cached_tokens": 0,
+          "cold_cached_tokens": 0,
+          "prompt_ids_exact": true,
+          "msg_and_finish_exact": true,
+          "cold_wall_s": 4.936,
+          "warm_wall_s": 2.174,
+          "prime_wall_s": 3.904,
+          "warm_timings": {
+            "prefill_s": 1.210431,
+            "seed_s": 0.145228,
+            "decode_s": 0.802648,
+            "prefill_tok_per_s": 1401.154,
+            "decode_tok_per_s": 73.507,
+            "cached_tokens": 8192,
+            "restore_s": 0.00218
+          },
+          "cold_timings": {
+            "prefill_s": 3.9389,
+            "seed_s": 0.144913,
+            "decode_s": 0.812873,
+            "prefill_tok_per_s": 2510.346,
+            "decode_tok_per_s": 72.582,
+            "cached_tokens": 0,
+            "restore_s": 0.0
+          },
+          "expected_cached_tokens": 8192,
+          "actual_cached_tokens": 8192,
+          "cached_tokens_ok": true,
+          "cached_tokens_error": "",
+          "tokens_compared": 60,
+          "actual_gen_tokens": 60,
+          "matched_tokens": 60,
+          "divergences": 0,
+          "gen_ids_exact": true,
+          "first_diff_step": -1,
+          "pass": true
+        },
+        {
+          "id": "long_02_needle_8k_turn2",
+          "prompt_tokens": 9975,
+          "cold_cached_tokens": 0,
+          "prompt_ids_exact": true,
+          "msg_and_finish_exact": true,
+          "cold_reply_text": "There was no passkey found in the provided telemetry log.",
+          "cold_wall_s": 4.279,
+          "warm_wall_s": 1.6,
+          "warm_timings": {
+            "prefill_s": 1.247161,
+            "seed_s": 0.14545,
+            "decode_s": 0.192237,
+            "prefill_tok_per_s": 1429.648,
+            "decode_tok_per_s": 67.625,
+            "cached_tokens": 8192,
+            "restore_s": 0.001926
+          },
+          "cold_timings": {
+            "prefill_s": 3.937177,
+            "seed_s": 0.145171,
+            "decode_s": 0.181789,
+            "prefill_tok_per_s": 2533.541,
+            "decode_tok_per_s": 71.511,
+            "cached_tokens": 0,
+            "restore_s": 0.0
+          },
+          "expected_cached_tokens": 8192,
+          "actual_cached_tokens": 8192,
+          "cached_tokens_ok": true,
+          "cached_tokens_error": "",
+          "tokens_compared": 14,
+          "actual_gen_tokens": 14,
+          "matched_tokens": 14,
+          "divergences": 0,
+          "gen_ids_exact": true,
+          "first_diff_step": -1,
+          "pass": true
+        }
+      ]
+    },
+    "E_kv_int8_D": {
+      "summary": {
+        "cases": 1,
+        "cases_passed": 1,
+        "tokens_compared": 256,
+        "matched_tokens": 256,
+        "divergences": 0,
+        "cached_tokens_assertions_passed": 1,
+        "pass": true
+      },
+      "cases": [
+        {
+          "id": "matrix_d_WARM-KV8",
+          "prompt_tokens": 69012,
+          "prime_tokens": 68500,
+          "cold_source": "same server (cache_prompt=false)",
+          "cold_cached_tokens": 0,
+          "warm_t1_cached_tokens": 0,
+          "cold_wall_s": 33.096,
+          "warm_t1_wall_s": 26.824,
+          "warm_t2_wall_s": 5.254,
+          "cold_timings": {
+            "prefill_s": 29.819305,
+            "seed_s": 0.14403,
+            "decode_s": 3.096268,
+            "prefill_tok_per_s": 2314.34,
+            "decode_tok_per_s": 82.357,
+            "cached_tokens": 0,
+            "restore_s": 0.0
+          },
+          "warm_t1_timings": {
+            "prefill_s": 26.64699,
+            "seed_s": 0.143995,
+            "decode_s": 0.0,
+            "prefill_tok_per_s": 2570.647,
+            "decode_tok_per_s": 0.0,
+            "cached_tokens": 0,
+            "restore_s": 0.0
+          },
+          "warm_t2_timings": {
+            "prefill_s": 2.123914,
+            "seed_s": 0.14399,
+            "decode_s": 2.954593,
+            "prefill_tok_per_s": 1636.601,
+            "decode_tok_per_s": 86.306,
+            "cached_tokens": 65536,
+            "restore_s": 0.001916
+          },
+          "warm_t2_usage": {
+            "prompt_tokens": 69012,
+            "completion_tokens": 256,
+            "total_tokens": 69268,
+            "prompt_tokens_details": {
+              "cached_tokens": 65536
+            }
+          },
+          "cold_prefill_plus_seed_s": 29.9633,
+          "warm_prefill_plus_seed_plus_restore_s": 2.2698,
+          "ttft_speedup_x": 13.2,
+          "wall_speedup_x": 6.3,
+          "expected_cached_tokens": 65536,
+          "actual_cached_tokens": 65536,
+          "cached_tokens_ok": true,
+          "cached_tokens_error": "",
+          "tokens_compared": 256,
+          "actual_gen_tokens": 256,
+          "matched_tokens": 256,
+          "divergences": 0,
+          "gen_ids_exact": true,
+          "first_diff_step": -1,
+          "pass": true
+        }
+      ]
+    },
+    "E_spec_ngram_B": {
+      "summary": {
+        "cases": 2,
+        "cases_passed": 2,
+        "tokens_compared": 74,
+        "matched_tokens": 74,
+        "divergences": 0,
+        "cached_tokens_assertions_passed": 2,
+        "pass": true
+      },
+      "cases": [
+        {
+          "id": "long_02_needle_8k_turn1",
+          "prompt_tokens": 9888,
+          "prime_tokens": 8500,
+          "prime_cached_tokens": 0,
+          "cold_cached_tokens": 0,
+          "prompt_ids_exact": true,
+          "msg_and_finish_exact": true,
+          "cold_wall_s": 4.202,
+          "warm_wall_s": 1.931,
+          "prime_wall_s": 3.304,
+          "warm_timings": {
+            "prefill_s": 1.118009,
+            "seed_s": 0.11128,
+            "decode_s": 0.687911,
+            "prefill_tok_per_s": 1516.982,
+            "decode_tok_per_s": 85.767,
+            "cached_tokens": 8192,
+            "restore_s": 0.001908
+          },
+          "cold_timings": {
+            "prefill_s": 3.3636,
+            "seed_s": 0.111301,
+            "decode_s": 0.690528,
+            "prefill_tok_per_s": 2939.707,
+            "decode_tok_per_s": 85.442,
+            "cached_tokens": 0,
+            "restore_s": 0.0
+          },
+          "expected_cached_tokens": 8192,
+          "actual_cached_tokens": 8192,
+          "cached_tokens_ok": true,
+          "cached_tokens_error": "",
+          "tokens_compared": 60,
+          "actual_gen_tokens": 60,
+          "matched_tokens": 60,
+          "divergences": 0,
+          "gen_ids_exact": true,
+          "first_diff_step": -1,
+          "pass": true
+        },
+        {
+          "id": "long_02_needle_8k_turn2",
+          "prompt_tokens": 9975,
+          "cold_cached_tokens": 0,
+          "prompt_ids_exact": true,
+          "msg_and_finish_exact": true,
+          "cold_reply_text": "There was no passkey found in the provided telemetry log.",
+          "cold_wall_s": 3.646,
+          "warm_wall_s": 1.415,
+          "warm_timings": {
+            "prefill_s": 1.131808,
+            "seed_s": 0.111278,
+            "decode_s": 0.156613,
+            "prefill_tok_per_s": 1575.355,
+            "decode_tok_per_s": 83.007,
+            "cached_tokens": 8192,
+            "restore_s": 0.001928
+          },
+          "cold_timings": {
+            "prefill_s": 3.355956,
+            "seed_s": 0.11129,
+            "decode_s": 0.162665,
+            "prefill_tok_per_s": 2972.327,
+            "decode_tok_per_s": 79.919,
+            "cached_tokens": 0,
+            "restore_s": 0.0
+          },
+          "expected_cached_tokens": 8192,
+          "actual_cached_tokens": 8192,
+          "cached_tokens_ok": true,
+          "cached_tokens_error": "",
+          "tokens_compared": 14,
+          "actual_gen_tokens": 14,
+          "matched_tokens": 14,
+          "divergences": 0,
+          "gen_ids_exact": true,
+          "first_diff_step": -1,
+          "pass": true
+        }
+      ]
+    },
+    "E_spec_ngram_D": {
+      "summary": {
+        "cases": 1,
+        "cases_passed": 1,
+        "tokens_compared": 256,
+        "matched_tokens": 256,
+        "divergences": 0,
+        "cached_tokens_assertions_passed": 1,
+        "pass": true
+      },
+      "cases": [
+        {
+          "id": "matrix_d_WARM-SPEC",
+          "prompt_tokens": 69012,
+          "prime_tokens": 68500,
+          "cold_source": "same server (cache_prompt=false)",
+          "cold_cached_tokens": 0,
+          "warm_t1_cached_tokens": 0,
+          "cold_wall_s": 28.314,
+          "warm_t1_wall_s": 25.611,
+          "warm_t2_wall_s": 4.945,
+          "cold_timings": {
+            "prefill_s": 25.492565,
+            "seed_s": 0.111284,
+            "decode_s": 2.674953,
+            "prefill_tok_per_s": 2707.142,
+            "decode_tok_per_s": 95.329,
+            "cached_tokens": 0,
+            "restore_s": 0.0
+          },
+          "warm_t1_timings": {
+            "prefill_s": 25.461651,
+            "seed_s": 0.111383,
+            "decode_s": 0.0,
+            "prefill_tok_per_s": 2690.32,
+            "decode_tok_per_s": 0.0,
+            "cached_tokens": 0,
+            "restore_s": 0.0
+          },
+          "warm_t2_timings": {
+            "prefill_s": 2.033034,
+            "seed_s": 0.111406,
+            "decode_s": 2.769379,
+            "prefill_tok_per_s": 1709.76,
+            "decode_tok_per_s": 92.078,
+            "cached_tokens": 65536,
+            "restore_s": 0.001914
+          },
+          "warm_t2_usage": {
+            "prompt_tokens": 69012,
+            "completion_tokens": 256,
+            "total_tokens": 69268,
+            "prompt_tokens_details": {
+              "cached_tokens": 65536
+            }
+          },
+          "cold_prefill_plus_seed_s": 25.6038,
+          "warm_prefill_plus_seed_plus_restore_s": 2.1464,
+          "ttft_speedup_x": 11.93,
+          "wall_speedup_x": 5.73,
+          "expected_cached_tokens": 65536,
+          "actual_cached_tokens": 65536,
+          "cached_tokens_ok": true,
+          "cached_tokens_error": "",
+          "tokens_compared": 256,
+          "actual_gen_tokens": 256,
+          "matched_tokens": 256,
+          "divergences": 0,
+          "gen_ids_exact": true,
+          "first_diff_step": -1,
+          "pass": true
+        }
+      ]
+    },
+    "E_span_32768_vs_OFF": {
+      "summary": {
+        "cases": 1,
+        "cases_passed": 1,
+        "tokens_compared": 256,
+        "matched_tokens": 256,
+        "divergences": 0,
+        "cached_tokens_assertions_passed": 1,
+        "pass": true
+      },
+      "cases": [
+        {
+          "id": "matrix_d_WARM-32768_vs_OFF",
+          "prompt_tokens": 69012,
+          "prime_tokens": 68500,
+          "cold_source": "OFF server (unflagged)",
+          "cold_cached_tokens": 0,
+          "warm_t1_cached_tokens": 0,
+          "cold_wall_s": 27.384,
+          "warm_t1_wall_s": 24.757,
+          "warm_t2_wall_s": 5.615,
+          "cold_timings": {
+            "prefill_s": 23.755335,
+            "seed_s": 0.112085,
+            "decode_s": 3.480361,
+            "prefill_tok_per_s": 2905.116,
+            "decode_tok_per_s": 73.268,
+            "cached_tokens": 0,
+            "restore_s": 0.0
+          },
+          "warm_t1_timings": {
+            "prefill_s": 24.605466,
+            "seed_s": 0.114954,
+            "decode_s": 0.0,
+            "prefill_tok_per_s": 2783.934,
+            "decode_tok_per_s": 0.0,
+            "cached_tokens": 0,
+            "restore_s": 0.0
+          },
+          "warm_t2_timings": {
+            "prefill_s": 2.050253,
+            "seed_s": 0.114854,
+            "decode_s": 3.412602,
+            "prefill_tok_per_s": 1695.4,
+            "decode_tok_per_s": 74.723,
+            "cached_tokens": 65536,
+            "restore_s": 0.001923
+          },
+          "warm_t2_usage": {
+            "prompt_tokens": 69012,
+            "completion_tokens": 256,
+            "total_tokens": 69268,
+            "prompt_tokens_details": {
+              "cached_tokens": 65536
+            }
+          },
+          "cold_prefill_plus_seed_s": 23.8674,
+          "warm_prefill_plus_seed_plus_restore_s": 2.167,
+          "ttft_speedup_x": 11.01,
+          "wall_speedup_x": 4.88,
+          "expected_cached_tokens": 65536,
+          "actual_cached_tokens": 65536,
+          "cached_tokens_ok": true,
+          "cached_tokens_error": "",
+          "tokens_compared": 256,
+          "actual_gen_tokens": 256,
+          "matched_tokens": 256,
+          "divergences": 0,
+          "gen_ids_exact": true,
+          "first_diff_step": -1,
+          "pass": true
+        }
+      ]
+    }
+  },
+  "negatives": {
+    "neg1_divergence_points": {
+      "summary": {
+        "cases": 3,
+        "cases_passed": 3,
+        "tokens_compared": 192,
+        "matched_tokens": 192,
+        "divergences": 0,
+        "cached_tokens_assertions_passed": 3,
+        "pass": true
+      },
+      "cases": [
+        {
+          "id": "diverge_idx_0",
+          "edit_index": 0,
+          "cold_cached_tokens": 0,
+          "prime_cached_tokens": 0,
+          "expected_cached_tokens": 0,
+          "actual_cached_tokens": 0,
+          "cached_tokens_ok": true,
+          "cached_tokens_error": "",
+          "tokens_compared": 64,
+          "actual_gen_tokens": 64,
+          "matched_tokens": 64,
+          "divergences": 0,
+          "gen_ids_exact": true,
+          "first_diff_step": -1,
+          "pass": true
+        },
+        {
+          "id": "diverge_idx_10",
+          "edit_index": 10,
+          "cold_cached_tokens": 0,
+          "prime_cached_tokens": 0,
+          "expected_cached_tokens": 0,
+          "actual_cached_tokens": 0,
+          "cached_tokens_ok": true,
+          "cached_tokens_error": "",
+          "tokens_compared": 64,
+          "actual_gen_tokens": 64,
+          "matched_tokens": 64,
+          "divergences": 0,
+          "gen_ids_exact": true,
+          "first_diff_step": -1,
+          "pass": true
+        },
+        {
+          "id": "diverge_idx_10000",
+          "edit_index": 10000,
+          "cold_cached_tokens": 0,
+          "prime_cached_tokens": 0,
+          "expected_cached_tokens": 8192,
+          "actual_cached_tokens": 8192,
+          "cached_tokens_ok": true,
+          "cached_tokens_error": "",
+          "tokens_compared": 64,
+          "actual_gen_tokens": 64,
+          "matched_tokens": 64,
+          "divergences": 0,
+          "gen_ids_exact": true,
+          "first_diff_step": -1,
+          "pass": true
+        }
+      ]
+    },
+    "neg2_history_template_mutations": {
+      "summary": {
+        "cases": 3,
+        "cases_passed": 3,
+        "tokens_compared": 113,
+        "matched_tokens": 113,
+        "divergences": 0,
+        "cached_tokens_assertions_passed": 3,
+        "pass": true
+      },
+      "cases": [
+        {
+          "id": "edit_messages_1_content",
+          "unedited_prompt_tokens": 8942,
+          "unedited_turn2_cached": 8942,
+          "dropped_below_unedited": true,
+          "edited_lcp_vs_unedited": 8875,
+          "expected_cached_tokens": 8192,
+          "actual_cached_tokens": 8192,
+          "cached_tokens_ok": true,
+          "cached_tokens_error": "",
+          "tokens_compared": 52,
+          "actual_gen_tokens": 52,
+          "matched_tokens": 52,
+          "divergences": 0,
+          "gen_ids_exact": true,
+          "first_diff_step": -1,
+          "pass": true
+        },
+        {
+          "id": "truncate_history_thinking_true",
+          "prime_prompt_tokens": 8964,
+          "trunc_prompt_tokens": 8942,
+          "prompt_mutated": true,
+          "lcp_vs_prime": 8894,
+          "expected_cached_tokens": 8192,
+          "actual_cached_tokens": 8192,
+          "cached_tokens_ok": true,
+          "cached_tokens_error": "",
+          "tokens_compared": 51,
+          "actual_gen_tokens": 51,
+          "matched_tokens": 51,
+          "divergences": 0,
+          "gen_ids_exact": true,
+          "first_diff_step": -1,
+          "pass": true
+        },
+        {
+          "id": "tool_choice_none_after_tools",
+          "prime_prompt_tokens": 8841,
+          "notools_prompt_tokens": 8508,
+          "lcp_vs_prime": 18,
+          "expected_cached_tokens": 0,
+          "actual_cached_tokens": 0,
+          "cached_tokens_ok": true,
+          "cached_tokens_error": "",
+          "tokens_compared": 10,
+          "actual_gen_tokens": 10,
+          "matched_tokens": 10,
+          "divergences": 0,
+          "gen_ids_exact": true,
+          "first_diff_step": -1,
+          "pass": true
+        }
+      ]
+    },
+    "neg3_aba_eviction": {
+      "lcp_a_b": 2,
+      "summary": {
+        "cases": 3,
+        "cases_passed": 3,
+        "tokens_compared": 192,
+        "matched_tokens": 192,
+        "divergences": 0,
+        "cached_tokens_assertions_passed": 3,
+        "pass": true
+      },
+      "cases": [
+        {
+          "id": "aba_A1",
+          "prompt_tokens": 16500,
+          "expected_cached_tokens": 0,
+          "actual_cached_tokens": 0,
+          "cached_tokens_ok": true,
+          "cached_tokens_error": "",
+          "tokens_compared": 64,
+          "actual_gen_tokens": 64,
+          "matched_tokens": 64,
+          "divergences": 0,
+          "gen_ids_exact": true,
+          "first_diff_step": -1,
+          "pass": true
+        },
+        {
+          "id": "aba_B",
+          "prompt_tokens": 12000,
+          "expected_cached_tokens": 0,
+          "actual_cached_tokens": 0,
+          "cached_tokens_ok": true,
+          "cached_tokens_error": "",
+          "tokens_compared": 64,
+          "actual_gen_tokens": 64,
+          "matched_tokens": 64,
+          "divergences": 0,
+          "gen_ids_exact": true,
+          "first_diff_step": -1,
+          "pass": true
+        },
+        {
+          "id": "aba_A2_evicted",
+          "prompt_tokens": 16500,
+          "expected_cached_tokens": 0,
+          "actual_cached_tokens": 0,
+          "cached_tokens_ok": true,
+          "cached_tokens_error": "",
+          "tokens_compared": 64,
+          "actual_gen_tokens": 64,
+          "matched_tokens": 64,
+          "divergences": 0,
+          "gen_ids_exact": true,
+          "first_diff_step": -1,
+          "pass": true
+        }
+      ]
+    },
+    "neg5_cache_prompt_false_eviction": {
+      "summary": {
+        "cases": 3,
+        "cases_passed": 3,
+        "tokens_compared": 128,
+        "matched_tokens": 128,
+        "divergences": 0,
+        "cached_tokens_assertions_passed": 3,
+        "pass": true
+      },
+      "cases": [
+        {
+          "id": "optout_warm_A1",
+          "prompt_tokens": 16500,
+          "expected_cached_tokens": 0,
+          "actual_cached_tokens": 0,
+          "cached_tokens_ok": true,
+          "cached_tokens_error": "",
+          "tokens_compared": 64,
+          "actual_gen_tokens": 64,
+          "matched_tokens": 64,
+          "divergences": 0,
+          "gen_ids_exact": true,
+          "first_diff_step": -1,
+          "pass": true
+        },
+        {
+          "id": "optout_evict",
+          "prompt_tokens": 500,
+          "expected_cached_tokens": 0,
+          "actual_cached_tokens": 0,
+          "cached_tokens_ok": true,
+          "health_tokens_before": 16500,
+          "health_tokens_after": 0,
+          "tokens_compared": 0,
+          "matched_tokens": 0,
+          "divergences": 0,
+          "pass": true
+        },
+        {
+          "id": "optout_warm_A2_evicted",
+          "prompt_tokens": 16500,
+          "expected_cached_tokens": 0,
+          "actual_cached_tokens": 0,
+          "cached_tokens_ok": true,
+          "cached_tokens_error": "",
+          "tokens_compared": 64,
+          "actual_gen_tokens": 64,
+          "matched_tokens": 64,
+          "divergences": 0,
+          "gen_ids_exact": true,
+          "first_diff_step": -1,
+          "pass": true
+        }
+      ]
+    },
+    "neg6_mid_suffix_cancel": {
+      "disclosure": "Adapted from plan \u00a78.4.6 (worker error/non-finite injection) to mid-suffix TCP disconnect cancel.",
+      "summary": {
+        "cases": 1,
+        "cases_passed": 1,
+        "tokens_compared": 64,
+        "matched_tokens": 64,
+        "divergences": 0,
+        "cached_tokens_assertions_passed": 1,
+        "pass": true
+      },
+      "cases": [
+        {
+          "id": "mid_suffix_cancel_adapted_8_4_6",
+          "prime_tokens": 25000,
+          "continuation_tokens": 57344,
+          "mid_prefill_observed": {
+            "phase": "prefill",
+            "prompt_tokens": 57344,
+            "prefill_tokens_done": 25836,
+            "completion_tokens_so_far": 0,
+            "elapsed_s": 0.43,
+            "max_tokens": 16
+          },
+          "slot_freed_s": 0.164,
+          "worker_logged_cancelled_zero_gen": true,
+          "health_after_cancel_tokens": 24576,
+          "health_after_cancel_checkpoints": 3,
+          "span_boundary_valid": true,
+          "warm_wall_s": 14.484,
+          "expected_cached_tokens": 24576,
+          "actual_cached_tokens": 24576,
+          "cached_tokens_ok": true,
+          "cached_tokens_error": "",
+          "tokens_compared": 64,
+          "actual_gen_tokens": 64,
+          "matched_tokens": 64,
+          "divergences": 0,
+          "gen_ids_exact": true,
+          "first_diff_step": -1,
+          "pass": true
+        }
+      ]
+    },
+    "neg4_off_invariance": {
+      "health_before": {
+        "status": "ok",
+        "model": "cascade-3",
+        "ctx": 262144,
+        "cache_slots": 531,
+        "max_bg_promos": 1,
+        "spec_ngram": false,
+        "kv_int8": false,
+        "prefix_cache": false,
+        "prefix_cache_span": 8192,
+        "prefix_cache_tokens": 0,
+        "prefix_cache_checkpoints": 0,
+        "busy": false,
+        "queue_depth": 0,
+        "requests_served": 0
+      },
+      "health_after": {
+        "status": "ok",
+        "model": "cascade-3",
+        "ctx": 262144,
+        "cache_slots": 531,
+        "max_bg_promos": 1,
+        "spec_ngram": false,
+        "kv_int8": false,
+        "prefix_cache": false,
+        "prefix_cache_span": 8192,
+        "prefix_cache_tokens": 0,
+        "prefix_cache_checkpoints": 0,
+        "busy": false,
+        "queue_depth": 0,
+        "requests_served": 5
+      },
+      "summary": {
+        "cases": 3,
+        "cases_passed": 3,
+        "tokens_compared": 211,
+        "matched_tokens": 211,
+        "divergences": 0,
+        "cached_tokens_assertions_passed": 3,
+        "pass": true,
+        "health_off_ok": true
+      },
+      "cases": [
+        {
+          "id": "off_chat_01_cache_prompt_true",
+          "prompt_tokens": 40,
+          "cold_cached_tokens": 0,
+          "expected_cached_tokens": 0,
+          "actual_cached_tokens": 0,
+          "cached_tokens_ok": true,
+          "cached_tokens_error": "",
+          "tokens_compared": 83,
+          "actual_gen_tokens": 83,
+          "matched_tokens": 83,
+          "divergences": 0,
+          "gen_ids_exact": true,
+          "first_diff_step": -1,
+          "pass": true
+        },
+        {
+          "id": "off_raw_9k_cache_prompt_true_1",
+          "prompt_tokens": 9000,
+          "cold_cached_tokens": 0,
+          "expected_cached_tokens": 0,
+          "actual_cached_tokens": 0,
+          "cached_tokens_ok": true,
+          "cached_tokens_error": "",
+          "tokens_compared": 64,
+          "actual_gen_tokens": 64,
+          "matched_tokens": 64,
+          "divergences": 0,
+          "gen_ids_exact": true,
+          "first_diff_step": -1,
+          "pass": true
+        },
+        {
+          "id": "off_raw_9k_cache_prompt_true_2",
+          "prompt_tokens": 9000,
+          "cold_cached_tokens": 0,
+          "expected_cached_tokens": 0,
+          "actual_cached_tokens": 0,
+          "cached_tokens_ok": true,
+          "cached_tokens_error": "",
+          "tokens_compared": 64,
+          "actual_gen_tokens": 64,
+          "matched_tokens": 64,
+          "divergences": 0,
+          "gen_ids_exact": true,
+          "first_diff_step": -1,
+          "pass": true
+        }
+      ]
+    }
+  },
+  "all_pass": true,
+  "gpu_end": {
+    "gpu": "NVIDIA GeForce RTX 3070, 8192 MiB, 989 MiB, 6865 MiB, 47 %, 68.25",
+    "compute_apps": [
+      "1038, /home/attila/llama.cpp/build/bin/llama-server, 212 MiB",
+      "3591, /usr/bin/kwin_wayland, 61 MiB",
+      "476379, S:\\steamapps\\common\\DayZ\\DayZLauncher.exe, 205 MiB"
+    ]
+  },
+  "total_wall_s": 770.01
+}

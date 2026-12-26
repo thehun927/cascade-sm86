@@ -7,6 +7,7 @@
 #include "safetensors_loader.h"
 
 #include <atomic>
+#include <cerrno>
 #include <chrono>
 #include <cmath>
 #include <condition_variable>
@@ -237,7 +238,34 @@ GenerateParams parse_worker_generate_params(const JsonValue& req, int vocab_size
         }
         gparams.clear_expert_cache = cv.bool_val;
     }
+    if (req.has("cache_prompt")) {
+        const auto& cp = req.at("cache_prompt");
+        if (!cp.is_bool()) {
+            throw std::runtime_error("Worker param 'cache_prompt' must be a boolean");
+        }
+        gparams.cache_prompt = cp.bool_val;
+    }
     return gparams;
+}
+
+int parse_strict_flag_int(const char* raw, const char* flag_name) {
+    if (raw == nullptr || raw[0] == '\0') {
+        throw std::runtime_error(std::string("Invalid integer value for ") + flag_name + ": empty");
+    }
+    const char* p = raw;
+    if (*p == '-' || *p == '+') ++p;
+    if (*p < '0' || *p > '9') {
+        throw std::runtime_error(std::string("Invalid integer value for ") + flag_name + ": " + raw);
+    }
+    errno = 0;
+    char* end = nullptr;
+    const long long v = std::strtoll(raw, &end, 10);
+    if (errno == ERANGE || end == raw || *end != '\0' ||
+        v < static_cast<long long>(std::numeric_limits<int>::min()) ||
+        v > static_cast<long long>(std::numeric_limits<int>::max())) {
+        throw std::runtime_error(std::string("Invalid integer value for ") + flag_name + ": " + raw);
+    }
+    return static_cast<int>(v);
 }
 
 } // namespace
@@ -404,7 +432,8 @@ int run_serve_worker(int argc, char** argv) {
     if (argc < 3) {
         throw std::runtime_error(
             "Usage: --serve-worker <model.c3k> [--ctx 262144] [--chunk 512] "
-            "[--max-bg-promos 1] [--cpu-share 1.0] [--cpu-threads 8] [--no-graphs]");
+            "[--max-bg-promos 1] [--cpu-share 1.0] [--cpu-threads 8] [--no-graphs] "
+            "[--prefix-cache] [--prefix-cache-span 8192] [--prefix-cache-max-checkpoints 32]");
     }
 
     // Ensure worker terminates cleanly if parent HTTP server process exits unexpectedly (no leaked GPU VRAM).
@@ -449,9 +478,31 @@ int run_serve_worker(int argc, char** argv) {
         else if (std::strcmp(argv[i], "--spec-ngram") == 0) eopts.spec_ngram = true;
         else if (std::strcmp(argv[i], "--spec-ngram-n") == 0) eopts.spec_ngram_min = std::atoi(require_value(i));
         else if (std::strcmp(argv[i], "--kv-int8") == 0) eopts.kv_int8 = true;
+        else if (std::strcmp(argv[i], "--prefix-cache") == 0) eopts.prefix_cache = true;
+        else if (std::strcmp(argv[i], "--prefix-cache-span") == 0)
+            eopts.prefix_cache_span = parse_strict_flag_int(require_value(i), "--prefix-cache-span");
+        else if (std::strcmp(argv[i], "--prefix-cache-max-checkpoints") == 0)
+            eopts.prefix_cache_max_checkpoints = parse_strict_flag_int(require_value(i), "--prefix-cache-max-checkpoints");
         else {
             throw std::runtime_error(std::string("Unknown --serve-worker argument: ") + argv[i]);
         }
+    }
+
+    if (max_chunk <= 0) {
+        throw std::runtime_error("Invalid value for --chunk: must be >= 1");
+    }
+    if (eopts.prefix_cache_span < max_chunk ||
+        (eopts.prefix_cache_span % max_chunk) != 0 ||
+        eopts.prefix_cache_span > 32768) {
+        throw std::runtime_error(
+            "Invalid value for --prefix-cache-span (" + std::to_string(eopts.prefix_cache_span) +
+            "): must satisfy span >= chunk (" + std::to_string(max_chunk) +
+            "), span % chunk == 0, and span <= 32768");
+    }
+    if (eopts.prefix_cache_max_checkpoints < 1) {
+        throw std::runtime_error(
+            "Invalid value for --prefix-cache-max-checkpoints (" +
+            std::to_string(eopts.prefix_cache_max_checkpoints) + "): must be >= 1");
     }
 
     const auto t_load0 = std::chrono::steady_clock::now();
@@ -484,10 +535,13 @@ int run_serve_worker(int argc, char** argv) {
     std::fprintf(proto_fp,
                  "{\"event\":\"ready\",\"ctx\":%d,\"chunk\":%d,\"vocab_size\":%d,"
                  "\"cache_slots\":%d,\"max_bg_promos\":%d,\"spec_ngram\":%s,\"kv_int8\":%s,"
+                 "\"prefix_cache\":%s,\"prefix_cache_span\":%d,\"prefix_cache_max_checkpoints\":%d,"
                  "\"load_s\":%.4f,\"vram_free_mib\":%.1f,\"vram_total_mib\":%.1f}\n",
                  max_seq_len, max_chunk, cfg.vocab_size,
                  engine.expert_cache().num_slots(), eopts.max_bg_promos_per_tok,
                  eopts.spec_ngram ? "true" : "false", eopts.kv_int8 ? "true" : "false",
+                 eopts.prefix_cache ? "true" : "false",
+                 eopts.prefix_cache_span, eopts.prefix_cache_max_checkpoints,
                  load_s, free_mib, total_mib);
     std::fflush(proto_fp);
 
@@ -614,9 +668,13 @@ int run_serve_worker(int argc, char** argv) {
                              "\"stop_reason\":\"cancelled\",\"eos_token_hit\":-1,"
                              "\"cancelled\":true,\"repeat_breaker\":false,\"repeat_period\":0,\"repeat_window\":0,\"repeat_count\":0,"
                              "\"prompt_tokens\":%zu,\"completion_tokens\":0,"
+                             "\"cached_tokens\":0,\"restore_s\":0.0,"
+                             "\"prefix_cache_tokens\":%d,\"prefix_cache_checkpoints\":%d,"
                              "\"prefill_s\":0.0,\"seed_s\":0.0,\"decode_s\":0.0,"
                              "\"prefill_tps\":0.0,\"decode_tps\":0.0}\n",
-                             esc_id.c_str(), input_ids.size());
+                             esc_id.c_str(), input_ids.size(),
+                             engine.prefix_cache().valid_kv_len(),
+                             engine.prefix_cache().num_span_checkpoints());
                 std::fflush(proto_fp);
                 std::fprintf(stderr, "[serve-worker] dropped_disconnected: id=%s prompt=%zu\n",
                              req_id.c_str(), input_ids.size());
@@ -665,12 +723,30 @@ int run_serve_worker(int argc, char** argv) {
                 }
             };
 
-            const auto res = engine.generate(input_ids, gparams, on_tok, &cancel_active, on_prefill_progress);
+            bool cache_event_emitted = false;
+            auto on_cache_event = [&](int cached_tokens, double restore_s) {
+                cache_event_emitted = true;
+                if (std::fprintf(proto_fp,
+                                 "{\"event\":\"cache\",\"id\":\"%s\",\"cached_tokens\":%d,\"restore_s\":%.6f}\n",
+                                 esc_id.c_str(), cached_tokens, restore_s) < 0 ||
+                    std::fflush(proto_fp) != 0) {
+                    cancel_active.store(true, std::memory_order_release);
+                }
+            };
+
+            const auto res = engine.generate(input_ids, gparams, on_tok, &cancel_active, on_prefill_progress,
+                                             on_cache_event);
             const bool was_cancelled = cancel_active.load(std::memory_order_acquire);
             {
                 std::lock_guard<std::mutex> lk(q_mtx);
                 active_req_id.clear();
                 cancel_active.store(false, std::memory_order_release);
+            }
+            if (!cache_event_emitted) {
+                std::fprintf(proto_fp,
+                             "{\"event\":\"cache\",\"id\":\"%s\",\"cached_tokens\":%d,\"restore_s\":%.6f}\n",
+                             esc_id.c_str(), res.cached_tokens, res.restore_s);
+                std::fflush(proto_fp);
             }
             const std::string stop_reason_out =
                 (was_cancelled && (res.stop_reason == "stop" || res.stop_reason == "cancelled"))
@@ -682,6 +758,8 @@ int run_serve_worker(int argc, char** argv) {
                          "\"cancelled\":%s,"
                          "\"repeat_breaker\":%s,\"repeat_period\":%d,\"repeat_window\":%d,\"repeat_count\":%d,"
                          "\"prompt_tokens\":%d,\"completion_tokens\":%d,"
+                         "\"cached_tokens\":%d,\"restore_s\":%.6f,"
+                         "\"prefix_cache_tokens\":%d,\"prefix_cache_checkpoints\":%d,"
                          "\"prefill_s\":%.6f,\"seed_s\":%.6f,\"decode_s\":%.6f,"
                          "\"prefill_tps\":%.3f,\"decode_tps\":%.3f}\n",
                          esc_id.c_str(), ids_str.c_str(),
@@ -690,6 +768,9 @@ int run_serve_worker(int argc, char** argv) {
                          res.repeat_breaker_fired ? "true" : "false",
                          res.repeat_period, res.repeat_window, res.repeat_count,
                          res.prompt_tokens, res.completion_tokens,
+                         res.cached_tokens, res.restore_s,
+                         engine.prefix_cache().valid_kv_len(),
+                         engine.prefix_cache().num_span_checkpoints(),
                          res.prefill_s, res.seed_s, res.decode_s,
                          res.prefill_tps, res.decode_tps);
             std::fflush(proto_fp);
@@ -706,9 +787,10 @@ int run_serve_worker(int argc, char** argv) {
                              res.completion_tokens);
             }
             std::fprintf(stderr,
-                         "[serve-worker] id=%s prompt=%d gen=%d/%d (%s) temp=%.2f fp=%.2f pp=%.2f pf=%.2fs (%.1f t/s) dec=%.2fs (%.2f t/s)\n",
+                         "[serve-worker] id=%s prompt=%d gen=%d/%d (%s) cached=%d/%d restore=%.2fms temp=%.2f fp=%.2f pp=%.2f pf=%.2fs (%.1f t/s) dec=%.2fs (%.2f t/s)\n",
                          req_id.c_str(), res.prompt_tokens, res.completion_tokens, gparams.max_tokens,
                          stop_reason_out.c_str(),
+                         res.cached_tokens, res.prompt_tokens, res.restore_s * 1000.0,
                          gparams.temperature, gparams.frequency_penalty, gparams.presence_penalty,
                          res.prefill_s, res.prefill_tps, res.decode_s, res.decode_tps);
             std::fflush(stderr);
@@ -1018,17 +1100,20 @@ int run_test_guardrails() {
         expect_param_throws("{\"eos_ids\":[-1]}", "worker negative eos_id must fail");
         expect_param_throws("{\"eos_ids\":[131072]}", "worker oob eos_id must fail");
         expect_param_throws("{\"input_ids\":[4294967297]}", "worker int32-wrap input_id must fail");
+        expect_param_throws("{\"cache_prompt\":1}", "worker int cache_prompt must fail");
+        expect_param_throws("{\"cache_prompt\":\"true\"}", "worker string cache_prompt must fail");
+        expect_param_throws("{\"cache_prompt\":null}", "worker null cache_prompt must fail");
         // Valid params succeed
         const auto valid_doc = parse_json(
             "{\"input_ids\":[1,2,3],\"max_tokens\":128,\"temperature\":0.7,\"top_p\":0.9,"
             "\"frequency_penalty\":0.4,\"presence_penalty\":-0.2,\"repeat_window\":64,"
             "\"repeat_count\":3,\"repeat_max_period\":1024,\"has_seed\":true,\"seed\":-42,"
-            "\"eos_ids\":[11,2],\"clear_expert_cache\":true}");
+            "\"eos_ids\":[11,2],\"clear_expert_cache\":true,\"cache_prompt\":false}");
         const auto vp = parse_worker_generate_params(valid_doc, kTestVocab);
         const auto vids = parse_worker_input_ids(valid_doc, kTestVocab, 262144);
         check(vp.max_tokens == 128 && std::abs(vp.temperature - 0.7f) < 1e-6f &&
               std::abs(vp.top_p - 0.9f) < 1e-6f && vp.has_seed && vp.seed == static_cast<uint64_t>(int64_t(-42)) &&
-              vids.size() == 3 && vids[0] == 1, "valid worker params mismatch");
+              !vp.cache_prompt && vids.size() == 3 && vids[0] == 1, "valid worker params mismatch");
         std::printf("[test-guardrails] Worker defense-in-depth numeric param validation: PASS\n");
     }
 

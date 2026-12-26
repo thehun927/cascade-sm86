@@ -1028,6 +1028,7 @@ class CascadeRequestHandler(BaseHTTPRequestHandler):
                 "prefix_cache_span": st["info"].get("prefix_cache_span", ctx.args.prefix_cache_span),
                 "prefix_cache_tokens": st["prefix_cache_tokens"],
                 "prefix_cache_checkpoints": st["prefix_cache_checkpoints"],
+                "keep_expert_cache": bool(ctx.args.keep_expert_cache),
                 "busy": st["busy"],
                 "queue_depth": st["queue_depth"],
                 "requests_served": st["requests_served"],
@@ -1150,7 +1151,7 @@ class CascadeRequestHandler(BaseHTTPRequestHandler):
             "has_seed": has_seed,
             "seed": seed,
             "eos_ids": DEFAULT_EOS_IDS,
-            "clear_expert_cache": True,
+            "clear_expert_cache": not ctx.args.keep_expert_cache,
         }
         if body.get("repeat_window") is not None:
             params_out["repeat_window"] = _parse_int_param(body["repeat_window"], "repeat_window", 0, REPEAT_WINDOW_MAX)
@@ -1928,6 +1929,7 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--prefix-cache", action="store_true", help="Enable opt-in single-slot cross-request prefix cache (default: off)")
     p.add_argument("--prefix-cache-span", type=int, default=8192, help="Checkpoint-aligned outer span size in [chunk, 32768], multiple of --chunk (default: 8192)")
     p.add_argument("--prefix-cache-max-checkpoints", type=int, default=32, help="Maximum host span checkpoint slots (default: 32)")
+    p.add_argument("--keep-expert-cache", action="store_true", help="Keep the VRAM expert cache warm across requests (default: flush per request)")
     args = p.parse_args()
     if args.chunk <= 0:
         p.error("--chunk must be >= 1")

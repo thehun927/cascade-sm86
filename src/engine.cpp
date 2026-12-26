@@ -453,6 +453,8 @@ void CascadeEngine::reset_state_housekeeping(bool clear_expert_cache) {
     last_seed_s_ = 0.0;
     spec_verify_past_len_ = 0;
     spec_verify_B_ = 0;
+    // Lossy CPU shadow misses are not 0-ULP identical to GPU cache hits; force clear.
+    if (weights_->cpu_shadow_bits() != 0) clear_expert_cache = true;
     if (clear_expert_cache && expert_cache_.enabled()) {
         expert_cache_.clear();
         needs_seed_ = true;

@@ -4334,10 +4334,20 @@ static int run_test_prefix_cache(const std::string& c3k_path) {
     bool all_ok = true;
 
     // 1. Resource guard: compare expert cache_slots, VRAM, and RSS with prefix cache OFF vs ON.
-    int slots_off = 0, slots_on = 0;
+    // Run one throwaway OFF init/release first if CUDA driver retains lazy module/cuBLAS allocations
+    // on first init in a process, and also print all three VRAM pre/post snapshots transparently.
+    int slots_off_first = 0, slots_off = 0, slots_on = 0;
     double rss_off_mib = 0.0, rss_on_mib = 0.0;
-    double vram_off_mib = 0.0, vram_on_mib = 0.0;
+    double vram_pre_first = 0.0, vram_pre_off = 0.0, vram_off_mib = 0.0, vram_pre_on = 0.0, vram_on_mib = 0.0;
     {
+        vram_pre_first = read_vram_used_mib();
+        cascade::CascadeEngine eng_first;
+        eng_first.init(weights, ctx_len, chunk_len, eopts_off);
+        slots_off_first = eng_first.expert_cache().num_slots();
+        eng_first.release();
+    }
+    {
+        vram_pre_off = read_vram_used_mib();
         cascade::CascadeEngine eng_off;
         eng_off.init(weights, ctx_len, chunk_len, eopts_off);
         slots_off = eng_off.expert_cache().num_slots();
@@ -4356,6 +4366,7 @@ static int run_test_prefix_cache(const std::string& c3k_path) {
     eopts_on.prefix_cache_max_checkpoints = max_ckpts;
 
     {
+        vram_pre_on = read_vram_used_mib();
         cascade::CascadeEngine eng_on;
         eng_on.init(weights, ctx_len, chunk_len, eopts_on);
         slots_on = eng_on.expert_cache().num_slots();
@@ -4366,14 +4377,16 @@ static int run_test_prefix_cache(const std::string& c3k_path) {
         all_ok = all_ok && slots_ok;
         std::printf("[test-prefix-cache] Resource guard (ctx=%d, chunk=%d, span=%d, max_ck=%d):\n",
                     ctx_len, chunk_len, span_len, max_ckpts);
-        std::printf("  cache_slots: OFF=%d ON=%d (%s) | slab=%.2f MiB (hugepage=%d, registered=%d)\n",
-                    slots_off, slots_on, slots_ok ? "IDENTICAL" : "MISMATCH",
+        std::printf("  cache_slots: OFF1=%d OFF2=%d ON=%d (%s) | slab=%.2f MiB (hugepage=%d, registered=%d)\n",
+                    slots_off_first, slots_off, slots_on, slots_ok ? "IDENTICAL" : "MISMATCH",
                     slab_mib,
                     eng_on.prefix_cache().uses_hugepage_mmap() ? 1 : 0,
                     eng_on.prefix_cache().is_cuda_registered() ? 1 : 0);
-        std::printf("  VRAM used:   OFF=%.1f MiB ON=%.1f MiB (delta=%+.1f MiB)\n",
+        std::printf("  VRAM pre:    OFF1=%.1f MiB OFF2=%.1f MiB ON=%.1f MiB (ON-OFF2=%+.1f MiB)\n",
+                    vram_pre_first, vram_pre_off, vram_pre_on, vram_pre_on - vram_pre_off);
+        std::printf("  VRAM used:   OFF2=%.1f MiB ON=%.1f MiB (delta=%+.1f MiB)\n",
                     vram_off_mib, vram_on_mib, vram_on_mib - vram_off_mib);
-        std::printf("  Host RSS:    OFF=%.1f MiB ON=%.1f MiB (delta=%+.1f MiB)\n",
+        std::printf("  Host RSS:    OFF2=%.1f MiB ON=%.1f MiB (delta=%+.1f MiB)\n",
                     rss_off_mib, rss_on_mib, rss_on_mib - rss_off_mib);
 
         // 2. Batched D2H capture + H2D restore round-trip across all 46 Mamba buffers (memcmp == 0)
@@ -4416,6 +4429,7 @@ static int run_test_prefix_cache(const std::string& c3k_path) {
                     nonzero_diffs, cap_ms, rst_ms, rt_ok ? "PASS" : "FAIL");
 
         // Snapshot f16 KV [0..8191] across all 6 attention layers for post-rewind bit-exactness check
+        // (must run AFTER cold generate() below, because step 2's state().reset() zeroed device KV!).
         const int n_attn = weights.config().num_attn_layers;
         const int n_kv_h = weights.config().num_key_value_heads;
         const int h_dim = weights.config().head_dim;
@@ -4434,9 +4448,10 @@ static int run_test_prefix_cache(const std::string& c3k_path) {
                 }
             }
         };
-        read_f16_kv_prefix(ref_kv);
 
         // 3. End-to-end generate() exact-repeat + KV rewind & suffix overwrite (f16)
+        // Reset cleanly first so step 2's direct state().reset() doesn't leave a stale span entry.
+        eng_on.reset_state(true);
         cascade::GenerateParams gparams;
         gparams.max_tokens = 4;
         gparams.temperature = 0.0f;
@@ -4444,6 +4459,7 @@ static int run_test_prefix_cache(const std::string& c3k_path) {
         gparams.clear_expert_cache = true;
 
         const auto gen_cold = eng_on.generate(tokens, gparams);
+        read_f16_kv_prefix(ref_kv);
         const auto gen_exact = eng_on.generate(tokens, gparams);
         const bool exact_ok = (gen_cold.cached_tokens == 0 &&
                                gen_cold.prefill_tokens_computed == static_cast<int>(tokens.size()) &&
